@@ -105,6 +105,8 @@ La CLI et ses prérequis Python locaux sont documentés dans
 
 ## Outils MCP
 
+Pour un dépôt en création seule, appelez `secret_write` avec `create_only: true`. OpenBao applique le CAS 0. Un chemin avec des métadonnées KV existantes, même après suppression logique, retourne `status: "conflict"` sans nouvelle version. Vérifiez la présence de `create_only` dans le schéma renvoyé par `tools/list` avant tout dépôt. Si l’option manque, interrompez le dépôt. La limite du corps JSON sur `/mcp` est de 64 Kio.
+
 La version actuelle expose **41 outils MCP**. Le [catalogue canonique](src/mcp_vault/tool_catalog.py) est contrôlé automatiquement contre les outils enregistrés par le serveur.
 
 | Domaine | Nombre | Capacités principales |

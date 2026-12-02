@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 from mcp.server import MCPServer
+from pydantic import StrictBool
 
 from .config import get_settings
 
@@ -380,7 +381,8 @@ async def vault_delete(vault_id: str, confirm: bool = False) -> dict:
 @request_target(ssh=False, creating=False)
 async def secret_write(vault_id: str, path: str, data: dict,
                        secret_type: str = "custom", tags: str = "",
-                       favorite: bool = False) -> dict:
+                       favorite: bool = False,
+                       create_only: StrictBool = False) -> dict:
     """
     Écrit un secret typé dans un vault.
 
@@ -395,6 +397,8 @@ async def secret_write(vault_id: str, path: str, data: dict,
         secret_type: Type de secret (défaut: custom)
         tags: Tags séparés par des virgules (ex: "prod,critical")
         favorite: Marquer comme favori
+        create_only: Créer avec CAS 0. Si le chemin possède déjà des métadonnées
+            KV, retourne status="conflict" sans créer de version.
     """
     from .auth.context import check_access, check_write_permission, check_policy, check_path_policy
     from .vault.secrets import write_secret
@@ -412,7 +416,10 @@ async def secret_write(vault_id: str, path: str, data: dict,
     if write_err:
         return write_err
 
-    return _r("secret_write", await write_secret(vault_id, path, data, secret_type, tags, favorite), vault_id, path)
+    result = await write_secret(
+        vault_id, path, data, secret_type, tags, favorite, create_only=create_only,
+    )
+    return _r("secret_write", result, vault_id, path)
 
 
 @mcp.tool()

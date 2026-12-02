@@ -104,6 +104,8 @@ The CLI and its local Python prerequisites are documented in
 
 ## MCP tools
 
+For a create-only deposit, call `secret_write` with `create_only: true`. OpenBao applies CAS 0. A path with existing KV metadata, including a soft-deleted secret, returns `status: "conflict"` without a new version. Check that `tools/list` reports `create_only` in the input schema before submitting any data. Stop if the option is missing. The JSON request body limit on `/mcp` is 64 KiB.
+
 The current version exposes **41 MCP tools**. The [canonical catalog](src/mcp_vault/tool_catalog.py) is checked automatically against the tools registered by the server.
 
 | Domain | Count | Main capabilities |
