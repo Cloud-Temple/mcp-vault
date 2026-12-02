@@ -3,7 +3,7 @@
 PKI Certificate Authority — CA interne pour l'écosystème mcp-vault.
 
 CA globale (deux mounts système réservés) :
-  _sys_pki_root/  — CA racine (lab: self-signed ; prod: CSR importé)
+  _sys_pki_root/  — CA racine générée en interne
   _sys_pki_int/   — CA intermédiaire d'émission + serveur ACME
 
 Les mounts _sys_pki_* sont protégés contre vault_delete
@@ -450,7 +450,7 @@ async def setup_pki_ca(lab_mode: bool = True,
     Configure la hiérarchie PKI complète (racine + intermédiaire + ACME).
 
     Idempotent : reconfigure sans détruire les mounts ni changer l'émetteur existant.
-    Lab : CA racine self-signed. Prod : générer un CSR, signer extern, importer.
+    À l’initialisation, OpenBao génère la racine en interne dans les deux modes.
 
     Durées (issue #206) : `root_ttl` / `int_ttl` explicites règlent aussi le
     `max_lease_ttl` des mounts. Omises, elles CONSERVENT les plafonds d'une PKI

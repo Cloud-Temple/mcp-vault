@@ -14,6 +14,8 @@ import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 os.environ.setdefault("MCP_SERVER_NAME", "mcp-vault-test")
 os.environ.setdefault("ADMIN_BOOTSTRAP_KEY", "Test-Bootstrap-Key-2026-Pour-Tests!!")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -199,3 +201,78 @@ if __name__ == "__main__":
     print(f"  {'✅' if not failed else '❌'} {passed}/{passed+failed} tests passent")
     print(f"{'=' * 50}")
     sys.exit(0 if not failed else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["mcp", "rest"])
+@pytest.mark.parametrize(
+    "tool,method,route,arguments,operation,result,success_http",
+    [
+        ("vault_create", "POST", "", {}, "vault.spaces.create_space", "created", 201),
+        ("vault_update", "PUT", "/test-vault", {"description": "mise à jour"},
+         "vault.spaces.update_space", "ok", 200),
+        ("ssh_ca_setup", "POST", "/test-vault/ssh/setup", {"role_name": "role"},
+         "vault.ssh_ca.setup_ssh_ca_generic", "ok", 200),
+        ("ssh_sign_key", "POST", "/test-vault/ssh/sign",
+         {"role_name": "role", "public_key": "test-key"},
+         "vault.ssh_ca.sign_ssh_key_generic", "ok", 200),
+    ],
+)
+@pytest.mark.parametrize(
+    "rule,expected",
+    [
+        pytest.param("read", "permission_denied", id="read_only"),
+        pytest.param("write", None, id="write"),
+        pytest.param("admin", None, id="admin_rule"),
+        pytest.param("no-match", None, id="no_match"),
+        pytest.param("unavailable", "policy_store_unavailable", id="unavailable"),
+    ],
+)
+async def test_vault_mutations_require_write_on_matching_vault(
+    surface, tool, method, route, arguments, operation, result, success_http, rule, expected,
+):
+    from mcp_vault import server
+    from mcp_vault.auth import policies
+    from mcp_vault.auth.context import current_token_info
+
+    token = _make_token_info(permissions=["read", "write"], policy_id="test-policy")
+    store = None
+    if rule != "unavailable":
+        path_rule = {
+            "vault_pattern": "other-vault" if rule == "no-match" else "test-vault",
+            "permissions": ["write" if rule == "no-match" else rule],
+            "allowed_paths": ["secrets/*"],
+        }
+        policy = policies._validate_and_normalize_policy({
+            "policy_id": "test-policy",
+            "allowed_tools": [tool],
+            "denied_tools": [],
+            "path_rules": [path_rule, {"vault_pattern": "*", "permissions": ["write"]}]
+            if rule == "read" else [path_rule],
+        })
+        store = policies.PolicyStore(None)
+        store._policies = {"test-policy": policy}
+        store.freshness.mark_success()
+
+    with patch.object(policies, "_policy_store", store), \
+         patch("mcp_vault.admin.api._get_token_info", return_value=token), \
+         patch(f"mcp_vault.{operation}", new_callable=AsyncMock) as mutate:
+        mutate.return_value = {"status": result}
+        if surface == "mcp":
+            context_token = current_token_info.set(token)
+            try:
+                payload = await getattr(server, tool)(vault_id="test-vault", **arguments)
+            finally:
+                current_token_info.reset(context_token)
+        else:
+            body = json.dumps({**arguments, "vault_id": "test-vault"}).encode()
+            status, payload = await _call_admin_api(_make_scope(method, "/admin/api/vaults" + route), body)
+            expected_http = {"permission_denied": 403, "policy_store_unavailable": 503}
+            assert status == expected_http.get(expected, success_http), payload
+
+        if expected:
+            assert payload["error_type"] == expected
+            mutate.assert_not_awaited()
+        else:
+            assert payload["status"] == result, payload
+            mutate.assert_awaited_once()

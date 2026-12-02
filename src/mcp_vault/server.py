@@ -229,7 +229,7 @@ async def vault_create(vault_id: str, description: str = "") -> dict:
         vault_id: Identifiant unique du vault (alphanum + tirets)
         description: Description optionnelle du vault
     """
-    from .auth.context import check_access, check_write_permission, check_policy
+    from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.spaces import create_space
 
     policy_err = check_policy("vault_create")
@@ -241,6 +241,9 @@ async def vault_create(vault_id: str, description: str = "") -> dict:
     write_err = check_write_permission()
     if write_err:
         return write_err
+    vault_err = check_path_policy(vault_id, None, "write", tool_name="vault_create")
+    if vault_err:
+        return vault_err
 
     return _r("vault_create", await create_space(vault_id, description), vault_id)
 
@@ -309,7 +312,7 @@ async def vault_update(vault_id: str, description: str = "") -> dict:
         vault_id: Identifiant du vault à modifier
         description: Nouvelle description du vault
     """
-    from .auth.context import check_access, check_write_permission, check_policy
+    from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.spaces import update_space
 
     policy_err = check_policy("vault_update")
@@ -321,6 +324,9 @@ async def vault_update(vault_id: str, description: str = "") -> dict:
     write_err = check_write_permission()
     if write_err:
         return write_err
+    vault_err = check_path_policy(vault_id, None, "write", tool_name="vault_update")
+    if vault_err:
+        return vault_err
 
     if not description:
         return {"status": "error", "message": "Au moins un champ à modifier est requis (description)"}
@@ -1384,7 +1390,7 @@ async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
         default_user: Utilisateur par défaut
         ttl: Durée de validité des certificats (ex: "30m", "1h")
     """
-    from .auth.context import check_access, check_write_permission, check_policy
+    from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.ssh_ca import setup_ssh_ca_generic
 
     policy_err = check_policy("ssh_ca_setup")
@@ -1396,6 +1402,9 @@ async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
     write_err = check_write_permission()
     if write_err:
         return write_err
+    vault_err = check_path_policy(vault_id, None, "write", tool_name="ssh_ca_setup")
+    if vault_err:
+        return vault_err
 
     return _r("ssh_ca_setup", await setup_ssh_ca_generic(vault_id, role_name, allowed_users, default_user, ttl), vault_id, role_name)
 
@@ -1414,7 +1423,7 @@ async def ssh_sign_key(vault_id: str, role_name: str, public_key: str,
         public_key: Contenu de la clé publique SSH
         ttl: Durée de validité du certificat
     """
-    from .auth.context import check_access, check_write_permission, check_policy
+    from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.ssh_ca import sign_ssh_key_generic
 
     policy_err = check_policy("ssh_sign_key")
@@ -1426,6 +1435,9 @@ async def ssh_sign_key(vault_id: str, role_name: str, public_key: str,
     write_err = check_write_permission()
     if write_err:
         return write_err
+    vault_err = check_path_policy(vault_id, None, "write", tool_name="ssh_sign_key")
+    if vault_err:
+        return vault_err
 
     return _r("ssh_sign_key", await sign_ssh_key_generic(vault_id, role_name, public_key, ttl), vault_id, role_name)
 

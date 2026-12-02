@@ -8,7 +8,13 @@ Standalone PostgreSQL: [installation, four deployment paths and safe return](doc
 
 MCP Vault centralizes the secrets, access policies, and temporary credentials required by AI agents. It embeds [OpenBao](https://openbao.org/) for encryption and storage, adds an authenticated and policy-controlled MCP API, and provides an administration console and CLI.
 
-**Version**: 0.24.1 · **License**: [Apache-2.0](LICENSE)
+**Version**: 0.25.0 · **License**: [Apache-2.0](LICENSE)
+
+The image includes OpenBao 2.6.6 on Linux amd64 and arm64. Entity and group
+aliases are case-sensitive by default on newly created authentication mounts.
+Check the spelling against your identity provider before enabling a new mount.
+
+The WAF ships with Caddy 2.11.9, Coraza 3.8.1 and OWASP CRS 4.25.2 LTS. To upgrade an existing installation, rebuild and recreate both services with `docker compose up -d --build mcp-vault waf`.
 
 > [!IMPORTANT]
 > MCP Vault is a security component intended for controlled environments. Read the [security model](#security-model) and [security audit](DESIGN/mcp-vault/SECURITY_AUDIT.md) before using it in production.
@@ -120,7 +126,7 @@ The current version exposes **41 MCP tools**. The [canonical catalog](src/mcp_va
 - Secrets at rest are encrypted by the OpenBao cryptographic barrier.
 - Unseal material is encrypted with AES-256-GCM before being stored in S3; the bootstrap key remains separate.
 - The default `bearer` mode requires a valid token. Mission JWT and dual-stack modes are available to integrations that enforce their complete contracts.
-- Policies restrict accessible tools, vaults, and paths.
+- Policies restrict accessible tools, vaults, and paths. Vault creation and updates, SSH CA setup, and SSH signing enforce write permission from the first matching vault rule.
 - Policy, Mission binding, and wrap stores reject decisions based on stale snapshots when S3 can no longer refresh them. Documented exception: the Token Store may keep authenticating its stale bearer cache, while `/health` and `/ready` report the instance as unavailable.
 - The WAF filters HTTP input but does not replace network segmentation or infrastructure secret management.
 - Since 0.24.0, MCP calls to `/mcp` in its exact form no longer go through the WAF's OWASP rules: their arguments are opaque data (secrets, CSRs, certificates) that these rules rejected at random. Path variants (`//mcp`, `/MCP`…) are still filtered. `/mcp` stays capped at 64 KiB and rate limited; in `bearer` mode, authentication happens before any body is read. Every other surface (console, admin API, PKI, health) is still filtered. A WAF 403 refusal carries the `X-MCP-Vault-Block: waf` header; a size refusal (413) does not.
@@ -130,6 +136,8 @@ The current version exposes **41 MCP tools**. The [canonical catalog](src/mcp_va
 - **Single-instance deployment**: OpenBao is embedded and S3 synchronization is last-write-wins. MCP Vault is not an active-active cluster and must not be horizontally replicated as-is.
 - **Asynchronous durability**: the local volume is the active copy; S3 provides restoration and synchronization. An abrupt shutdown can leave the latest remote copy behind.
 - **Local audit**: the JSONL log lives on a local volume. It is not synchronized to S3, immutable, or WORM. Export it to your logging system when those properties are required.
+- **S3 trust boundary**: grant write access to metadata objects only to operator identities authorized to administer the vault.
+- **PKI**: on initial setup, OpenBao generates and stores the root in the vault, including in production mode.
 - **Wrapping**: the TTL limits the delivery envelope, not the lifetime of the external credential it contains.
 - **Memory and responses**: an authorized secret necessarily exists in plaintext in process memory and in the response sent to the authorized client.
 - **Bootstrap key**: when presented to the service, it grants full administration access; its compromise is already a major incident. Combined with an S3 compromise, it also defeats the protection of persisted data and unseal material.

@@ -690,7 +690,7 @@ class PolicyStore:
 
         return []  # Aucune règle applicable
 
-    def is_path_allowed(self, policy_id: str, vault_id: str, path: str,
+    def is_path_allowed(self, policy_id: str, vault_id: str, path: str | None,
                          required_permission: str = "read") -> bool:
         """
         Vérifie si un chemin de secret est autorisé dans un vault selon les path_rules.
@@ -708,7 +708,7 @@ class PolicyStore:
         Args:
             policy_id: ID de la policy
             vault_id: ID du vault
-            path: Chemin du secret (ex: "web/github", "db/postgres")
+            path: Chemin du secret, ou None pour une opération au niveau du coffre
             required_permission: Opération demandée : "read", "write" (couvre delete), "admin"
 
         Returns:
@@ -745,8 +745,8 @@ class PolicyStore:
 
                 # Vérifier si le path matche un pattern autorisé
                 allowed_paths = rule.get("allowed_paths", [])
-                if not allowed_paths:
-                    return True  # Pas de restriction path dans cette règle
+                if path is None or not allowed_paths:
+                    return True
                 return any(fnmatch.fnmatch(path, p) for p in allowed_paths)
 
         return True  # Aucune règle vault matchante = pas de restriction path

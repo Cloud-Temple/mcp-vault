@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [0.25.0] — 2026-12-02
+
+- L’image de production embarque OpenBao 2.6.6 sur Linux amd64 et arm64. Le
+  build vérifie le SHA-256 de chaque archive officielle avant extraction.
+  La base Python 3.12.16 (Debian trixie) et les paquets système sont actualisés.
+  Les versions de pip (26.3), certifi, opentelemetry-api et cryptography sont mises à jour.
+- Le WAF passe à Caddy 2.11.9, compilé avec Go 1.27.4 et x/net 0.62.0
+  (CVE-2026-78663 et GO-2026-6860), à Coraza 3.8.1 (CVE-2026-41510 et
+  CVE-2026-107826) et aux règles OWASP CRS 4.25.2 LTS. La dépendance
+  compress passe à 1.20.2 (GO-2026-6865). Les images de base et l’archive
+  des règles sont vérifiées par empreinte. Reconstruire les deux services Compose
+  `mcp-vault` et `waf` lors de la mise à niveau (#222).
+- La création et la modification des coffres, la configuration de leur CA
+  SSH et la signature SSH exigent une permission d’écriture dans la première
+  règle applicable au coffre. Ce contrôle s’applique sur MCP et REST.
+  Les restrictions de chemin continuent de s’appliquer aux secrets (#223).
+- Les nouveaux montages d’authentification traitent les alias d’entités et de
+  groupes comme sensibles à la casse par défaut. Vérifier la correspondance
+  avec le fournisseur d’identité. Le réglage OpenBao est `case_sensitive_alias`.
+- **Risque résiduel élevé** ([GHSA-mgcc-cww5-fp2q](https://github.com/go-jose/go-jose/security/advisories/GHSA-mgcc-cww5-fp2q)).
+  OpenBao embarque go-jose/v4 4.1.4 et go-jose/v3 3.0.5. Le WAF embarque
+  aussi la branche v3. Le traitement de clés JWK RSA non fiables peut
+  provoquer un déni de service. La correction commence en 4.1.6 sur la
+  branche v4. Aucun correctif v3 n’est publié. OpenBao 2.7.3 déclare
+  également la version 4.1.4. Suivre la correction et rescanner les deux
+  images (#227).
+
 ## [0.24.1] — 2026-11-22
 
 ### PKI : mêmes capacités dans la console, l’API admin et la CLI (#217)

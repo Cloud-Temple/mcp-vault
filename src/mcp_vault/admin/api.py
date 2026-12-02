@@ -238,6 +238,9 @@ async def _handle_admin_routes(scope, receive, send, mcp, token_info):
                 policy_err = check_policy("vault_update")
                 if policy_err:
                     return await _policy_error_response(send, policy_err)
+                vault_err = check_path_policy(vault_id, None, "write", tool_name="vault_update")
+                if vault_err:
+                    return await _policy_error_response(send, vault_err)
                 body = await _read_body(receive)
                 return await _api_update_vault(send, vault_id, body)
             if method == "DELETE":
@@ -265,6 +268,9 @@ async def _handle_admin_routes(scope, receive, send, mcp, token_info):
             policy_err = check_policy("ssh_ca_setup")
             if policy_err:
                 return await _policy_error_response(send, policy_err)
+            vault_err = check_path_policy(vault_id, None, "write", tool_name="ssh_ca_setup")
+            if vault_err:
+                return await _policy_error_response(send, vault_err)
             body = await _read_body(receive)
             return await _api_ssh_setup(send, vault_id, body)
 
@@ -274,6 +280,9 @@ async def _handle_admin_routes(scope, receive, send, mcp, token_info):
             policy_err = check_policy("ssh_sign_key")
             if policy_err:
                 return await _policy_error_response(send, policy_err)
+            vault_err = check_path_policy(vault_id, None, "write", tool_name="ssh_sign_key")
+            if vault_err:
+                return await _policy_error_response(send, vault_err)
             body = await _read_body(receive)
             return await _api_ssh_sign(send, vault_id, body)
 
@@ -814,6 +823,9 @@ async def _api_create_vault(send, body, token_info):
     access_err = _check_vault_access(token_info, vault_id)
     if access_err:
         return await _json_response(send, 403, access_err)
+    vault_err = check_path_policy(vault_id, None, "write", tool_name="vault_create")
+    if vault_err:
+        return await _policy_error_response(send, vault_err)
     result = await create_space(vault_id, description)
     status = 201 if result.get("status") == "created" else 400
     await _json_response(send, status, result)
