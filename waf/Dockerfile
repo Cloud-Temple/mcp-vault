@@ -12,11 +12,13 @@
 # SÉCURITÉ V2-12 : image pinnée par digest
 FROM caddy:2.11.9-builder-alpine@sha256:86e132d1d6db8850352b2dbc15f82a4cb25363ac305ee41e11405873e5931f37 AS builder
 
-# Caddy 2.11.9 embarque x/net 0.60.0, et ce builder Go 1.27.4 (CVE-2026-78663).
+# Ce builder fournit Go 1.27.4. Les deux remplacements corrigent GO-2026-6860 et GO-2026-6865.
 # coraza-caddy 2.6.2 embarque Coraza 3.8.1.
 RUN xcaddy build v2.11.9 \
     --with github.com/corazawaf/coraza-caddy/v2@v2.6.2 \
-    --with github.com/mholt/caddy-ratelimit@v0.1.0
+    --with github.com/mholt/caddy-ratelimit@v0.1.0 \
+    --replace golang.org/x/net=golang.org/x/net@v0.62.0 \
+    --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2
 
 # --- Stage 2 : règles OWASP CRS LTS ---
 FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS crs-downloader
