@@ -8,7 +8,7 @@ Standalone PostgreSQL: [installation, four deployment paths and safe return](doc
 
 MCP Vault centralizes the secrets, access policies, and temporary credentials required by AI agents. It embeds [OpenBao](https://openbao.org/) for encryption and storage, adds an authenticated and policy-controlled MCP API, and provides an administration console and CLI.
 
-**Version**: 0.25.0 · **License**: [Apache-2.0](LICENSE)
+**Version**: 0.26.0 · **License**: [Apache-2.0](LICENSE)
 
 The image includes OpenBao 2.6.6 on Linux amd64 and arm64. Entity and group
 aliases are case-sensitive by default on newly created authentication mounts.
@@ -103,6 +103,8 @@ The CLI and its local Python prerequisites are documented in
 [scripts/README.md](scripts/README.md).
 
 ## MCP tools
+
+For a create-only deposit, call `secret_write` with `create_only: true`. OpenBao applies CAS 0. A path with existing KV metadata, including a soft-deleted secret, returns `status: "conflict"` without a new version. Check that `tools/list` reports `create_only` in the input schema before submitting any data. Stop if the option is missing. The JSON request body limit on `/mcp` is 64 KiB.
 
 The current version exposes **41 MCP tools**. The [canonical catalog](src/mcp_vault/tool_catalog.py) is checked automatically against the tools registered by the server.
 

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.26.0] — 2026-12-02
+
+- L’outil MCP `secret_write` accepte `create_only: true` pour une création
+  atomique par CAS 0. Un chemin existant retourne `status: "conflict"`.
+
 ## [0.25.0] — 2026-12-02
 
 - L’image de production embarque OpenBao 2.6.6 sur Linux amd64 et arm64. Le

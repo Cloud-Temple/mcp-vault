@@ -5,13 +5,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from starlette.testclient import TestClient
+
+from tests.test_pki_sign_csr_openbao import bao  # noqa: F401 — fixture OpenBao réelle
 
 
 os.environ.setdefault("MCP_SERVER_NAME", "mcp-vault-test")
@@ -420,3 +426,114 @@ def test_admin_read_distinguishes_not_found_from_backend_error(domain_result: di
     status, body = decoded_response(messages)
     assert status == expected_status
     assert body == domain_result
+
+
+def test_mcp_create_only_uses_atomic_kv_and_existing_access_controls(bao, monkeypatch):
+    import hvac
+
+    from mcp_vault import server
+    from mcp_vault.auth import middleware, policies
+    from mcp_vault.vault import secrets
+
+    vault_id, other_vault = "escrow-fixture", "unrelated-fixture"
+    for mount in (vault_id, other_vault):
+        bao.client.sys.enable_secrets_engine("kv", path=mount, options={"version": "2"})
+
+    bearer = "local-synthetic-escrow-publisher"
+    identity = {
+        "client_name": "fixture-publisher",
+        "permissions": ["write"],
+        "allowed_resources": [vault_id],
+        "policy_id": "escrow-fixture-policy",
+    }
+    by_hash = {hashlib.sha256(bearer.encode()).hexdigest(): identity}
+    monkeypatch.setattr(middleware, "get_token_store", lambda: SimpleNamespace(get_by_hash=by_hash.get))
+    policy_store = policies.PolicyStore(None)
+    policy_store._policies = {identity["policy_id"]: policies._validate_and_normalize_policy({
+        "policy_id": identity["policy_id"],
+        "allowed_tools": ["secret_write"],
+        "denied_tools": [],
+        "path_rules": [{
+            "vault_pattern": vault_id, "permissions": ["write"], "allowed_paths": ["publisher/*"],
+        }],
+    })}
+    policy_store.freshness.mark_success()
+    monkeypatch.setattr(policies, "_policy_store", policy_store)
+    monkeypatch.setattr(secrets, "get_hvac_client", lambda: bao.client)
+    monkeypatch.setattr(server, "_install_vault_lifespan", lambda app: None)
+
+    headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json, text/event-stream"}
+    first = base64.b64encode(bytes(range(256)) * 4).decode()
+    second = base64.b64encode(b"second synthetic value").decode()
+
+    with TestClient(server.create_app(), base_url="http://localhost", headers=headers) as client:
+        def request(request_id, method, params=None):
+            rpc = {"jsonrpc": "2.0", "id": request_id, "method": method}
+            if params is not None:
+                rpc["params"] = params
+            response = client.post("/mcp", json=rpc)
+            assert response.status_code == 200
+            if response.headers["content-type"].startswith("text/event-stream"):
+                return next(json.loads(line[5:]) for line in response.text.splitlines()
+                            if line.startswith("data:"))
+            return response.json()
+
+        def write(request_id, mount, path, value, **options):
+            return request(request_id, "tools/call", {
+                "name": "secret_write",
+                "arguments": {"vault_id": mount, "path": path, "data": {"blob": value}, **options},
+            })
+
+        listed = request(1, "tools/list")["result"]["tools"]
+        schema = next(tool["inputSchema"] for tool in listed if tool["name"] == "secret_write")
+        assert schema["properties"]["create_only"]["type"] == "boolean"
+        assert "create_only" not in schema.get("required", [])
+
+        def result(response):
+            tool_result = response["result"]
+            assert not tool_result.get("isError"), tool_result
+            if "structuredContent" in tool_result:
+                return tool_result["structuredContent"]
+            return json.loads(tool_result["content"][0]["text"])
+
+        stored_path = "publisher/slot"
+        assert result(write(2, vault_id, stored_path, first, create_only=True))["version"] == 1
+        assert result(write(3, vault_id, stored_path, second, create_only=True))["status"] == "conflict"
+        current = bao.client.secrets.kv.v2.read_secret_version(
+            path=stored_path, mount_point=vault_id, raise_on_deleted_version=True,
+        )["data"]
+        assert current["metadata"]["version"] == 1
+        assert current["data"]["blob"] == first
+
+        denied = ((other_vault, stored_path), (vault_id, "outside/slot"))
+        for request_id, (mount, path) in enumerate(denied, 4):
+            refusal = result(write(request_id, mount, path, first, create_only=True))
+            assert refusal["error_type"] in {"access_denied", "permission_denied"}
+            with pytest.raises(hvac.exceptions.InvalidPath):
+                bao.client.secrets.kv.v2.read_secret_metadata(path=path, mount_point=mount)
+
+        bad_type = write(6, vault_id, "publisher/invalid", first, create_only="false")
+        assert "error" in bad_type or bad_type["result"].get("isError"), bad_type
+        with pytest.raises(hvac.exceptions.InvalidPath):
+            bao.client.secrets.kv.v2.read_secret_metadata(path="publisher/invalid", mount_point=vault_id)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            attempts = [
+                (value, executor.submit(write, request_id, vault_id, "publisher/concurrent",
+                                       value, create_only=True))
+                for request_id, value in ((7, first), (8, second))
+            ]
+            outcomes = {value: result(future.result(timeout=10))["status"] for value, future in attempts}
+        assert sorted(outcomes.values()) == ["conflict", "ok"]
+        winner = next(value for value, status in outcomes.items() if status == "ok")
+        concurrent = bao.client.secrets.kv.v2.read_secret_version(
+            path="publisher/concurrent", mount_point=vault_id, raise_on_deleted_version=True,
+        )["data"]
+        assert concurrent["metadata"]["version"] == 1
+        assert concurrent["data"]["blob"] == winner
+
+        assert result(write(9, vault_id, stored_path, second))["version"] == 2
+        bao.client.secrets.kv.v2.delete_latest_version_of_secret(path=stored_path, mount_point=vault_id)
+        assert result(write(10, vault_id, stored_path, first, create_only=True))["status"] == "conflict"
+        metadata = bao.client.secrets.kv.v2.read_secret_metadata(path=stored_path, mount_point=vault_id)["data"]
+        assert metadata["current_version"] == 2

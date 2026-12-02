@@ -28,7 +28,7 @@ FROM python:3.12.16-slim-trixie@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194
 # Metadata
 LABEL maintainer="Cloud Temple" \
       description="MCP Vault — Secure secrets management for AI agents" \
-      version="0.25.0"
+      version="0.26.0"
 
 # System deps for OpenBao
 RUN apt-get -o APT::Update::Error-Mode=any update && apt-get -y --no-install-recommends upgrade && apt-get install -y --no-install-recommends \
