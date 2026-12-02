@@ -305,7 +305,8 @@ def test_en_tetes_de_securite_sur_mcp(factice):
 @pytest.mark.parametrize("forme", ["query", "form", "multipart"])
 @pytest.mark.parametrize("nom", ["legit", "json.params.arguments.data.x", "json.params._meta.x"])
 def test_nom_json_forge_inspecte_comme_le_temoin(factice, forme, nom):
-    valeur = ".env"
+    # CRS 4.25 LTS a retiré .env de la liste de la règle 930120.
+    valeur = ".envrc"
     if forme == "query":
         r = envoyer("GET", f"/health?{nom}={valeur}")
     elif forme == "form":

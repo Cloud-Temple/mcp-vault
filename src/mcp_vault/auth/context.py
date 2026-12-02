@@ -707,10 +707,11 @@ def check_policy(tool_name: str) -> Optional[dict]:
     }
 
 
-def check_path_policy(vault_id: str, path: str,
-                       required_permission: str = "read") -> Optional[dict]:
+def check_path_policy(vault_id: str, path: str | None,
+                      required_permission: str = "read", *,
+                      tool_name: str | None = None) -> Optional[dict]:
     """
-    Vérifie que le token courant a le droit d'accéder à ce chemin de secret.
+    Vérifie les permissions de la policy sur le coffre et le chemin éventuel.
 
     Utilise les path_rules de la policy assignée au token. Vérifie à la fois :
     - que l'opération est permise par la règle (required_permission)
@@ -718,8 +719,9 @@ def check_path_policy(vault_id: str, path: str,
 
     Args:
         vault_id: ID du vault
-        path: Chemin du secret (ex: "web/github")
+        path: Chemin du secret, ou None pour une opération au niveau du coffre
         required_permission: "read", "write" (couvre delete), "admin"
+        tool_name: Nom de l’outil journalisé pour une opération au niveau du coffre
 
     Returns:
         None si OK, dict {"status": "error", ...} si refusé
@@ -748,13 +750,14 @@ def check_path_policy(vault_id: str, path: str,
 
     from .policies import get_policy_store, PolicyStoreUnavailable
 
+    tool_name = tool_name or f"secret_{required_permission}"
     store = get_policy_store()
     if not store:
         # Fail-close cohérent avec check_policy() : policy_id présent sans PolicyStore → refus
         client = token_info.get("client_name", "?")
         try:
             from ..audit import log_audit
-            log_audit(f"secret_{required_permission}", "denied",
+            log_audit(tool_name, "denied",
                       detail=f"PolicyStore indisponible — path policy '{policy_id}' non vérifiable",
                       client_name=client, vault_id=vault_id)
         except Exception:
@@ -770,7 +773,7 @@ def check_path_policy(vault_id: str, path: str,
         client = token_info.get("client_name", "?")
         try:
             from ..audit import log_audit
-            log_audit(f"secret_{required_permission}", "denied",
+            log_audit(tool_name, "denied",
                       detail=f"PolicyStore indisponible — path policy '{policy_id}' non vérifiable ({e})",
                       client_name=client, vault_id=vault_id)
         except Exception:
@@ -787,8 +790,11 @@ def check_path_policy(vault_id: str, path: str,
     try:
         from ..audit import log_audit
         log_audit(
-            f"secret_{required_permission}", "denied",
-            detail=f"Chemin '{path}' dans '{vault_id}' bloque par policy '{policy_id}'",
+            tool_name, "denied",
+            detail=(
+                f"Chemin '{path}' dans '{vault_id}' bloqué par policy '{policy_id}'"
+                if path is not None else f"Coffre '{vault_id}' bloqué par policy '{policy_id}'"
+            ),
             client_name=client,
             vault_id=vault_id,
         )

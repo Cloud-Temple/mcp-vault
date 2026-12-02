@@ -15,6 +15,8 @@ montage d’authentification, les alias d’entités et de groupes sont sensible
 la casse par défaut. Vérifiez leur correspondance avec le fournisseur d’identité
 avant sa mise en service.
 
+Le WAF embarque Caddy 2.11.9, Coraza 3.8.1 et OWASP CRS 4.25.2 LTS. Pour mettre à niveau une installation existante, reconstruisez et recréez les deux services avec `docker compose up -d --build mcp-vault waf`.
+
 > [!IMPORTANT]
 > MCP Vault est un composant de sécurité à exploiter dans un environnement maîtrisé. Lisez le [modèle de sécurité](#modèle-de-sécurité) et le [rapport d’audit](DESIGN/mcp-vault/SECURITY_AUDIT.md) avant toute mise en production.
 
@@ -125,7 +127,7 @@ La version actuelle expose **41 outils MCP**. Le [catalogue canonique](src/mcp_v
 - Les secrets sont chiffrés au repos par la barrière cryptographique d’OpenBao.
 - Le matériel d’unseal est chiffré en AES-256-GCM avant son stockage sur S3 ; la clé bootstrap reste séparée.
 - Le mode `bearer` exige un jeton valide. Les modes Mission JWT et dual-stack sont disponibles pour les intégrations qui appliquent leur contrat complet.
-- Les politiques limitent les outils, les vaults et les chemins accessibles.
+- Les politiques limitent les outils, les coffres et les chemins accessibles. La création et la modification d’un coffre, la configuration de sa CA SSH et la signature SSH appliquent la permission d’écriture de la première règle qui correspond au coffre.
 - Les magasins de policies, de bindings Mission et de wraps refusent les décisions fondées sur un instantané périmé lorsque S3 ne permet plus leur rafraîchissement. Exception documentée : le Token Store peut continuer à authentifier son cache bearer périmé, tandis que `/health` et `/ready` signalent l’instance indisponible.
 - Le WAF filtre l’entrée HTTP, mais ne remplace ni la segmentation réseau ni la gestion des secrets d’infrastructure.
 - Depuis 0.24.0, les appels MCP sur `/mcp` dans sa forme exacte ne passent plus par les règles OWASP du WAF : leurs arguments sont des données opaques (secrets, CSR, certificats) que ces règles refusaient au hasard. Les variantes d’écriture du chemin (`//mcp`, `/MCP`…) restent filtrées. `/mcp` reste borné à 64 Kio et limité en débit ; en mode `bearer`, l’authentification précède toute lecture du corps. Les autres surfaces (console, API d’administration, PKI, santé) restent filtrées. Un refus du WAF en 403 porte l’en-tête `X-MCP-Vault-Block: waf` ; un refus de taille (413) ne le porte pas.
@@ -135,6 +137,8 @@ La version actuelle expose **41 outils MCP**. Le [catalogue canonique](src/mcp_v
 - **Déploiement mono-instance** : OpenBao est embarqué et la synchronisation S3 est de type *last-write-wins*. MCP Vault n’est pas un cluster active-active et ne doit pas être répliqué horizontalement tel quel.
 - **Durabilité asynchrone** : le volume local est la copie active ; S3 sert à la restauration et à la synchronisation. Un arrêt brutal peut laisser la dernière copie distante en retard.
 - **Audit local** : le journal JSONL vit sur un volume local. Il n’est ni synchronisé vers S3, ni immuable, ni WORM. Exportez-le vers votre système de journalisation si ces propriétés sont requises.
+- **Confiance S3** : limitez l’écriture des objets de métadonnées aux identités d’exploitation autorisées à administrer le coffre.
+- **PKI** : lors de l’initialisation, OpenBao génère et conserve la racine dans le coffre, y compris en mode production.
 - **Wrapping** : le TTL borne l’enveloppe de livraison, pas la durée de vie du credential externe qu’elle contient.
 - **Mémoire et réponses** : un secret autorisé existe nécessairement en clair dans la mémoire du processus et dans la réponse remise au client autorisé.
 - **Clé bootstrap** : présentée au service, elle donne un accès d’administration total ; sa compromission est déjà un incident majeur. Combinée à celle du stockage S3, elle compromet aussi la protection des données persistées et du matériel d’unseal.

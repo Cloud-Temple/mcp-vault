@@ -51,7 +51,8 @@ if [ -n "${WAF_CORAZA_CONF:-}" ]; then mounts+=(-v "$WAF_CORAZA_CONF:/etc/coraza
 
 # Le factice tourne sur l'interpréteur de l'image de production (déjà épinglée
 # par digest) : aucune image supplémentaire n'est tirée.
-docker run -d --name "wafbench-stub-$SUFFIX" --network "$NET_STUB" --network-alias mcp-vault \
+# Le healthcheck hérité ajouterait des requêtes au journal du factice.
+docker run -d --name "wafbench-stub-$SUFFIX" --network "$NET_STUB" --network-alias mcp-vault --no-healthcheck \
   -p "127.0.0.1:$PORT_STUB:8030" -v "$ROOT/waf/tests/stub_backend.py:/stub.py:ro" \
   --entrypoint python "$APP_IMAGE" /stub.py >/dev/null
 

@@ -2,12 +2,21 @@
 
 ## [Unreleased]
 
-## [0.25.0] — 2026-11-23
+## [0.25.0] — 2026-12-02
 
 - L’image de production embarque OpenBao 2.6.6 sur Linux amd64 et arm64. Le
   build vérifie le SHA-256 de chaque archive officielle avant extraction.
   La base Python 3.12.16 (Debian trixie) et les paquets système sont actualisés.
   Les versions de pip (26.3), certifi, opentelemetry-api et cryptography sont mises à jour.
+- Le WAF passe à Caddy 2.11.9, compilé avec Go 1.27.4 et x/net 0.60.0
+  (CVE-2026-78663), à Coraza 3.8.1 (CVE-2026-41510 et CVE-2026-107826) et
+  aux règles OWASP CRS 4.25.2 LTS. Les images de base et l’archive des règles
+  sont vérifiées par empreinte. Reconstruire les deux services Compose
+  `mcp-vault` et `waf` lors de la mise à niveau (#222).
+- La création et la modification des coffres, la configuration de leur CA
+  SSH et la signature SSH exigent une permission d’écriture dans la première
+  règle applicable au coffre. Ce contrôle s’applique sur MCP et REST.
+  Les restrictions de chemin continuent de s’appliquer aux secrets (#223).
 - Les nouveaux montages d’authentification traitent les alias d’entités et de
   groupes comme sensibles à la casse par défaut. Vérifier la correspondance
   avec le fournisseur d’identité. Le réglage OpenBao est `case_sensitive_alias`.

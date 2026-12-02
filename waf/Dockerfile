@@ -10,42 +10,29 @@
 
 # ── Stage 1 : Build Caddy avec Coraza ─────────────────────────────
 # SÉCURITÉ V2-12 : image pinnée par digest
-FROM caddy:2-builder@sha256:84dfc3479309c690643ada9279b3e0b4352ce56b0ec8fd802c668f42b546e98f AS builder
+FROM caddy:2.11.9-builder-alpine@sha256:86e132d1d6db8850352b2dbc15f82a4cb25363ac305ee41e11405873e5931f37 AS builder
 
-# SÉCURITÉ V2-16 : plugins pinnés en version exacte
-#
-# coraza-caddy v2.5.0 (embarque coraza v3.7.0) — REQUIS depuis l'issue #107.
-# La v2.2.0 embarquait coraza v3.3.3, dont le parseur JSON récurse SANS plafond
-# de profondeur (`internal/bodyprocessors/json.go`, `readItems()`, commentaire
-# « TODO add some anti DOS protection ») et alloue une clé de map par niveau.
-# Mesuré sur un conteneur aux limites de production (512 Mo / 1 CPU) : avec le
-# parseur JSON actif, un corps de 15 Ko `[`×8000 + `0` + `]`×8000 — JSON valide,
-# 2 octets par niveau — ne répondait plus après 60 s, et le WAF finissait
-# `OOMKilled`. `SecRequestBodyLimit` borne les OCTETS, jamais la PROFONDEUR.
-# `SecRequestBodyJsonDepthLimit` n'existe qu'à partir de coraza v3.4.0 : c'est la
-# raison exacte de cette montée de version, et elle est indissociable de
-# l'activation du parseur JSON dans `coraza.conf`.
-RUN xcaddy build \
-    --with github.com/corazawaf/coraza-caddy/v2@v2.5.0 \
+# Caddy 2.11.9 embarque x/net 0.60.0, et ce builder Go 1.27.4 (CVE-2026-78663).
+# coraza-caddy 2.6.2 embarque Coraza 3.8.1.
+RUN xcaddy build v2.11.9 \
+    --with github.com/corazawaf/coraza-caddy/v2@v2.6.2 \
     --with github.com/mholt/caddy-ratelimit@v0.1.0
 
-# ── Stage 2 : Télécharger OWASP CoreRuleSet v4 ───────────────────
-# SÉCURITÉ V2-12 : image pinnée par digest (plus de tag "latest")
-FROM alpine:3.20@sha256:a4f4213abb84c497377b8544c81b3564f313746700372ec4fe84653e4fb03805 AS crs-downloader
+# --- Stage 2 : règles OWASP CRS LTS ---
+FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS crs-downloader
 
-ARG CRS_VERSION=4.7.0
+RUN set -eu; \
+    apk add --no-cache wget tar; \
+    wget -q https://github.com/coreruleset/coreruleset/releases/download/v4.25.2/coreruleset-4.25.2-minimal.tar.gz -O /tmp/crs.tar.gz; \
+    echo "a2d4b2a5bb4f397f7e40d4e22d0346350706a5f17c1cfefc09e8b9740e00d87e  /tmp/crs.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/crs; \
+    tar -xzf /tmp/crs.tar.gz -C /opt/crs --strip-components=1; \
+    cp /opt/crs/crs-setup.conf.example /opt/crs/crs-setup.conf
 
-RUN apk add --no-cache wget tar && \
-    mkdir -p /opt/crs && \
-    wget -q "https://github.com/coreruleset/coreruleset/archive/refs/tags/v${CRS_VERSION}.tar.gz" \
-         -O /tmp/crs.tar.gz && \
-    tar xzf /tmp/crs.tar.gz -C /opt/crs --strip-components=1 && \
-    cp /opt/crs/crs-setup.conf.example /opt/crs/crs-setup.conf && \
-    rm /tmp/crs.tar.gz
+# --- Stage 3 : image finale ---
+FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 
-# ── Stage 3 : Image finale ────────────────────────────────────────
-# SÉCURITÉ V2-12 : image pinnée par digest
-FROM caddy:2-alpine@sha256:fce4f15aad23222c0ac78a1220adf63bae7b94355d5ea28eee53910624acedfa
+RUN apk upgrade --no-cache
 
 # Copier le binaire Caddy compilé avec Coraza
 COPY --from=builder /usr/bin/caddy /usr/bin/caddy
