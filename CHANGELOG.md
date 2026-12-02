@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.26.0] — 2026-12-02
+
 - L’outil MCP `secret_write` accepte `create_only: true` pour une création
   atomique par CAS 0. Un chemin existant retourne `status: "conflict"`.
 

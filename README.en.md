@@ -8,7 +8,7 @@ Standalone PostgreSQL: [installation, four deployment paths and safe return](doc
 
 MCP Vault centralizes the secrets, access policies, and temporary credentials required by AI agents. It embeds [OpenBao](https://openbao.org/) for encryption and storage, adds an authenticated and policy-controlled MCP API, and provides an administration console and CLI.
 
-**Version**: 0.25.0 · **License**: [Apache-2.0](LICENSE)
+**Version**: 0.26.0 · **License**: [Apache-2.0](LICENSE)
 
 The image includes OpenBao 2.6.6 on Linux amd64 and arm64. Entity and group
 aliases are case-sensitive by default on newly created authentication mounts.

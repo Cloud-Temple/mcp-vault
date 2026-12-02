@@ -1,6 +1,6 @@
 # Documentation Technique — MCP Vault
 
-> **Version** : 0.25.0 | **Date** : 2026-11-23 | **Auteur** : Cloud Temple
+> **Version** : 0.26.0 | **Date** : 2026-12-02 | **Auteur** : Cloud Temple
 > **Licence** : Apache 2.0 | **Statut** : ✅ Production-ready (audit V2.1 complété + PKI interne v0.5.1)
 
 ---
