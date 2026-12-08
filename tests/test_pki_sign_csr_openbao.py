@@ -993,8 +993,12 @@ async def test_droits_reels_par_usage_jeton_non_admin(pki):
 
 
 async def test_roles_reserves_existants_jamais_servis_par_acme_apres_reconfiguration(pki):
-    """Rôles client/pair DÉJÀ créés, puis config/acme modifiée à la main : la
-    façade publique refuse, sign_csr refuse, le setup refuse d'activer ACME."""
+    """Rôles client/pair DÉJÀ créés, puis config/acme modifiée à la main.
+    Requêtes HTTP réelles à travers la façade, transmises au VRAI OpenBao quand
+    elles le doivent : les rôles réservés et un répertoire générique dangereux
+    sont refusés sans transmission ; le répertoire sûr reste réellement servi.
+    sign_csr et le setup refusent aussi."""
+    import httpx
     from mcp_vault.pki_middleware import PkiMiddleware
     from mcp_vault.vault.pki_ca import setup_pki_ca
     await _setup(root_ttl="219000h", int_ttl="8760h")
@@ -1002,36 +1006,63 @@ async def test_roles_reserves_existants_jamais_servis_par_acme_apres_reconfigura
     for usage in ("client", "peer"):
         assert (await _sign(_csr(_name())[0], usage))["status"] == "ok"
 
-    async def facade(path):
-        transmis, evenements = [], []
+    transmissions = []
+    original = PkiMiddleware._proxy_request
 
-        async def interne(scope, receive, send):
-            raise AssertionError("application interne atteinte")
+    async def espion(self, scope, receive, send, target):
+        transmissions.append(target)
+        return await original(self, scope, receive, send, target)
 
-        async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
+    async def unexpected_route(scope, receive, send):
+        pytest.fail(f"Route PKI non interceptée : {scope['path']}")
 
-        async def send(event):
-            evenements.append(event)
-        with patch.object(PkiMiddleware, "_proxy_request",
-                          AsyncMock(side_effect=lambda *a, **k: transmis.append(a[-1]))):
-            await PkiMiddleware(interne)({"type": "http", "path": path, "method": "GET",
-                                          "query_string": b"", "headers": []}, receive, send)
-        statut = next((e["status"] for e in evenements if e["type"] == "http.response.start"), None)
-        return statut, len(transmis)
+    async def requete(http, method, path):
+        transmissions.clear()
+        if method == "GET":
+            reponse = await http.get(path)
+        else:
+            reponse = await http.post(path, content=b"{}",
+                                      headers={"Content-Type": "application/jose+json"})
+        return reponse, len(transmissions)
 
-    client.write(f"{_INT_MOUNT}/config/acme", enabled=True,
-                 allowed_roles=["acme-servers", "csr-peers"],
-                 default_directory_policy="role:acme-servers")
-    assert await facade(f"/v1/{_INT_MOUNT}/roles/csr-peers/acme/directory") == (403, 0)
-    assert await facade(f"/v1/{_INT_MOUNT}/roles/csr-clients/acme/new-order") == (403, 0)
-    assert await facade("/acme/directory") == (None, 1), "répertoire sûr : transmis"
-    for usage in ("server", "client", "peer"):
-        assert (await _sign(_csr(_name())[0], usage))["error_type"] == "unsafe_configuration"
-    refus = await setup_pki_ca(lab_mode=True, allowed_domains=["example.test"], acme=True)
-    assert refus["status"] == "error", refus
+    transport = httpx.ASGITransport(app=PkiMiddleware(unexpected_route))
+    roles_reserves = [f"/v1/{_INT_MOUNT}/roles/{role}/acme/{suffixe}"
+                      for role in ("csr-peers", "csr-clients", "csr-servers")
+                      for suffixe in ("directory", "new-nonce")] + [
+                      f"/v1/{_INT_MOUNT}/roles/csr-peers/acme/new-order"]
+    generiques = ("/acme/directory", f"/v1/{_INT_MOUNT}/acme/directory")
+    with patch("mcp_vault.pki_middleware.get_settings", return_value=pki.settings), \
+            patch.object(PkiMiddleware, "_proxy_request", espion):
+        async with httpx.AsyncClient(transport=transport, base_url="http://pki.test") as http:
+            for autorises in (["acme-servers", "csr-peers"], ["*"]):
+                # Rôle réservé autorisé (nommément ou par '*'), répertoire générique SÛR.
+                client.write(f"{_INT_MOUNT}/config/acme", enabled=True, allowed_roles=autorises,
+                             default_directory_policy="role:acme-servers")
+                for path in roles_reserves:
+                    methode = "POST" if path.endswith("new-order") else "GET"
+                    reponse, transmis = await requete(http, methode, path)
+                    assert (reponse.status_code, transmis) == (403, 0), (autorises, path, reponse.text)
+                for path in generiques:
+                    reponse, transmis = await requete(http, "GET", path)
+                    assert reponse.status_code == 200 and transmis == 1, (autorises, path, reponse.text)
+                    assert reponse.json()["newAccount"], "répertoire réellement servi par OpenBao"
+                for usage in ("server", "client", "peer"):
+                    assert (await _sign(_csr(_name())[0], usage))["error_type"] == "unsafe_configuration"
+                setup = await setup_pki_ca(lab_mode=True, allowed_domains=["example.test"], acme=True)
+                if autorises == ["*"]:
+                    # Comportement existant (#210) : le setup normalise '*' en rôles
+                    # NOMMÉS, et referme donc lui-même l'exposition.
+                    assert setup["status"] == "ok", setup
+                    apres = client.read(f"{_INT_MOUNT}/config/acme")["data"]["allowed_roles"]
+                    assert "*" not in apres and not set(apres) & {"csr-servers", "csr-clients", "csr-peers"}, apres
+                else:
+                    # Rôle réservé autorisé NOMMÉMENT : refus avant toute mutation.
+                    assert setup["status"] == "error", setup
 
-    client.write(f"{_INT_MOUNT}/config/acme", enabled=True, allowed_roles=["*"],
-                 default_directory_policy="role:csr-peers")
-    assert await facade("/acme/directory") == (403, 0)
-    assert await facade(f"/v1/{_INT_MOUNT}/acme/new-order") == (403, 0)
+            # Répertoire générique dont le rôle par défaut est réservé : refusé partout.
+            client.write(f"{_INT_MOUNT}/config/acme", enabled=True, allowed_roles=["*"],
+                         default_directory_policy="role:csr-peers")
+            for path in generiques + ("/acme/new-nonce", f"/v1/{_INT_MOUNT}/acme/new-order"):
+                methode = "POST" if path.endswith("new-order") else "GET"
+                reponse, transmis = await requete(http, methode, path)
+                assert (reponse.status_code, transmis) == (403, 0), (path, reponse.text)
