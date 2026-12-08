@@ -44,6 +44,25 @@ _MANUAL_ROLE_NAME = "manual-servers"
 # PKI_CSR_DOMAIN, ni joker ni IP, clés EC. Nom FIXE : l'outil pki_sign_csr ne
 # prend pas de nom de rôle, un jeton autorisé à signer ne signe que sous celui-ci.
 _CSR_ROLE_NAME = "csr-servers"
+# Usages de signature de CSR (issue #229, TLS mutuel etcd) : même validation de
+# la CSR, un rôle FIXE par usage, distingué seulement par ses drapeaux d'usage.
+#   server → serverAuth seul (comportement historique, rôle csr-servers)
+#   client → clientAuth seul
+#   peer   → serverAuth + clientAuth (membre d'un quorum)
+_CSR_USAGES = {
+    "server": (_CSR_ROLE_NAME, True, False),
+    "client": ("csr-clients", False, True),
+    "peer": ("csr-peers", True, True),
+}
+# Rôles qui ne doivent JAMAIS être servis par la façade ACME publique (non
+# authentifiée) : ni autorisés dans config/acme, ni joignables par un chemin
+# ACME lié au rôle, ni rôle du répertoire générique (pki_middleware).
+RESERVED_CSR_ROLES = frozenset(role for role, _, _ in _CSR_USAGES.values())
+_EKU_ATTENDUS = {
+    "server": frozenset({x509.ExtendedKeyUsageOID.SERVER_AUTH}),
+    "client": frozenset({x509.ExtendedKeyUsageOID.CLIENT_AUTH}),
+    "peer": frozenset({x509.ExtendedKeyUsageOID.SERVER_AUTH, x509.ExtendedKeyUsageOID.CLIENT_AUTH}),
+}
 _CSR_MAX_PEM_BYTES = 16 * 1024
 # Durées historiques des autorités, appliquées à la CRÉATION quand l'appelant
 # n'en donne pas. Une PKI existante conserve ses plafonds (issue #206).
@@ -486,8 +505,8 @@ async def setup_pki_ca(lab_mode: bool = True,
             # ne doit jamais être pris pour une liste vide à écraser.
             closed, acme_roles = await run_blocking(_read_acme_setup, client)
             enable_acme = not closed if acme is None else acme
-            if enable_acme and _CSR_ROLE_NAME in acme_roles:
-                raise ValueError("Le rôle de signature de CSR ne peut pas être exposé par ACME")
+            if enable_acme and RESERVED_CSR_ROLES.intersection(acme_roles):
+                raise ValueError("Les rôles de signature de CSR ne peuvent pas être exposés par ACME")
 
             # Durées effectives (issue #206) : explicite > plafond existant > défaut.
             root_sec, root_ttl_eff = _resolve_ttl(
@@ -886,6 +905,7 @@ async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
                     try:
                         cert = x509.load_pem_x509_certificate(cert_pem.encode())
                         entry["not_after"] = cert.not_valid_after_utc.isoformat()
+                        entry["usage"] = _usage_from_cert(cert)
                         try:
                             san_ext = cert.extensions.get_extension_for_oid(
                                 x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME
@@ -1159,12 +1179,17 @@ def _validate_csr(csr_pem, domain: str):
     return csr, name
 
 
-def _ensure_csr_role(client, domain: str, ttl: str) -> None:
-    """Crée/met à jour (idempotent) le rôle `csr-servers` — restrictif sur tous les axes."""
+def _ensure_csr_role(client, domain: str, ttl: str, role: str = _CSR_ROLE_NAME,
+                     server_flag: bool = True, client_flag: bool = False) -> None:
+    """Crée/met à jour (idempotent) un rôle de signature de CSR — restrictif sur tous les axes.
+
+    Défauts = rôle `csr-servers` historique, à l'identique. Les rôles `csr-clients`
+    et `csr-peers` (#229) ne diffèrent QUE par leurs drapeaux d'usage.
+    """
     bao_step_sync(lambda: client.write(
-        f"{_INT_MOUNT}/roles/{_CSR_ROLE_NAME}",
-        server_flag=True,
-        client_flag=False,
+        f"{_INT_MOUNT}/roles/{role}",
+        server_flag=server_flag,
+        client_flag=client_flag,
         allow_any_name=False,
         allow_localhost=False,
         allow_ip_sans=False,
@@ -1190,18 +1215,65 @@ def _spki(key) -> bytes:
                             serialization.PublicFormat.SubjectPublicKeyInfo)
 
 
-async def sign_csr(csr_pem: str) -> dict:
+async def acme_generic_directory_safe() -> bool:
+    """Le répertoire ACME générique peut-il être servi publiquement ? (#229)
+
+    Vrai seulement si `config/acme.default_directory_policy` vaut `forbid` ou
+    `role:<rôle non réservé>`. Une politique non bornée à un rôle
+    (`sign-verbatim`, …), un rôle réservé, une configuration absente ou
+    illisible → faux : fermé par défaut. Lecture seule ; la réponse ACME
+    elle-même n'est jamais transmise si ce contrôle échoue.
     """
-    Signe une CSR sous le rôle restreint `csr-servers` (issue #206).
+    client = _get_hvac_client()
+    if not client:
+        return False
+    try:
+        cfg = await run_blocking(lambda: client.read(f"{_INT_MOUNT}/config/acme"))
+    except Exception as e:
+        logger.warning("Garde ACME : config/acme illisible (%s)", type(e).__name__)
+        return False
+    data = cfg.get("data") if isinstance(cfg, dict) else None
+    policy = data.get("default_directory_policy") if isinstance(data, dict) else None
+    if policy == "forbid":
+        return True
+    if isinstance(policy, str) and policy.startswith("role:"):
+        role = policy[len("role:"):]
+        return bool(role) and role not in RESERVED_CSR_ROLES
+    return False
+
+
+def _usage_from_cert(cert) -> str:
+    """Usage TLS d'un certificat d'après son EKU : server / client / peer / other."""
+    try:
+        ekus = frozenset(cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
+    except x509.ExtensionNotFound:
+        return "other"
+    for usage, attendus in _EKU_ATTENDUS.items():
+        if ekus == attendus:
+            return usage
+    return "other"
+
+
+async def sign_csr(csr_pem: str, usage: str = "server") -> dict:
+    """
+    Signe une CSR sous un rôle restreint fixe (issues #206, #229).
+
+    `usage` : `server` (défaut, rôle `csr-servers`, comportement historique),
+    `client` (rôle `csr-clients`, EKU clientAuth seul) ou `peer` (rôle
+    `csr-peers`, EKU serverAuth + clientAuth). Mêmes contrôles de CSR pour tous.
 
     La clé privée reste chez l'appelant : rien n'est généré, reçu ni rendu.
     Domaine et durée viennent de PKI_CSR_DOMAIN / PKI_CSR_TTL ; domaine vide =
     fonction désactivée. Le certificat rendu est contrôlé (un seul SAN, non-CA,
     même clé publique que la CSR, durée complète) avant d'être remis.
 
-    Returns: {status, dns_name, serial_number, certificate, ca_chain
+    Returns: {status, usage, dns_name, serial_number, certificate, ca_chain
               (intermédiaire(s) sans la racine), not_after, root_fingerprint_sha256}
     """
+    if not isinstance(usage, str) or usage not in _CSR_USAGES:
+        return {"status": "error", "error_type": "invalid_input",
+                "message": "usage invalide : server, client ou peer"}
+    role, server_flag, client_flag = _CSR_USAGES[usage]
     settings = get_settings()
     domain = (settings.pki_csr_domain or "").strip()
     if not domain:
@@ -1241,14 +1313,15 @@ async def sign_csr(csr_pem: str) -> dict:
             acme_roles = data.get("allowed_roles") if isinstance(data, dict) else None
         if (not isinstance(acme_roles, list)
                 or any(not isinstance(r, str) or not r.strip() for r in acme_roles)
-                or _CSR_ROLE_NAME in acme_roles
+                or RESERVED_CSR_ROLES.intersection(acme_roles)
                 or ("*" in acme_roles and not (acme_roles == ["*"] and _acme_closed(data)))):
             return {"status": "error", "error_type": "unsafe_configuration",
-                    "message": f"La configuration ACME autorise le rôle {_CSR_ROLE_NAME} "
-                               "(nommément ou par '*') : signature refusée. Relancer "
-                               "pki_ca_setup, qui restreint ACME au rôle acme-servers."}
+                    "message": "La configuration ACME autorise un rôle de signature de CSR "
+                               f"({', '.join(sorted(RESERVED_CSR_ROLES))}, nommément ou par '*') : "
+                               "signature refusée. Relancer pki_ca_setup, qui restreint ACME "
+                               "au rôle acme-servers."}
         try:
-            await run_blocking(_ensure_csr_role, client, domain, ttl)
+            await run_blocking(_ensure_csr_role, client, domain, ttl, role, server_flag, client_flag)
         except Exception as e:
             logger.error("sign_csr : configuration du rôle échouée : %s", type(e).__name__)
             return {"status": "error", "error_type": "backend_error",
@@ -1257,7 +1330,7 @@ async def sign_csr(csr_pem: str) -> dict:
     t0 = datetime.now(timezone.utc)
     try:
         resp = await bao_step(lambda: client.write(
-            f"{_INT_MOUNT}/sign/{_CSR_ROLE_NAME}", csr=csr_pem.strip(), ttl=ttl))
+            f"{_INT_MOUNT}/sign/{role}", csr=csr_pem.strip(), ttl=ttl))
         data = (resp or {}).get("data") or {}
     except Exception as e:
         err = str(e).lower()
@@ -1290,6 +1363,13 @@ async def sign_csr(csr_pem: str) -> dict:
         logger.error("sign_csr : certificat non conforme à la CSR validée (serial=%s)", serial)
         return {"status": "error", "error_type": "backend_error", "serial_number": serial,
                 "message": "Certificat signé non conforme à la CSR validée : non remis"}
+    # #229 : l'usage du certificat rendu doit être EXACTEMENT celui demandé. Un
+    # rôle mal configuré ou modifié dans OpenBao ne doit jamais faire remettre un
+    # certificat client là où un certificat serveur était attendu, ni l'inverse.
+    if _usage_from_cert(cert) != usage:
+        logger.error("sign_csr : EKU non conforme à l'usage %s (serial=%s)", usage, serial)
+        return {"status": "error", "error_type": "backend_error", "serial_number": serial,
+                "message": f"Certificat signé dont l'usage n'est pas « {usage} » : non remis"}
     shortfall = _validity_shortfall(cert, t0, ttl_seconds)
     if shortfall:
         logger.error("sign_csr : %s (serial=%s)", shortfall, serial)
@@ -1312,9 +1392,10 @@ async def sign_csr(csr_pem: str) -> dict:
     if not sync_ok:
         logger.error("❌ Sync S3 échouée après signature de CSR — durabilité inventaire compromise")
 
-    logger.info("✅ CSR signée : dns=%s serial=%s", name, serial)
+    logger.info("✅ CSR signée : usage=%s dns=%s serial=%s", usage, name, serial)
     return {
         "status": "ok",
+        "usage": usage,
         "dns_name": name,
         "serial_number": serial,
         "certificate": data["certificate"].strip() + "\n",

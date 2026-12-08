@@ -207,9 +207,9 @@ def _openssl_verify(tmp_path, root_pem: str, leaf_pem: str, chain_pem: str = "")
     return subprocess.run(cmd + [str(leaf)], capture_output=True, text=True).returncode == 0
 
 
-async def _sign(csr_pem: str) -> dict:
+async def _sign(csr_pem: str, usage: str = "server") -> dict:
     from mcp_vault.vault.pki_ca import sign_csr
-    return await sign_csr(csr_pem)
+    return await sign_csr(csr_pem, usage)
 
 
 # ── 1. Durées configurables ─────────────────────────────────────────────────
@@ -460,14 +460,17 @@ async def test_csr_non_conformes_refusees_sans_aucune_emission(pki):
     }
     before = _cert_count(client)
     failures = {}
-    for label, pem in cases.items():
-        result = await _sign(pem)
-        if result.get("error_type") != "csr_rejected" or "certificate" in result:
-            failures[label] = result
+    # #229 : la MÊME liste de refus vaut pour les trois usages.
+    for usage in ("server", "client", "peer"):
+        for label, pem in cases.items():
+            result = await _sign(pem, usage)
+            if result.get("error_type") != "csr_rejected" or "certificate" in result:
+                failures[(usage, label)] = result
     assert not failures, failures
     assert _cert_count(client) == before, "un refus ne doit rien émettre"
     # Le témoin conforme, lui, passe : les refus ne viennent pas d'un banc cassé.
-    assert (await _sign(ok_pem))["status"] == "ok"
+    for usage in ("server", "client", "peer"):
+        assert (await _sign(_csr(_name())[0], usage))["status"] == "ok", usage
 
 
 async def test_fonction_desactivee_sans_domaine_configure(pki):
@@ -761,9 +764,13 @@ async def _check_acme_http(pki, *, enabled, role="acme-servers"):
                     assert directory.status_code == 200, directory.text
                     assert directory.json()["newAccount"]
                 else:
+                    # #229 : un rôle de signature de CSR est refusé par la façade
+                    # elle-même (403), avant OpenBao ; les autres par OpenBao (404).
+                    from mcp_vault.vault.pki_ca import RESERVED_CSR_ROLES
+                    attendu = 403 if (role in RESERVED_CSR_ROLES and "/roles/" in prefix) else 404
                     for response in (directory, await http.post(f"{prefix}/new-account", json={}),
                                      await http.post(f"{prefix}/new-order", json={})):
-                        assert response.status_code == 404, (response.url, response.text)
+                        assert response.status_code == attendu, (response.url, response.text)
             root = await http.get("/pki/ca/root.pem")
             assert root.status_code == 200 and "BEGIN CERTIFICATE" in root.text
 
@@ -897,3 +904,134 @@ async def test_route_admin_de_signature_sur_openbao_reel(pki, tmp_path):
     code, refus = await signer(double)
     assert code == 400 and refus["error_type"] == "csr_rejected", refus
     assert _cert_count(client) == before + 1
+
+
+
+# ── 10. Usages client et pair (#229) ────────────────────────────────────────
+
+def _ekus(pem: str) -> set:
+    cert = x509.load_pem_x509_certificate(pem.encode())
+    return set(cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
+
+
+def _openssl_purpose(tmp_path, root_pem, result, purpose) -> bool:
+    tag = uuid.uuid4().hex[:8]
+    root, leaf, chain = (tmp_path / f"r-{tag}.pem", tmp_path / f"l-{tag}.pem", tmp_path / f"c-{tag}.pem")
+    root.write_text(root_pem)
+    leaf.write_text(result["certificate"])
+    chain.write_text(result["ca_chain"])
+    return subprocess.run(["openssl", "verify", "-purpose", purpose, "-CAfile", str(root),
+                           "-untrusted", str(chain), str(leaf)],
+                          capture_output=True, text=True).returncode == 0
+
+
+async def test_usages_eku_exacts_openssl_et_inventaire(pki, tmp_path):
+    from mcp_vault.vault.pki_ca import list_issued_certs
+    from cryptography.x509.oid import ExtendedKeyUsageOID as EKU
+    await _setup(root_ttl="219000h", int_ttl="8760h")
+    client = pki.bao.client
+    root_pem = await _root_pem()
+    attendu = {"server": ({EKU.SERVER_AUTH}, True, False),
+               "client": ({EKU.CLIENT_AUTH}, False, True),
+               "peer": ({EKU.SERVER_AUTH, EKU.CLIENT_AUTH}, True, True)}
+    serials = {}
+    for usage, (ekus, serveur, client_tls) in attendu.items():
+        result = await _sign(_csr(_name())[0], usage)
+        assert result["status"] == "ok" and result["usage"] == usage, result
+        assert _ekus(result["certificate"]) == ekus, (usage, _ekus(result["certificate"]))
+        assert _openssl_purpose(tmp_path, root_pem, result, "sslserver") is serveur, usage
+        assert _openssl_purpose(tmp_path, root_pem, result, "sslclient") is client_tls, usage
+        serials[result["serial_number"]] = usage
+        role = client.read(f"{_INT_MOUNT}/roles/csr-{ {'server': 'servers', 'client': 'clients', 'peer': 'peers'}[usage]}")
+        assert (role["data"]["server_flag"], role["data"]["client_flag"]) == (serveur, client_tls)
+    inventaire = (await list_issued_certs(limit=100))["certs"]
+    vus = {c["serial"]: c.get("usage") for c in inventaire if c["serial"] in serials}
+    assert vus == serials, vus
+
+
+async def test_certificat_client_revoque_figure_dans_la_crl(pki):
+    from mcp_vault.vault.pki_ca import revoke_cert
+    await _setup(root_ttl="219000h", int_ttl="8760h")
+    result = await _sign(_csr(_name())[0], "client")
+    assert result["status"] == "ok", result
+    assert (await revoke_cert(result["serial_number"]))["status"] == "ok"
+    from mcp_vault.vault.pki_ca import _read_intermediate_crl
+    crl = await _read_intermediate_crl()
+    serial = int(result["serial_number"].replace(":", "").replace("-", ""), 16)
+    assert crl.get_revoked_certificate_by_serial_number(serial) is not None
+
+
+async def test_droits_reels_par_usage_jeton_non_admin(pki):
+    from mcp_vault import server
+    from mcp_vault.auth.policies import PolicyStore
+    await _setup(root_ttl="219000h", int_ttl="8760h")
+    client = pki.bao.client
+    store = PolicyStore(SimpleNamespace(s3_endpoint_url="http://localhost:0", s3_bucket_name="b"))
+    store._save = MagicMock(return_value=True)
+    store._maybe_refresh = MagicMock()
+    store._available = True
+    for pid, allowed, denied in (("serveur", ["pki_sign_csr"], []),
+                                 ("client", ["pki_sign_csr", "pki_sign_csr:client"], []),
+                                 ("pair", ["pki_sign_csr", "pki_sign_csr:peer"], []),
+                                 ("pair-refuse", ["pki_sign_csr", "pki_sign_csr:peer"], ["pki_sign_csr:peer"])):
+        assert store.create(pid, allowed_tools=allowed, denied_tools=denied)["status"] == "created"
+    matrice = {("serveur", "server"): True, ("serveur", "client"): False, ("serveur", "peer"): False,
+               ("client", "client"): True, ("client", "peer"): False,
+               ("pair", "peer"): True, ("pair", "client"): False,
+               ("pair-refuse", "peer"): False, ("pair-refuse", "server"): True}
+    ecarts = {}
+    with patch("mcp_vault.auth.policies.get_policy_store", return_value=store):
+        for (pid, usage), autorise in matrice.items():
+            before = _cert_count(client)
+            with auth_context(_token(pid)):
+                result = await server.pki_sign_csr(csr=_csr(_name())[0], usage=usage)
+            obtenu = result.get("status") == "ok" and result.get("usage") == usage
+            emis = _cert_count(client) - before
+            if obtenu != autorise or emis != (1 if autorise else 0):
+                ecarts[(pid, usage)] = (result, emis)
+    assert not ecarts, ecarts
+
+
+async def test_roles_reserves_existants_jamais_servis_par_acme_apres_reconfiguration(pki):
+    """Rôles client/pair DÉJÀ créés, puis config/acme modifiée à la main : la
+    façade publique refuse, sign_csr refuse, le setup refuse d'activer ACME."""
+    from mcp_vault.pki_middleware import PkiMiddleware
+    from mcp_vault.vault.pki_ca import setup_pki_ca
+    await _setup(root_ttl="219000h", int_ttl="8760h")
+    client = pki.bao.client
+    for usage in ("client", "peer"):
+        assert (await _sign(_csr(_name())[0], usage))["status"] == "ok"
+
+    async def facade(path):
+        transmis, evenements = [], []
+
+        async def interne(scope, receive, send):
+            raise AssertionError("application interne atteinte")
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(event):
+            evenements.append(event)
+        with patch.object(PkiMiddleware, "_proxy_request",
+                          AsyncMock(side_effect=lambda *a, **k: transmis.append(a[-1]))):
+            await PkiMiddleware(interne)({"type": "http", "path": path, "method": "GET",
+                                          "query_string": b"", "headers": []}, receive, send)
+        statut = next((e["status"] for e in evenements if e["type"] == "http.response.start"), None)
+        return statut, len(transmis)
+
+    client.write(f"{_INT_MOUNT}/config/acme", enabled=True,
+                 allowed_roles=["acme-servers", "csr-peers"],
+                 default_directory_policy="role:acme-servers")
+    assert await facade(f"/v1/{_INT_MOUNT}/roles/csr-peers/acme/directory") == (403, 0)
+    assert await facade(f"/v1/{_INT_MOUNT}/roles/csr-clients/acme/new-order") == (403, 0)
+    assert await facade("/acme/directory") == (None, 1), "répertoire sûr : transmis"
+    for usage in ("server", "client", "peer"):
+        assert (await _sign(_csr(_name())[0], usage))["error_type"] == "unsafe_configuration"
+    refus = await setup_pki_ca(lab_mode=True, allowed_domains=["example.test"], acme=True)
+    assert refus["status"] == "error", refus
+
+    client.write(f"{_INT_MOUNT}/config/acme", enabled=True, allowed_roles=["*"],
+                 default_directory_policy="role:csr-peers")
+    assert await facade("/acme/directory") == (403, 0)
+    assert await facade(f"/v1/{_INT_MOUNT}/acme/new-order") == (403, 0)

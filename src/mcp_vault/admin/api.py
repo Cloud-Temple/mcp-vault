@@ -1835,9 +1835,10 @@ _SIGN_CSR_REFUS = {"csr_rejected", "feature_disabled", "invalid_input"}
 async def _api_pki_sign_csr(send, body):
     """POST /admin/api/pki/sign-csr — Signer une CSR (admin), parité MCP `pki_sign_csr`.
 
-    Corps : {"csr": "<PEM CERTIFICATE REQUEST>"}. Toutes les validations (un seul
-    SAN DNS sous PKI_CSR_DOMAIN, clé, durée…) restent dans `sign_csr`. Audit S3 :
-    nom DNS et serial, jamais la CSR, le certificat ni la chaîne.
+    Corps : {"csr": "<PEM CERTIFICATE REQUEST>", "usage": "server|client|peer"}
+    (`usage` facultatif, défaut server, #229). Toutes les validations (un seul
+    SAN DNS sous PKI_CSR_DOMAIN, clé, durée…) restent dans `sign_csr`. Journal
+    local : usage, nom DNS et serial, jamais la CSR, le certificat ni la chaîne.
     """
     from ..vault.pki_ca import sign_csr
     try:
@@ -1850,10 +1851,16 @@ async def _api_pki_sign_csr(send, body):
             "status": "error", "error_type": "invalid_input",
             "message": 'Corps JSON attendu : {"csr": "<PEM>"}.',
         })
-    result = await sign_csr(csr)
+    usage = data.get("usage", "server")
+    if not isinstance(usage, str) or usage not in ("server", "client", "peer"):
+        return await _json_response(send, 400, {
+            "status": "error", "error_type": "invalid_input",
+            "message": "`usage` : server, client ou peer.",
+        })
+    result = await sign_csr(csr, usage)
     ok = result.get("status") == "ok"
     log_audit("pki_sign_csr", "ok" if ok else "error",
-              detail=f"dns={str(result.get('dns_name', ''))[:64]} "
+              detail=f"usage={usage} dns={str(result.get('dns_name', ''))[:64]} "
                      f"serial={str(result.get('serial_number', ''))[:64]} "
                      f"error_type={'' if ok else result.get('error_type', '')}")
     code = 200 if ok else (400 if result.get("error_type") in _SIGN_CSR_REFUS else 500)

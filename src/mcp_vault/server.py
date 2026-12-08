@@ -13,6 +13,7 @@ Lifecycle :
 from .storage.admission import request_target
 from .storage.audit_call import audited_call
 
+from typing import Literal
 import logging
 import sys
 from pathlib import Path
@@ -1747,10 +1748,16 @@ async def pki_issue_cert(common_name: str, ttl: str = "720h",
 
 @mcp.tool()
 @audited_call
-async def pki_sign_csr(csr: str) -> dict:
+async def pki_sign_csr(csr: str,
+                       usage: Literal["server", "client", "peer"] = "server") -> dict:
     """
-    Signe une CSR (PEM) sous le rôle restreint `csr-servers` — la clé privée
-    reste chez l'appelant : rien n'est généré, reçu ni rendu.
+    Signe une CSR (PEM) sous un rôle restreint fixe — la clé privée reste chez
+    l'appelant : rien n'est généré, reçu ni rendu.
+
+    Usage (v0.30.0, #229) : `server` (défaut, inchangé : EKU serverAuth),
+    `client` (EKU clientAuth seul) ou `peer` (serverAuth + clientAuth, membre
+    d'un quorum TLS mutuel). La réponse indique l'usage appliqué : un serveur
+    antérieur à 0.30.0 ignore ce paramètre et ne le renvoie pas.
 
     Un seul SAN DNS, sous-domaine strict du domaine configuré sur l'instance
     (PKI_CSR_DOMAIN ; vide = fonction désactivée), clé EC P-256 ou plus, ni
@@ -1758,10 +1765,12 @@ async def pki_sign_csr(csr: str) -> dict:
     court que cette durée n'est jamais remis (refus explicite).
 
     Autorisation : admin, ou permission `write` + policy nommant `pki_sign_csr`
-    en toutes lettres dans `allowed_tools`.
+    en toutes lettres dans `allowed_tools` ; pour `client` / `peer`, la policy
+    doit AUSSI nommer `pki_sign_csr:client` / `pki_sign_csr:peer` (aucun joker).
 
     Args:
         csr: Demande de signature PEM (« CERTIFICATE REQUEST »).
+        usage: server (défaut), client ou peer.
 
     Returns: certificate (feuille PEM), ca_chain (intermédiaire(s) PEM, sans la
         racine : le serveur présente feuille + chaîne, le client ne garde que la
@@ -1770,14 +1779,15 @@ async def pki_sign_csr(csr: str) -> dict:
     from .auth.context import check_pki_sign_permission
     from .vault.pki_ca import sign_csr
 
-    perm_err = check_pki_sign_permission()
+    perm_err = check_pki_sign_permission(usage)
     if perm_err:
         return perm_err
 
-    result = await sign_csr(csr)
-    # Audit : ni le certificat ni la chaîne — seulement le nom et le serial.
+    result = await sign_csr(csr, usage)
+    # Audit : ni le certificat ni la chaîne — seulement l'usage, le nom et le serial.
     audit_result = {k: v for k, v in result.items() if k not in ("certificate", "ca_chain")}
-    _r("pki_sign_csr", audit_result, detail=f"dns={str(result.get('dns_name', ''))[:64]}")
+    _r("pki_sign_csr", audit_result,
+       detail=f"usage={usage} dns={str(result.get('dns_name', ''))[:64]}")
     return result
 
 
