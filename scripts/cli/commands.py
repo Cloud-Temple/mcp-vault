@@ -1001,9 +1001,13 @@ def pki_rotate_cmd(ctx, keep_old, overlap, int_ttl, output_json):
               help="Écrire le certificat PEM dans ce fichier (tel quel).")
 @click.option("--chain-out", type=click.Path(dir_okay=False, writable=True), default=None,
               help="Écrire la chaîne intermédiaire PEM dans ce fichier (tel quel).")
+@click.option("--usage", type=click.Choice(["server", "client", "peer"]), default="server",
+              show_default=True,
+              help="server : TLS serveur ; client : TLS client (ex. Patroni vers etcd) ; "
+                   "peer : serveur et client (ex. membre etcd). Serveur ≥ 0.30.0 pour client/peer.")
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
 @click.pass_context
-def pki_sign_csr_cmd(ctx, csr_file, cert_out, chain_out, output_json):
+def pki_sign_csr_cmd(ctx, csr_file, cert_out, chain_out, usage, output_json):
     """Signer une CSR (PEM) sous le rôle restreint de l'instance.
 
     \b
@@ -1011,13 +1015,23 @@ def pki_sign_csr_cmd(ctx, csr_file, cert_out, chain_out, output_json):
     La clé privée reste chez vous : seule la CSR est envoyée.
     Un seul nom DNS, sous le domaine configuré sur l'instance (PKI_CSR_DOMAIN).
     Rendu : certificat + chaîne intermédiaire (sans la racine).
-    Même autorisation que l'outil MCP pki_sign_csr.
+    Même autorisation que l'outil MCP pki_sign_csr ; client et peer exigent
+    en plus pki_sign_csr:client / pki_sign_csr:peer dans la policy.
     """
     csr = csr_file.read()
 
     async def _run():
         client = MCPClient(ctx.obj["url"], ctx.obj["token"])
-        result = await client.call_tool("pki_sign_csr", {"csr": csr})
+        args = {"csr": csr} if usage == "server" else {"csr": csr, "usage": usage}
+        result = await client.call_tool("pki_sign_csr", args)
+        # #229 : un serveur antérieur à 0.30.0 ignore `usage` et signerait un
+        # certificat SERVEUR. On vérifie l'usage appliqué AVANT d'écrire quoi que
+        # ce soit ; sans `usage` dans la réponse, seul l'usage serveur est admis.
+        if result.get("status") == "ok" and result.get("usage", "server") != usage:
+            result = {"status": "error", "error_type": "usage_not_applied",
+                      "message": f"Le serveur n'a pas appliqué l'usage « {usage} » "
+                                 f"(reçu : « {result.get('usage', 'absent')} ») : version "
+                                 "antérieure à 0.30.0 ? Aucun fichier écrit."}
         if result.get("status") == "ok":
             # Écriture binaire exacte : l'affichage Rich peut replier des lignes.
             for chemin, cle in ((cert_out, "certificate"), (chain_out, "ca_chain")):

@@ -314,6 +314,15 @@
         <h2>✍️ Signer une CSR</h2>
         <div class="help-text">La clé privée reste chez vous : seule la demande (CSR) est envoyée. Un seul nom DNS, sous le domaine <code id="pkiSignCsrDomain">—</code>.</div>
         <div class="form-group">
+            <label for="pkiSignCsrUsage">Usage du certificat</label>
+            <select id="pkiSignCsrUsage">
+                <option value="server">Serveur — présenté par un service TLS (défaut)</option>
+                <option value="client">Client — présenté par un client TLS (ex. Patroni vers etcd)</option>
+                <option value="peer">Pair — serveur et client à la fois (ex. membre d'un quorum etcd)</option>
+            </select>
+            <div class="help-text">Client et pair exigent les droits <code>pki_sign_csr:client</code> / <code>pki_sign_csr:peer</code> (admin : tous).</div>
+        </div>
+        <div class="form-group">
             <label for="pkiSignCsrPem">CSR (PEM) <span class="field-required">*</span></label>
             <textarea id="pkiSignCsrPem" class="mono-textarea" rows="8" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>
         </div>

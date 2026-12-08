@@ -20,7 +20,7 @@ function element(id) {
 }
 for (const id of ['page-pki', 'pkiSetupTitle', 'pkiSetupReplayNotice', 'pkiLabMode', 'pkiAcme',
     'pkiDomains', 'pkiLeafTtl', 'pkiRootTtl', 'pkiIntTtl', 'pkiRotateIntTtl', 'pkiSignCsrPem',
-    'pkiSignCsrDomain']) element(id);
+    'pkiSignCsrDomain', 'pkiSignCsrUsage']) element(id);
 
 const overlays = [];
 function fakeOverlay() {
@@ -88,7 +88,8 @@ function scenario({ acme = true, eab = 'new-account-required', total = 2, urls =
         '/pki/certs': (endpoint) => {
             const offset = Number(new URLSearchParams(endpoint.split('?')[1]).get('offset'));
             return { status: 'ok', total, offset, limit: 200,
-                certs: [{ serial, sans: ['pg-01.dbaas.example.test'], not_after: FUTUR, revoked: false }] };
+                certs: [{ serial, sans: ['pg-01.dbaas.example.test'], not_after: FUTUR, revoked: false,
+                          usage: 'peer' }] };
         },
         '/pki/roles': { status: 'ok', roles: roleNames },
         '/pki/roles/acme-servers': { status: 'ok', role_name: 'acme-servers',
@@ -235,6 +236,33 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     const ov = overlays[0];
     assert.deepStrictEqual(ov.created['data-pem'].map(e => e.value), ['CERT-PEM-CANARI', 'CHAINE-PEM-CANARI']);
     assert.ok(!ov.innerHTML.includes('CANARI'), 'PEM jamais injecté par innerHTML');
+    assert.strictEqual(elements.get('pkiSignCsrUsage').value, 'server', 'usage serveur par défaut');
+
+    /* 7 bis. #229 : usage client/pair envoyé ; réponse d'un serveur ancien refusée */
+    scenario();
+    server['/pki/sign-csr'] = (endpoint, options) => {
+        const corps = JSON.parse(options.body);
+        return { status: 'ok', dns_name: 'n.dbaas.example.test', serial_number: '9a',
+                 certificate: 'CERT-PEM-CANARI', ca_chain: 'CHAINE-PEM-CANARI', usage: corps.usage };
+    };
+    await pki.loadPki();
+    assert.ok(/<th>Usage<\/th>/.test(elements.get('page-pki').innerHTML) &&
+              elements.get('page-pki').innerHTML.includes('<td>pair</td>'), 'colonne Usage');
+    pki.openPkiSignCsr();
+    elements.get('pkiSignCsrPem').value = 'CSR-PEM';
+    elements.get('pkiSignCsrUsage').value = 'peer';
+    overlays.length = 0;
+    await pki.doPkiSignCsr();
+    assert.deepStrictEqual(sent('/pki/sign-csr').map(c => c.body), [{ csr: 'CSR-PEM', usage: 'peer' }]);
+    assert.strictEqual(overlays.length, 1, 'certificat pair affiché');
+    // Serveur antérieur à 0.30.0 : `usage` ignoré, absent de la réponse.
+    server['/pki/sign-csr'] = { status: 'ok', dns_name: 'n.dbaas.example.test', serial_number: '9b',
+                                certificate: 'CERT-PEM-CANARI', ca_chain: 'CHAINE-PEM-CANARI' };
+    elements.get('pkiSignCsrUsage').value = 'client';
+    overlays.length = 0; alerts = [];
+    await pki.doPkiSignCsr();
+    assert.strictEqual(overlays.length, 0, 'certificat serveur affiché comme client');
+    assert.ok(alerts.length === 1 && alerts[0].includes('0.30.0'), alerts);
 
     /* 8. Injection : aucune valeur serveur dans un attribut */
     const piege = 'https://x.test/" onmouseover=alert(1)//';
