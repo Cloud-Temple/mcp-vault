@@ -24,6 +24,7 @@ const STATUS_STYLES = {
 };
 
 const TOOL_LABELS = {
+    'pki_sign_csr:client': 'Signer CSR — usage client', 'pki_sign_csr:peer': 'Signer CSR — usage pair',
     system_health: 'Vérification santé', system_about: 'Infos service',
     vault_create: 'Création vault', vault_list: 'Liste vaults', vault_info: 'Détails vault',
     vault_update: 'Modification vault', vault_delete: 'Suppression vault',

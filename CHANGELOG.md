@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-08
+
+### PKI : certificats client et pair pour le TLS mutuel (#229)
+
+- `pki_sign_csr` accepte une option `usage` :
+  - `server` (défaut) : inchangé, EKU `serverAuth` ;
+  - `client` : EKU `clientAuth` seul (par exemple Patroni vers etcd) ;
+  - `peer` : `serverAuth` et `clientAuth` (membre d’un quorum etcd).
+
+  Les contrôles de la CSR sont les mêmes pour les trois usages : un seul
+  nom DNS sous `PKI_CSR_DOMAIN`, clé EC P-256 ou plus, ni joker, ni IP, ni
+  URI, ni usage d’autorité. L’usage du certificat rendu est vérifié, et un
+  écart n’est jamais remis. La réponse et l’inventaire indiquent l’usage
+  de chaque certificat.
+- Droits. Pour `client` et `peer`, la policy doit nommer en toutes lettres
+  `pki_sign_csr:client` ou `pki_sign_csr:peer` dans `allowed_tools`, en
+  plus de `pki_sign_csr`.
+  - Aucun joker n’accorde ce droit.
+  - Un refus dans `denied_tools` prime, qu’il soit exact ou par motif.
+  - **Un jeton existant dont la policy ne nomme que `pki_sign_csr` ne signe
+    que des certificats serveur.** Il faut ajouter explicitement l’entrée
+    qualifiée à sa policy.
+- La façade ACME publique ne sert jamais les rôles de signature de CSR
+  (`csr-servers`, `csr-clients`, `csr-peers`) :
+  - les chemins liés à ces rôles sont refusés en 403 avant OpenBao ;
+  - le répertoire générique est refusé si son rôle par défaut est l’un
+    d’eux ou n’est pas borné à un rôle, ou si la configuration est
+    illisible ;
+  - la signature et le setup refusent une configuration ACME qui les
+    autoriserait.
+- Disponible sur toutes les surfaces : outil MCP, API admin (`usage` dans
+  `POST /admin/api/pki/sign-csr`), CLI (`pki sign-csr --usage`, colonne
+  Usage dans `pki certs`) et console (choix de l’usage, colonne Usage,
+  entrées qualifiées dans l’éditeur de policies).
+- Transition. Un serveur antérieur à 0.30.0 ignore `usage` et signe un
+  certificat serveur. Vérifiez `usage` dans la réponse : la CLI et la
+  console refusent un certificat dont l’usage n’est pas celui demandé, et
+  n’écrivent alors rien.
+- `.env` : aucune variable ajoutée ni retirée. Le saut de numéro (0.26 →
+  0.30) marque l’importance du changement ; aucune rupture pour un
+  appelant existant.
+
 ## [0.26.0] — 2026-12-02
 
 - L’outil MCP `secret_write` accepte `create_only: true` pour une création

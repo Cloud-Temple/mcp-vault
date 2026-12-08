@@ -78,7 +78,7 @@ def test_signature_transmet_la_csr_exacte_et_audite_sans_pem():
             patch.object(api, "log_audit") as audit:
         code, reponse = _appel("/admin/api/pki/sign-csr", "POST", json.dumps({"csr": CSR}).encode())
     assert code == 200 and reponse == SIGNE
-    signe.assert_awaited_once_with(CSR)
+    signe.assert_awaited_once_with(CSR, "server")
     audit.assert_called_once()
     outil, statut = audit.call_args.args[:2]
     detail = audit.call_args.kwargs["detail"]
@@ -139,7 +139,7 @@ def _executer_pg(patches, signe):
 def test_postgresql_signature_dans_l_appel_audite_puis_cloture():
     vu = []
 
-    async def signer(csr):
+    async def signer(csr, usage):
         vu.append(current_audit_call.get().tool)
         return SIGNE
     terminal = AsyncMock()

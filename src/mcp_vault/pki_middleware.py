@@ -28,7 +28,8 @@ import re
 import httpx
 
 from .config import get_settings
-from .vault.pki_ca import _INT_MOUNT as _PKI_INT_MOUNT, _ROOT_MOUNT as _PKI_ROOT_MOUNT
+from .vault.pki_ca import (_INT_MOUNT as _PKI_INT_MOUNT, _ROOT_MOUNT as _PKI_ROOT_MOUNT,
+                           RESERVED_CSR_ROLES)
 
 logger = logging.getLogger("mcp-vault.pki-middleware")
 
@@ -86,17 +87,33 @@ class PkiMiddleware:
         # URL longue générée par OpenBao dans les réponses ACME directory
         # (ex: {base}/v1/_sys_pki_int/acme/new-nonce) — proxy direct vers OpenBao
         if path.startswith(f"/v1/{_PKI_INT_MOUNT}/acme/") or path == f"/v1/{_PKI_INT_MOUNT}/acme":
-            return await self._proxy_acme_long(scope, receive, send, path)
+            return await self._proxy_acme_long(scope, receive, send, path, generic=True)
 
         if _ROLE_ACME_PATH.fullmatch(path):
             if scope.get("method", "GET") not in ("GET", "HEAD", "POST"):
                 return await self._error(send, 405, "Method not allowed")
+            # #229 : les rôles de signature de CSR ne sont JAMAIS servis par la
+            # façade publique, quelle que soit la configuration d'OpenBao.
+            role = path.split("/roles/", 1)[1].split("/", 1)[0]
+            if role in RESERVED_CSR_ROLES:
+                logger.warning("⚠️ PkiMiddleware : ACME refusé pour le rôle réservé %s", role)
+                return await self._error(send, 403, "ACME not available for this role")
             return await self._proxy_acme_long(scope, receive, send, path)
 
         if path in ("/pki/ca/root.pem", "/pki/ca/chain.pem", "/pki/ca/crl.pem"):
             return await self._proxy_pki_ca(scope, receive, send, path)
 
         return await self.app(scope, receive, send)
+
+    async def _generic_directory_safe(self) -> bool:
+        """Répertoire générique : refusé si son rôle par défaut est réservé ou
+        non borné à un rôle, ou si la configuration est illisible (#229)."""
+        from .vault.pki_ca import acme_generic_directory_safe
+        try:
+            return await acme_generic_directory_safe()
+        except Exception as e:
+            logger.warning("⚠️ PkiMiddleware : contrôle ACME en échec (%s)", type(e).__name__)
+            return False
 
     async def _proxy_acme(self, scope, receive, send, path: str) -> None:
         settings = get_settings()
@@ -118,9 +135,13 @@ class PkiMiddleware:
                 return await self._error(send, 400, "Invalid query parameters")
             target += f"?{query_str}"
 
+        # #229 : contrôle du rôle du répertoire générique APRÈS la validation du
+        # chemin (un chemin piégé reste un 400) et AVANT toute transmission.
+        if not await self._generic_directory_safe():
+            return await self._error(send, 403, "ACME directory not available")
         await self._proxy_request(scope, receive, send, target)
 
-    async def _proxy_acme_long(self, scope, receive, send, path: str) -> None:
+    async def _proxy_acme_long(self, scope, receive, send, path: str, generic: bool = False) -> None:
         """Proxy du chemin natif ACME, générique ou lié à un rôle."""
         settings = get_settings()
         prefix = f"/v1/{_PKI_INT_MOUNT}"
@@ -138,6 +159,8 @@ class PkiMiddleware:
                 return await self._error(send, 400, "Invalid query parameters")
             target += f"?{query_str}"
 
+        if generic and not await self._generic_directory_safe():
+            return await self._error(send, 403, "ACME directory not available")
         await self._proxy_request(scope, receive, send, target)
 
     async def _proxy_pki_ca(self, scope, receive, send, path: str) -> None:

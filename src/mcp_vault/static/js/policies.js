@@ -185,6 +185,11 @@ async function openCreatePolicyModal() {
     if (_availableTools.length === 0) {
         const health = await api('/health');
         _availableTools = health.tools || [];
+        // #229 : droits d'usage de pki_sign_csr — pas des outils, mais des
+        // entrées que la policy doit nommer en toutes lettres.
+        if (_availableTools.includes('pki_sign_csr')) {
+            _availableTools = _availableTools.concat(['pki_sign_csr:client', 'pki_sign_csr:peer']);
+        }
     }
     _pathRuleCount = 0;
 

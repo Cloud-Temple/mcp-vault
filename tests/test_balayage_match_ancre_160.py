@@ -56,6 +56,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def _repertoire_acme_generique_sur():
+    """#229 : la façade vérifie le rôle du répertoire ACME générique (lecture de
+    config/acme) avant de transmettre. Ces tests portent sur d'autres propriétés
+    (chemins, transmission, pannes) : on déclare ce répertoire sûr. La garde
+    elle-même est testée dans tests/test_pki_csr_usages_229.py."""
+    from unittest.mock import AsyncMock, patch
+    with patch("mcp_vault.vault.pki_ca.acme_generic_directory_safe", AsyncMock(return_value=True)):
+        yield
+
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 os.environ.setdefault("MCP_SERVER_NAME", "mcp-vault-test")
 

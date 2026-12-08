@@ -283,10 +283,15 @@ def check_admin_permission() -> Optional[dict]:
 
 
 PKI_SIGN_TOOL = "pki_sign_csr"
+# Usages de signature au-delà du certificat serveur (#229) : chacun exige une
+# entrée de policy QUALIFIÉE nommée en toutes lettres (`pki_sign_csr:client`,
+# `pki_sign_csr:peer`). Ce ne sont pas des outils MCP.
+PKI_SIGN_USAGES = ("server", "client", "peer")
+PKI_SIGN_QUALIFIED = {u: f"{PKI_SIGN_TOOL}:{u}" for u in PKI_SIGN_USAGES if u != "server"}
 
 
-def check_pki_sign_permission() -> Optional[dict]:
-    """Garde de `pki_sign_csr` (issue #206) : émettre une identité TLS de confiance.
+def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
+    """Garde de `pki_sign_csr` (issues #206, #229) : émettre une identité TLS de confiance.
 
     Admin : autorisé. Non-admin : TOUTES les conditions suivantes.
     1. `check_policy` passe (denied_tools prioritaires, policy absente ou store
@@ -295,7 +300,18 @@ def check_pki_sign_permission() -> Optional[dict]:
     3. une policy est assignée ET elle nomme `pki_sign_csr` EN TOUTES LETTRES
        dans `allowed_tools`. Ni liste vide (« tout permis » ailleurs), ni joker
        (`pki_*`, `*`) : une policy existante ne gagne pas ce droit sans le dire.
+
+    Usages `client` et `peer` (#229), avec Q = `pki_sign_csr:<usage>`, EN PLUS :
+    4. Q n'est pas refusé par `denied_tools` (même règle de motifs que tout
+       outil : refus exact, `pki_sign_csr:*`, `pki_*`, `*`) ;
+    5. Q figure EXACTEMENT dans `allowed_tools` : aucun joker ne l'accorde.
+    Un jeton dont la policy ne nomme que `pki_sign_csr` ne signe donc que des
+    certificats serveur. Un refus est journalisé sous `pki_sign_csr`, l'usage en
+    détail (jamais sous le nom qualifié).
     """
+    if usage not in PKI_SIGN_USAGES:
+        return {"status": "error", "error_type": "invalid_input",
+                "message": "usage invalide : server, client ou peer"}
     token_info = current_token_info.get()
     if token_info is None:
         return {"status": "error", "error_type": "unauthenticated",
@@ -331,7 +347,29 @@ def check_pki_sign_permission() -> Optional[dict]:
     allowed = policy.get("allowed_tools") if isinstance(policy, dict) else None
     if not isinstance(allowed, list) or PKI_SIGN_TOOL not in allowed:
         return denied
-    return None
+    if usage == "server":
+        return None
+
+    qualified = PKI_SIGN_QUALIFIED[usage]
+    try:
+        # Même méthode que check_policy : les refus (exacts ou par motif) priment.
+        not_denied = store.is_tool_allowed(policy_id, qualified)
+    except PolicyStoreUnavailable:
+        return {"status": "error", "error_type": "policy_store_unavailable",
+                "message": f"PolicyStore indisponible — policy '{policy_id}' ne peut être vérifiée",
+                "policy_id": policy_id}
+    if not_denied and qualified in allowed:
+        return None
+    try:
+        from ..audit import log_audit
+        log_audit(PKI_SIGN_TOOL, "denied",
+                  detail=f"usage={usage} non autorisé par policy '{policy_id}'",
+                  client_name=token_info.get("client_name", "?"))
+    except Exception:
+        pass
+    return {"status": "error", "error_type": "permission_denied",
+            "message": f"L'usage « {usage} » exige une policy qui nomme explicitement "
+                       f"`{qualified}` dans allowed_tools (ni liste vide, ni joker), sans le refuser"}
 
 
 # ── Permission `wrap` — broker JIT non-admin (issue #115) ────────────────────

@@ -699,6 +699,7 @@ def show_pki_result(result: dict):
         table = Table(show_header=False)
         table.add_column("Champ", style="cyan bold", min_width=18)
         table.add_column("Valeur")
+        table.add_row("Usage", str(result.get("usage", "server")))
         table.add_row("Serial", str(result.get("serial_number", "?")))
         table.add_row("Expire", str(result.get("not_after", "?")))
         table.add_row("SHA-256 racine", str(result.get("root_fingerprint_sha256", "?")))
@@ -785,13 +786,14 @@ def show_pki_result(result: dict):
         table = Table(show_header=True)
         table.add_column("Série", style="cyan", min_width=20)
         table.add_column("SANs")
+        table.add_column("Usage")
         table.add_column("Expiration")
         table.add_column("Statut", min_width=8)
         for c in certs:
             sans = ", ".join(c.get("sans", [])) or "—"
             exp  = c.get("not_after", "?")[:19].replace("T", " ") if c.get("not_after") else "?"
             rev  = "[red]révoqué[/red]" if c.get("revoked") else "[green]actif[/green]"
-            table.add_row(c.get("serial", "?"), sans, exp, rev)
+            table.add_row(c.get("serial", "?"), sans, str(c.get("usage", "?")), exp, rev)
         console.print(table)
         return
 

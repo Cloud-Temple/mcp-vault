@@ -206,8 +206,9 @@ function _renderPkiPage(s) {
         const revokeBtn = (!c.revoked && isAdmin())
             ? `<button class="btn btn-sm btn-danger" onclick="pkiRevokeAt(${i})">Révoquer</button>` : '';
         return `<tr><td class="mono-small">${esc(c.serial)}</td><td>${esc(sans)}</td>
+            <td>${esc(PKI_USAGE_LABELS[c.usage] || c.usage || '—')}</td>
             <td>${esc(exp)}</td><td>${rev}</td><td>${revokeBtn}</td></tr>`;
-    }).join('') || '<tr><td colspan="5" class="empty-row">Aucun certificat émis</td></tr>';
+    }).join('') || '<tr><td colspan="6" class="empty-row">Aucun certificat émis</td></tr>';
 
     const first = _pki.total ? _pki.offset + 1 : 0;
     const last = _pki.offset + _pki.certs.length;
@@ -261,7 +262,7 @@ function _renderPkiPage(s) {
 
     <div class="section-title">Inventaire des certificats</div>
     <div class="table-wrapper"><table>
-        <thead><tr><th>Numéro de série</th><th>SANs</th><th>Expiration</th><th>Statut</th><th>Action</th></tr></thead>
+        <thead><tr><th>Numéro de série</th><th>SANs</th><th>Usage</th><th>Expiration</th><th>Statut</th><th>Action</th></tr></thead>
         <tbody>${certRows}</tbody></table></div>
     ${pager}`;
 }
@@ -394,8 +395,18 @@ async function doPkiRotate() {
     }
 }
 
+/* Usages TLS (#229) : libellés affichés et valeurs envoyées. */
+const PKI_USAGE_LABELS = { server: 'serveur', client: 'client', peer: 'pair', other: 'autre' };
+
+/* Usage effectivement appliqué ? Un serveur < 0.30.0 ignore `usage` et ne le
+   renvoie pas : seule la signature serveur est alors admise. */
+function pkiUsageApplique(result, demande) {
+    return (result.usage || 'server') === demande;
+}
+
 function openPkiSignCsr() {
     _setField('pkiSignCsrPem', '');
+    _setField('pkiSignCsrUsage', 'server');
     document.getElementById('pkiSignCsrDomain').textContent =
         (_pki.status && _pki.status.csr_domain) ? _pki.status.csr_domain : '—';
     openModal('modalPkiSignCsr');
@@ -403,8 +414,14 @@ function openPkiSignCsr() {
 
 async function doPkiSignCsr() {
     const csr = _field('pkiSignCsrPem').trim();
+    const usage = _field('pkiSignCsrUsage') || 'server';
     if (!csr) { alert('Collez la CSR (PEM).'); return; }
-    const result = await api('/pki/sign-csr', { method: 'POST', body: JSON.stringify({ csr }) });
+    const body = usage === 'server' ? { csr } : { csr, usage };
+    const result = await api('/pki/sign-csr', { method: 'POST', body: JSON.stringify(body) });
+    if (result.status === 'ok' && !pkiUsageApplique(result, usage)) {
+        alert(`Le serveur n'a pas appliqué l'usage « ${usage} » : version antérieure à 0.30.0 ? Certificat non affiché.`);
+        return;
+    }
     if (result.status === 'ok') {
         closeModal('modalPkiSignCsr');
         _pkiShowSignedCsr(result);
@@ -476,7 +493,7 @@ function _pkiShowIssuedCert(result) {
 }
 
 function _pkiShowSignedCsr(result) {
-    _pkiResultOverlay(`CSR signée — ${result.dns_name || '?'}`, [
+    _pkiResultOverlay(`CSR signée — ${result.dns_name || '?'} (${PKI_USAGE_LABELS[result.usage || 'server']})`, [
         ['success-banner', `Serial : ${result.serial_number || '?'} — expire : ${result.not_after || '?'}`],
         ['help-text', 'Installez le certificat et la chaîne sur le serveur ; les clients ne gardent que la racine. La clé privée est restée chez vous.'],
     ], [['Certificat', result.certificate], ['Chaîne intermédiaire (sans la racine)', result.ca_chain]]);
@@ -488,6 +505,6 @@ if (typeof module !== 'undefined' && module.exports) {
         _pki, loadPki, expiryBadgeState, PKI_SEUILS_AUTORITE, PKI_SEUILS_CRL, ttlFromSeconds, labModeFromEab, pkiSetupBody,
         pkiReplayReference, pkiReplayChanges, pkiRotateBody, openPkiSetup, openPkiReplay,
         doPkiSetup, openPkiRotate, doPkiRotate, openPkiSignCsr, doPkiSignCsr, pkiRevokeAt,
-        pkiCopyUrl, pkiPage, _renderPkiPage, PKI_REPLAY_EXPLANATION,
+        pkiCopyUrl, pkiPage, _renderPkiPage, pkiUsageApplique, PKI_REPLAY_EXPLANATION,
     };
 }

@@ -96,3 +96,52 @@ def test_ca_key_affiche_l_echeance_de_la_crl():
     assert resultat.exit_code == 0, resultat.output
     appel.assert_awaited_once_with("pki_ca_public_key", {})
     assert "2026-11-28T22:00:00+00:00" in resultat.output
+
+
+# ── #229 : option --usage ───────────────────────────────────────────────────
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("usage", ["client", "peer"])
+def test_sign_csr_usage_envoye_et_verifie_avant_ecriture(tmp_path, usage):
+    csr = tmp_path / "n.csr"
+    csr.write_text(CSR)
+    cert = tmp_path / "n.crt"
+    resultat, appel = _invoquer(["pki", "sign-csr", str(csr), "--usage", usage, "--cert-out", str(cert)],
+                                dict(SIGNE, usage=usage))
+    assert resultat.exit_code == 0, resultat.output
+    appel.assert_awaited_once_with("pki_sign_csr", {"csr": CSR, "usage": usage})
+    assert cert.read_bytes() == CERT.encode()
+
+
+def test_sign_csr_usage_serveur_par_defaut_inchange():
+    resultat, appel = _invoquer(["pki", "sign-csr", "-"], SIGNE, entree=CSR)
+    assert resultat.exit_code == 0, resultat.output
+    appel.assert_awaited_once_with("pki_sign_csr", {"csr": CSR})   # appel historique, sans usage
+
+
+@pytest.mark.parametrize("reponse", [SIGNE, dict(SIGNE, usage="server"), dict(SIGNE, usage="client")])
+def test_sign_csr_usage_non_applique_echec_sans_ecrire(tmp_path, reponse):
+    """Serveur ancien (réponse sans `usage`) ou usage différent : échec, et un
+    fichier préexistant n'est ni créé ni écrasé."""
+    csr = tmp_path / "n.csr"
+    csr.write_text(CSR)
+    cert = tmp_path / "n.crt"
+    cert.write_text("ANCIEN")
+    resultat, _ = _invoquer(["pki", "sign-csr", str(csr), "--usage", "peer", "--cert-out", str(cert)],
+                            reponse)
+    assert resultat.exit_code == 1, resultat.output
+    assert cert.read_text() == "ANCIEN"
+    assert "0.30.0" in resultat.output
+
+
+def test_inventaire_affiche_l_usage():
+    certs = {"status": "ok", "total": 2, "offset": 0, "limit": 100, "certs": [
+        {"serial": "aa:01", "sans": ["n.dbaas.example.test"], "not_after": "2027-01-01T00:00:00+00:00",
+         "revoked": False, "usage": "peer"},
+        {"serial": "aa:02", "sans": ["m.dbaas.example.test"], "not_after": "2027-01-01T00:00:00+00:00",
+         "revoked": False, "usage": "client"}]}
+    resultat, _ = _invoquer(["pki", "certs"], certs)
+    assert resultat.exit_code == 0, resultat.output
+    assert "Usage" in resultat.output and "peer" in resultat.output and "client" in resultat.output

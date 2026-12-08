@@ -8,7 +8,7 @@ Standalone PostgreSQL: [installation, four deployment paths and safe return](doc
 
 MCP Vault centralizes the secrets, access policies, and temporary credentials required by AI agents. It embeds [OpenBao](https://openbao.org/) for encryption and storage, adds an authenticated and policy-controlled MCP API, and provides an administration console and CLI.
 
-**Version**: 0.26.0 · **License**: [Apache-2.0](LICENSE)
+**Version**: 0.30.0 · **License**: [Apache-2.0](LICENSE)
 
 The image includes OpenBao 2.6.6 on Linux amd64 and arm64. Entity and group
 aliases are case-sensitive by default on newly created authentication mounts.
@@ -180,6 +180,14 @@ console. `pki status` and the console show the next CRL update. In the console,
 "Replay the configuration" does what `pki setup` does on an existing PKI:
 authorities and issued certificates are kept, while the ACME configuration,
 publication URLs and CRL settings are rewritten (a confirmation screen says so).
+
+Since 0.30.0, `pki_sign_csr` also signs **client** and **peer** certificates
+for mutual TLS (etcd, for example): `usage` option (`server` by default,
+`client`, `peer`; CLI `--usage`). CSR checks are unchanged. For `client` and
+`peer`, the policy must name `pki_sign_csr:client` or `pki_sign_csr:peer`
+explicitly, in addition to `pki_sign_csr`: an existing token does not gain
+this right by itself. The response states the usage applied; an older server
+ignores it, and both the CLI and the console detect that.
 
 ### Optional native operator TLS listener
 

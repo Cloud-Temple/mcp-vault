@@ -56,6 +56,14 @@ MCP_TOOL_NAMES = frozenset({
 })
 
 
+# Entrées de policy QUALIFIÉES (#229) : des droits d'usage de `pki_sign_csr`,
+# pas des outils MCP. Elles ne figurent pas dans MCP_TOOL_NAMES (catalogue des
+# outils, contrat d'audit) mais une policy peut les nommer, et un motif de
+# `denied_tools` peut les viser. Accordées seulement par nom EXACT
+# (auth.context.check_pki_sign_permission).
+QUALIFIED_POLICY_ENTRIES = frozenset({"pki_sign_csr:client", "pki_sign_csr:peer"})
+
+
 def pattern_designates_a_tool(pattern) -> bool:
     """`pattern` désigne-t-il au moins un outil réel ?
 
@@ -65,7 +73,7 @@ def pattern_designates_a_tool(pattern) -> bool:
     """
     if not isinstance(pattern, str) or not pattern:
         return False
-    return any(fnmatch.fnmatch(nom, pattern) for nom in MCP_TOOL_NAMES)
+    return any(fnmatch.fnmatch(nom, pattern) for nom in MCP_TOOL_NAMES | QUALIFIED_POLICY_ENTRIES)
 
 
 def inoperative_patterns(patterns) -> list:
