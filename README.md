@@ -8,7 +8,7 @@ Profil PostgreSQL standalone : [installation, quatre parcours et retour contrôl
 
 MCP Vault centralise les secrets, les politiques d’accès et les accès temporaires dont ont besoin des agents IA. Il embarque [OpenBao](https://openbao.org/) pour le chiffrement et le stockage, ajoute une API MCP protégée par authentification et politiques, puis fournit une console d’administration et une CLI.
 
-**Version** : 0.26.0 · **Licence** : [Apache-2.0](LICENSE)
+**Version** : 0.30.0 · **Licence** : [Apache-2.0](LICENSE)
 
 L’image embarque OpenBao 2.6.6 sur Linux amd64 et arm64. Pour tout nouveau
 montage d’authentification, les alias d’entités et de groupes sont sensibles à
@@ -182,6 +182,15 @@ prochaine mise à jour de la CRL. Dans la console, « Rejouer la configuration �
 fait ce que fait `pki setup` sur une PKI existante : les autorités et les
 certificats émis sont conservés, la configuration ACME, les adresses de
 publication et la CRL sont réécrites (un écran de confirmation le rappelle).
+
+Depuis 0.30.0, `pki_sign_csr` signe aussi des certificats **client** et
+**pair** pour le TLS mutuel (par exemple etcd) : option `usage` (`server` par
+défaut, `client`, `peer` ; CLI `--usage`). Les contrôles de la CSR sont les
+mêmes. Pour `client` et `peer`, la policy doit nommer en toutes lettres
+`pki_sign_csr:client` ou `pki_sign_csr:peer`, en plus de `pki_sign_csr` : un
+jeton existant ne gagne pas ce droit tout seul. La réponse indique l'usage
+appliqué ; un serveur antérieur l'ignore, et la CLI comme la console le
+détectent.
 
 ### Métadonnées PostgreSQL (profil opt-in)
 

@@ -171,7 +171,8 @@ def _autorite():
     cle_racine = ec.generate_private_key(ec.SECP256R1())
     cle_int = ec.generate_private_key(ec.SECP256R1())
     maintenant = datetime.now(timezone.utc)
-    nom = lambda cn: x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    def nom(cn):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     racine = (x509.CertificateBuilder().subject_name(nom("racine")).issuer_name(nom("racine"))
               .public_key(cle_racine.public_key()).serial_number(1)
               .not_valid_before(maintenant - timedelta(days=1)).not_valid_after(maintenant + timedelta(days=3650))
@@ -215,7 +216,8 @@ def _signataire_simule(ekus):
         if ekus is not None:
             constructeur = constructeur.add_extension(x509.ExtendedKeyUsage(list(ekus)), critical=False)
         cert = constructeur.sign(cle_int, hashes.SHA256())
-        pem = lambda c: c.public_bytes(serialization.Encoding.PEM).decode()
+        def pem(c):
+            return c.public_bytes(serialization.Encoding.PEM).decode()
         return {"data": {"certificate": pem(cert), "ca_chain": [pem(inter), pem(racine)],
                          "serial_number": "aa:bb"}}
     client.write.side_effect = write
