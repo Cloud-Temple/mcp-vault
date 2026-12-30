@@ -1,6 +1,6 @@
 # Architecture — MCP Vault
 
-> **Version** : 0.31.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
+> **Version** : 0.40.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
 > **Projet** : mcp-vault | **Licence** : Apache 2.0  
 > **Statut** : ✅ Implémenté — Production-ready (PKI interne v0.5.x + C18 v0.6.x)
 

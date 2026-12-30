@@ -1,6 +1,6 @@
 # Documentation Technique — MCP Vault
 
-> **Version** : 0.31.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
+> **Version** : 0.40.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
 > **Licence** : Apache 2.0 | **Statut** : ✅ Production-ready (audit V2.1 complété + PKI interne v0.5.1)
 
 ---
@@ -908,6 +908,26 @@ un audit systématique sans modifier la logique métier de chaque outil.
 
 Les refus de policy (`check_policy()` dans `context.py`) génèrent aussi un événement
 d'audit avec status `"denied"`.
+
+### 3.15 `personal/` — Coffres personnels *(v0.40.0)*
+
+Désactivé sauf `PERSONAL_VAULTS_ENABLED=true`, qui exige le profil PostgreSQL. Sans lui, `/personal/*` répond 404.
+
+| Module | Rôle |
+|---|---|
+| `api.py` | `/personal/api/v1/*`, jetons de poste ; `/admin/api/personal/*`, jetons admin, audités comme les autres routes |
+| `store.py` | Transactions : écriture idempotente par `mutation_id`, branches de conflit, récupération, purge |
+| `journal.py` | Retraits d'accès copiés dans OpenBao ; ferme le service si la base est plus ancienne que le journal |
+| `operator.py` | Création du schéma `vault_personal` et réouverture après restauration |
+| `validation.py`, `codes.py` | Formats acceptés, invitations, empreintes |
+
+- **Deux mondes d'identité étanches.** Un jeton de poste n'ouvre ni `/mcp` ni `/admin` ; un jeton MCP Vault, même
+  admin, et la clé d'amorçage n'ouvrent aucune route de poste. Aucun outil MCP ne touche aux coffres personnels.
+- **Le serveur ne vérifie pas la cryptographie**, il ne le peut pas : il contrôle tailles, formats et droits. Les
+  contrôles d'intégrité sont dans `client/core`.
+- Le droit du poste est relu **dans** la transaction : un retrait simultané l'emporte ou attend.
+- Exploitation : [docs/coffres-personnels.md](../../docs/coffres-personnels.md). Conception :
+  [COFFRES_PERSONNELS.md](COFFRES_PERSONNELS.md).
 
 ---
 

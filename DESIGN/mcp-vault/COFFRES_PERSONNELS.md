@@ -1,9 +1,20 @@
 # Coffres personnels, client de bureau et PKI multi-domaine
 
-> **Statut** : proposition pour la 0.40.0, **non validée, rien n'est développé**.
-> **Décidé par le pilote** : chiffrement sur le poste avec clé de recouvrement d'entreprise ; accès par
-> code d'invitation d'abord, SSO en option ; prévoir une PKI multi-domaine.
-> **À décider** : section 10.
+> **Statut** : développé pour la 0.40.0. Ce document garde la conception ; l'exploitation est dans
+> [docs/coffres-personnels.md](../../docs/coffres-personnels.md).
+> **Non fait** : relecture par un cryptologue, avis du DPO, périmètre de conformité (§9), SSO, signature des paquets.
+
+**Écarts entre cette conception et la 0.40.0**
+
+| Sujet | Conception | 0.40.0 |
+|---|---|---|
+| Journal des retraits (§5) | Deux exemplaires dans deux zones | **Un seul**, dans OpenBao, sauvegardé sur S3 toutes les 60 s. Une base et un OpenBao restaurés ensemble à une date antérieure perdent les retraits faits depuis, sans que rien ne le signale |
+| Réouverture sans preuve (§5) | Deux approbateurs | Une action de l'exploitant ; tous les postes sont retirés |
+| Changement de clé du séquestre (§4) | Signé par l'ancienne | Impossible : la clé d'une organisation ne change pas |
+| Sauvegarde de la base (§5) | 5 minutes de perte, 4 h de reprise | À la charge de l'exploitation ; rien n'est fourni ni mesuré |
+| Client (§7) | Touch ID, Windows Hello | Absents |
+| Client (§10) | Autre dépôt | Dans ce dépôt, dossier `client/` |
+| SSO (§3) | En option | Absent |
 
 ## 1. Ce qui est construit
 
@@ -286,22 +297,24 @@ nouveau service, un logiciel installé sur un poste, ni une procédure de récup
 
 Le périmètre et les responsabilités sont à écrire **avant** le développement.
 
-## 10. À décider
+## 10. Décisions
 
-| # | Question | Position proposée |
+Prises pendant le développement, **à confirmer par le pilote** :
+
+| # | Question | Retenu |
 |---|---|---|
-| 1 | PostgreSQL exigé pour les coffres personnels ? | Oui |
-| 2 | Combien de porteurs du séquestre, et qui ? | 3 sur 5, dont au moins un hors de l'exploitation |
-| 3 | Domaines sous une autorité, ou une autorité par domaine ? | Selon l'isolation voulue ; commencer par la première |
-| 4 | L'organisation couvre-t-elle aussi coffres de service et CA SSH ? | Oui dans le modèle, appliquée d'abord aux personnes et à la PKI |
-| 5 | Extension de navigateur dans la 0.40.0 ? | Non, version 3 |
-| 6 | Client dans ce dépôt ou un autre ? | Autre dépôt : cycles de version et de signature distincts |
-| 7 | Quel fournisseur SSO en premier ? | Celui déjà utilisé par Cloud Temple |
-| 8 | Délais : sauvegardes 35 jours, marqueurs 180 jours, clôture 90 jours ? | Oui, à confirmer par l'exploitation et le DPO |
+| 1 | PostgreSQL exigé ? | Oui |
+| 2 | Porteurs du séquestre | 3 sur 5 par défaut, réglable à la cérémonie. Qui : à désigner |
+| 3 | Domaines sous une autorité, ou une autorité par domaine ? | Plusieurs domaines sous l'autorité actuelle |
+| 4 | L'organisation couvre-t-elle coffres de service et CA SSH ? | Non, les personnes seulement |
+| 5 | Extension de navigateur ? | Non, version 3 |
+| 6 | Client dans ce dépôt ? | Oui, pour essayer client et serveur ensemble ; séparable plus tard |
+| 7 | Fournisseur SSO | Non décidé |
+| 8 | Délais | 30 jours en corbeille, 180 jours pour les marqueurs, 90 jours avant clôture |
 
-## 11. Avant de développer
+## 11. Avant la mise en service
 
-1. Décisions de la section 10, périmètre de la section 9.
+1. Décisions de la section 10 confirmées, périmètre de la section 9 établi.
 2. Relecture des sections 4 et 6 par un **cryptologue** : aucune relecture faite à ce jour n'a porté sur la
    cryptographie. Information des salariés validée par le DPO.
 3. Format des objets publié avec des vecteurs de test, vérifiés par deux implémentations.

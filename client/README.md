@@ -1,0 +1,96 @@
+# MCP Vault — application de bureau
+
+Coffre personnel pour macOS, Windows et Linux, adossé à un serveur MCP Vault 0.40 ou plus récent. Il s'ouvre
+aussi sans réseau. Mise en service côté serveur : [docs/coffres-personnels.md](../docs/coffres-personnels.md).
+
+> [!WARNING]
+> Cryptographie **non relue par un cryptologue**. Paquets **non signés** : macOS et Windows affichent un
+> avertissement. À réserver aux essais tant que ces deux points ne sont pas levés.
+
+## Utiliser
+
+1. Coller le lien d'invitation, choisir un mot de passe maître.
+2. **Imprimer ou noter la clé de compte.** Elle est demandée avec le mot de passe maître sur tout nouveau poste.
+   Sans poste ouvert, perdre l'un des deux impose une [récupération](../docs/coffres-personnels.md#récupérer-un-coffre).
+3. Importer ses fiches : 1Password (`.1pux`), Bitwarden (`.json` non chiffré) ou CSV. Le fichier exporté est en
+   clair : l'effacer ensuite.
+
+| Présent | Absent |
+|---|---|
+| Identifiants, notes, cartes, clés, codes à usage unique | Touch ID, Windows Hello |
+| Recherche, favoris, corbeille, historique des mots de passe | Remplissage dans le navigateur |
+| Générateur, mots de passe faibles ou réutilisés | Ouverture d'un lien `mcpvault://` par clic |
+| Copie effacée après 30 secondes, verrouillage automatique | Icône de barre système, raccourci global |
+| Conflits entre postes montrés, jamais tranchés en silence | Partage, lien avec les agents du poste |
+| Coffres de service, avec un jeton MCP Vault et ses droits | Mise à jour automatique |
+
+Copier une fiche dans un coffre de service la rend lisible par le serveur et par les agents autorisés.
+L'application le rappelle avant la copie.
+
+## Ce que l'application protège, et ce qu'elle ne protège pas
+
+- Sur le disque, tout est chiffré, sauf le nom de l'organisation, celui de la personne, l'adresse du serveur et
+  des compteurs. Jeton du poste et clé de compte sont dans le trousseau du système.
+- Un poste compromis pendant que le coffre est ouvert peut tout lire. Aucun gestionnaire de mots de passe ne
+  l'empêche.
+- Un poste retiré garde sa copie chiffrée. Le mot de passe maître et le trousseau de ce poste l'ouvrent encore.
+- Après un changement de mot de passe, l'ancien ouvre encore les **autres** postes jusqu'à leur première
+  ouverture avec le nouveau. C'est voulu : sinon un serveur hostile pourrait enfermer la personne dehors.
+
+## Cérémonie de la clé de récupération
+
+Elle permet à l'organisation de rouvrir un coffre après un départ ou un oubli. Celui qui réunit assez de parts
+peut lire **tous** les coffres de l'organisation.
+
+Avant : un poste isolé du réseau, au disque chiffré, cinq porteurs dont un au moins hors de l'exploitation,
+et cinq supports distincts.
+
+1. Créer la clé. Par défaut, 3 parts sur 5 suffisent (`--seuil`, `--porteurs`).
+
+   ```bash
+   mcp-vault-sequestre creer ceremonie
+   ```
+
+2. Noter l'**empreinte** affichée dans le procès-verbal. Elle servira à vérifier chaque invitation.
+3. Remettre à chaque porteur sa part, jamais deux au même endroit.
+4. Vérifier avec trois porteurs : ils saisissent la part qu'ils ont **reçue**, rien ne s'affiche.
+
+   ```bash
+   mcp-vault-sequestre verifier ceremonie/cle-publique.json
+   ```
+
+5. Donner `cle-publique.json`, et lui seul, à l'administrateur. Effacer le dossier et le poste.
+
+Refaire l'étape 4 une fois par an. Si trop de parts sont perdues, la récupération n'est plus possible, et cette
+version **ne sait pas changer la clé d'une organisation existante**.
+
+Récupération, sur un poste isolé, avec l'export téléchargé dans la console :
+
+```bash
+mcp-vault-sequestre recuperer export.json cle-publique.json sortie.json
+```
+
+`sortie.json` est **en clair** : n'en garder que le nécessaire, l'effacer le jour même.
+
+## Construire
+
+Rust stable et les [prérequis de Tauri 2](https://v2.tauri.app/start/prerequisites/). Depuis `client/` :
+
+| | |
+|---|---|
+| `core/` | Chiffrement, copie locale, synchronisation, import. Aucune interface |
+| `desk/` | Toute la logique de l'application, sans fenêtre : c'est elle qui est essayée |
+| `app/` | Fenêtre Tauri : une seule commande, transmise à `desk` ; interface HTML sans dépendance |
+| `escrow/` | `mcp-vault-sequestre`, sans réseau |
+
+```bash
+cargo test
+```
+
+```bash
+cd app && cargo tauri build
+```
+
+Les essais contre un vrai serveur, PostgreSQL et OpenBao demandent Docker, depuis la racine du dépôt :
+`tests/bench/personal_client.sh` (moteur et application) et `tests/bench/personal_stack.sh` (pile complète derrière
+le pare-feu, de la cérémonie à la récupération).

@@ -8,7 +8,7 @@ Standalone PostgreSQL: [installation, four deployment paths and safe return](doc
 
 MCP Vault centralizes the secrets, access policies, and temporary credentials required by AI agents. It embeds [OpenBao](https://openbao.org/) for encryption and storage, adds an authenticated and policy-controlled MCP API, and provides an administration console and CLI.
 
-**Version**: 0.31.0 · **License**: [Apache-2.0](LICENSE)
+**Version**: 0.40.0 · **License**: [Apache-2.0](LICENSE)
 
 The image includes OpenBao 2.6.6 on Linux amd64 and arm64. Entity and group
 aliases are case-sensitive by default on newly created authentication mounts.
@@ -31,6 +31,7 @@ The WAF ships with Caddy 2.11.9, Coraza 3.8.1 and OWASP CRS 4.25.2 LTS. To upgra
 - Bearer authentication required by default, with policies by tool, vault, and path.
 - Optional Mission JWT mode with token validation, local bindings, and fail-closed rejection.
 - Temporary access through single-use wrapping, SSH certificates, and an internal PKI.
+- Personal vaults and a [desktop application](client/README.md): each person has a vault that the server cannot read (0.40.0, PostgreSQL profile, optional). Setup and limits: [docs/coffres-personnels.md](docs/coffres-personnels.md) (French). The cryptography has not been reviewed by a cryptographer yet, and packages are unsigned.
 - Web console, CLI, and JSONL audit log.
 - Caddy/Coraza WAF included in the Docker Compose deployment.
 - Local persistence with synchronization to S3-compatible storage.
