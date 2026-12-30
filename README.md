@@ -175,6 +175,13 @@ variable est vide). Les durées de la racine et de l'intermédiaire se règlent 
 setup et à la rotation (`root_ttl`, `int_ttl`) ; un certificat plus court que
 demandé est refusé au lieu d'être tronqué en silence.
 
+Une même autorité peut signer pour plusieurs domaines :
+`PKI_CSR_DOMAIN=lan.exemple.fr,prod.exemple.fr`. Une policy ne signe que pour le
+premier, sauf si ses `pki_rules` en nomment d'autres, usage par usage
+(`policy create … --pki-rules '[{"domain":"prod.exemple.fr","usages":["server"]}]'`).
+Règles complètes et domaines emboîtés : voir le
+[contrat PKI](DESIGN/mcp-vault/TECHNICAL.md#311b-vaultpki_capy--pki-certificate-authority-v051).
+
 La signature de CSR et l'administration de la PKI sont disponibles sur toutes
 les surfaces : outil MCP `pki_sign_csr`, CLI (`pki sign-csr FICHIER --cert-out
 … --chain-out …`, `pki status`), API admin (`POST /admin/api/pki/sign-csr`,

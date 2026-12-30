@@ -174,6 +174,13 @@ variable is empty). Root and intermediate lifetimes are set at setup and
 rotation (`root_ttl`, `int_ttl`); a certificate shorter than requested is
 refused instead of being silently truncated.
 
+One authority can sign for several domains:
+`PKI_CSR_DOMAIN=lan.example.com,prod.example.com`. A policy only signs for the
+first one, unless its `pki_rules` name others, usage by usage
+(`policy create … --pki-rules '[{"domain":"prod.example.com","usages":["server"]}]'`).
+Full rules and nested domains: see the
+[PKI contract](DESIGN/mcp-vault/TECHNICAL.md#311b-vaultpki_capy--pki-certificate-authority-v051).
+
 CSR signing and PKI administration are available on every surface: MCP tool
 `pki_sign_csr`, CLI (`pki sign-csr FILE --cert-out … --chain-out …`,
 `pki status`), admin API (`POST /admin/api/pki/sign-csr`, admins only) and the
