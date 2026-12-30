@@ -103,6 +103,9 @@ def _action(name, body):
     if name == 'audit-expire':
         from .audit_maintenance import expire
         return expire(body)
+    if name in {"personal-schema-init", "personal-reopen", "personal-reopen-without-proof"}:
+        from ..personal.operator import action as personal_action
+        return personal_action(name, body)
     if name == "vault":
         bao_request("POST","sys/mounts/"+mount,{"type":"kv","options":{"version":"2"}})
         return {"status":"ok","created":True}
@@ -279,6 +282,7 @@ async def handle_operator(scope, receive, send):
     if s.metadata_operator_mode == "install":
         permitted |= {"vault","connections","schema-init","audit-upgrade","initial-admin",
                       "audit-maintenance-connection", "audit-expire", "audit-retention-close", "audit-retention-status",
+                      "personal-schema-init", "personal-reopen", "personal-reopen-without-proof",
                       "audit-retirement-upgrade", "audit-retention-inventory", "audit-retention-retire", "audit-retention-receipt"}
     elif s.metadata_operator_mode == "retention-only":
         permitted = RETENTION_ONLY_OPERATOR_ACTIONS

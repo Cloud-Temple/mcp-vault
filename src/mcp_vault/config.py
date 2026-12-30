@@ -75,11 +75,17 @@ class Settings(BaseSettings):
     metadata_batch_max_ids: int = Field(default=50, ge=1, le=100)
     metadata_initial_admin_hours: int = Field(default=24, ge=1, le=24)
     metadata_pg_durability: str = "standalone"
+    # Coffres personnels (v0.40.0) : exigent le profil PostgreSQL et leur propre schéma,
+    # créé par l'action opérateur `personal-schema-init`.
+    personal_vaults_enabled: bool = False
+    personal_sql_concurrency: int = Field(default=8, ge=1, le=32)
 
     @model_validator(mode="after")
     def validate_metadata(self):
         from .vault_ids import is_valid_vault_id
         import re
+        if self.personal_vaults_enabled and self.metadata_backend != "postgres":
+            raise ValueError("PERSONAL_VAULTS_ENABLED exige METADATA_BACKEND=postgres")
         if self.metadata_backend not in {"s3", "postgres"}:
             raise ValueError("METADATA_BACKEND invalide")
         if self.metadata_operator_mode not in {

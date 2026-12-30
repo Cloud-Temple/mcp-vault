@@ -206,6 +206,13 @@ async def _dispatch_admin_route(scope, receive, send, mcp, token_info):
             return await _json_response(send, 403, {"status": "error", "message": "Permission admin requise"})
         return await _api_audit(send, scope)
 
+    # Coffres personnels (v0.40.0) : gestion des personnes, admin seulement.
+    if path.startswith("/admin/api/personal/"):
+        if not is_admin:
+            return await _json_response(send, 403, {"status": "error", "message": "Permission admin requise"})
+        from ..personal.api import handle_admin
+        return await handle_admin(scope, receive, send, token_info)
+
     # SÉCURITÉ (issue #47) : reload JWKS = admin only (propagation urgente d'une
     # révocation de kid sans attendre le TTL du cache).
     if path == "/admin/api/auth/jwks/reload" and method == "POST":

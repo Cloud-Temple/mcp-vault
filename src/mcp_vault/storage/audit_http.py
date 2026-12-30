@@ -38,6 +38,10 @@ def route(scope):
     }
     if (method, path) in exact:
         return exact[method, path], ''
+    if path.startswith('/admin/api/personal/'):
+        from ..personal.api import admin_tool
+        tool = admin_tool(method, path)[0]
+        return (tool, '') if tool else None
     # Le routeur historique utilise le dernier segment, y compris pour les
     # alias imbriqués : conserver son auth et couvrir les mêmes dispatchs.
     if path.startswith('/admin/api/tokens/'):

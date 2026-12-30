@@ -2132,6 +2132,8 @@ def create_app():
     app = AuthMiddleware(app, mcp)
     app = HealthCheckMiddleware(app)
     app = AdminMiddleware(app, mcp)
+    from .personal.api import PersonalMiddleware
+    app = PersonalMiddleware(app)  # /personal/* : jetons d'appareil, étrangers à /mcp et /admin
     app = PkiMiddleware(app)  # couche la plus externe — /acme/* et /pki/ca/* sans auth
     app = RetentionOnlyMiddleware(app, settings)
 

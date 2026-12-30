@@ -21,6 +21,11 @@ TOOLS = MCP_TOOL_NAMES | {
     "token_list", "mission_binding_list", "mission_binding_get", "pki_ca_status",
     # Identifiant interne fermé de la préparation831, hors catalogue MCP.
     "fixture831_prepare_read",
+    # Coffres personnels (v0.40.0), API admin seulement : personal/api.py ADMIN_ROUTES.
+    "personal_org_list", "personal_org_create", "personal_person_list", "personal_person_create",
+    "personal_person_get", "personal_person_invite", "personal_person_suspend", "personal_person_resume",
+    "personal_person_hold", "personal_person_close", "personal_device_revoke", "personal_recovery_request",
+    "personal_recovery_approve", "personal_recovery_cancel", "personal_recovery_export",
 }
 PHASES = frozenset({"admission", "sql_step_committed", "bao_step_outcome", "compensation_outcome", "public_terminal"})
 OUTCOMES = frozenset({"admitted", "denied", "confirmed", "failed", "unknown", "completed", "incomplete"})
