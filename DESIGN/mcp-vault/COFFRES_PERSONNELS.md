@@ -159,10 +159,16 @@ ne doit être perdu.
 
 - Événements couverts : révocation d'appareil ou d'invitation, suspension, clôture, purge d'une fiche,
   changement de clés.
-- Il est stocké hors de la base, dans une autre zone. L'événement y est écrit **avant** d'être confirmé à
-  l'appelant. S'il est injoignable, le retrait s'applique tout de suite mais est annoncé « non confirmé ».
-- Les événements portent un numéro continu. Après restauration, si le journal est absent ou a un trou, le
-  service rouvre avec **tous les appareils suspendus** ; chacun est rétabli par la personne ou l'administrateur.
+- Il est stocké hors de la base, en **deux exemplaires dans deux zones**. L'événement est écrit dans les deux
+  **avant** d'être confirmé. Si l'un manque, le retrait s'applique tout de suite mais reste « non confirmé ».
+- Les événements portent un numéro continu, et chaque exemplaire garde à part le numéro du dernier confirmé.
+  Un numéro continu seul ne suffit pas : il ne montre pas que la **fin** du journal manque.
+- Après restauration, le journal est réputé complet si un exemplaire va sans trou jusqu'au plus grand dernier
+  numéro connu des deux. Sinon, ou si un seul exemplaire est lisible, sa complétude est inconnue et le service
+  personnel **reste fermé**. Les coffres de service rouvrent normalement.
+- Si la preuve est définitivement perdue, la réouverture est une décision exceptionnelle, à deux approbateurs :
+  chaque compte est revu un par un, tous les appareils sont enregistrés à nouveau, et chaque personne est
+  prévenue que des fiches purgées ont pu revenir. C'est alors une perte, annoncée comme telle.
 
 Condition de livraison : une restauration réussie depuis un environnement vide, chronométrée, puis refaite
 deux fois par an.
@@ -211,14 +217,14 @@ La révision est attribuée par le serveur, alors que le §4 la lie au chiffreme
 
 - Les marqueurs sont conservés 180 jours. Un poste absent plus longtemps ne peut plus synchroniser par
   différences : il recharge tout, et ses fiches modifiées hors ligne deviennent des propositions à confirmer.
-  Une fiche **purgée** ne revient donc jamais sans l'accord de la personne.
+  Une fiche **purgée** ne revient donc pas sans l'accord de la personne, sauf perte du journal des retraits (§5).
 - Le serveur annonce une **époque**, changée à chaque restauration. Si elle change, le client compare tout au
   lieu de signaler une attaque, et propose de renvoyer ce qui manque. C'est une chance de récupération, **pas
   une garantie** : ce qu'aucun poste n'a gardé est perdu, dans la limite des cinq minutes admises.
 - Un appareil enregistré pendant les minutes perdues est inconnu du serveur : il garde sa copie locale,
   s'enregistre à nouveau (invitation ou autre poste), puis propose ses modifications.
-- Un serveur compromis pourrait abuser de l'époque pour masquer un retour en arrière : son changement est toujours affiché, et le
-  client ne remplace jamais de lui-même une révision plus récente qu'il détient.
+- Un serveur compromis pourrait abuser de l'époque pour masquer un retour en arrière : son changement est
+  toujours affiché, et le client ne remplace jamais de lui-même une révision plus récente qu'il détient.
 
 ## 7. Client
 
