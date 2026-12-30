@@ -612,6 +612,10 @@ class LoggingMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             elapsed = round((time.monotonic() - t0) * 1000, 1)
+            quiet = path in self.QUIET_PATHS
+            # Chemin décodé par uvicorn : `%0d%0a` y forgeait des lignes de journal (#80).
+            from ..audit import sanitize_audit_field
+            method, path = sanitize_audit_field(method)[:16], sanitize_audit_field(path)[:500]
 
             # Stocker dans le ring buffer (toutes les requêtes)
             _activity_log.append({
@@ -623,7 +627,7 @@ class LoggingMiddleware:
             })
 
             # Log stderr (sauf health checks pour éviter le bruit)
-            if path not in self.QUIET_PATHS:
+            if not quiet:
                 print(
                     f"📡 {method} {path} → {status_code} ({elapsed}ms)",
                     file=sys.stderr,

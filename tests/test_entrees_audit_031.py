@@ -269,3 +269,21 @@ def test_refus_de_signature_non_nommee_journalise(journal, outils):
     finally:
         context.current_token_info.reset(marque)
     assert [(e["tool"], e["status"], e["client"]) for e in journal._buffer] == [("pki_sign_csr", "denied", "agent")]
+
+
+# ── Journal d'accès (#80) ──
+
+async def test_un_chemin_ne_forge_pas_de_ligne_dans_le_journal_d_acces(capsys):
+    from mcp_vault.auth import middleware
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 404, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    # Chemin tel qu'uvicorn le livre après décodage de %0d%0a, %C2%85 et %E2%80%A8.
+    chemin = "/mcp\r\nFAUX\x85FAUX\u2028" + "a" * 5000
+    await requete(middleware.LoggingMiddleware(app), "GET", chemin)
+    lignes = capsys.readouterr().err.splitlines()
+    assert len(lignes) == 1 and "404" in lignes[0] and len(lignes[0]) < 600
+    entree = middleware.get_activity_log()[-1]
+    assert len(entree["path"].splitlines()) == 1 and entree["path"].startswith("/mcp")

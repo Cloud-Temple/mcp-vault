@@ -313,7 +313,7 @@ async def list_secrets(vault_id: str, path: str = "") -> dict:
     except Exception as e:
         if "InvalidPath" in str(type(e).__name__) or "404" in str(e):
             return {"status": "ok", "vault_id": vault_id, "path": norm_path, "keys": [], "count": 0}
-        logger.error("❌ Erreur listing secrets %s/%r: %s", vault_id, norm_path, e)
+        logger.error("❌ Erreur listing secrets %s/%r: %s", vault_id, norm_path, type(e).__name__)
         return {"status": "error", "message": "Erreur backend OpenBao"}
 
 

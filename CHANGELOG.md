@@ -42,6 +42,7 @@
 - Chaque action REST est journalisée (#225). `pki_sign_csr` journalise le
   numéro de série et le refus de policy (#231).
 - Les refus anonymes sont regroupés par motif et par minute.
+- Un chemin d’URL ne peut plus forger de lignes dans le journal d’accès (#80).
 - Façade ACME publique : corps limité à 64 Kio, méthodes fermées.
 
 ### Performance
