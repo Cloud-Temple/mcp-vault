@@ -140,7 +140,7 @@ export async function settings() {
 function revoke(device) {
   confirmDialog(`Retirer « ${device.name} » ?`, "Il ne recevra plus rien et la clé de votre coffre sera changée. Ce qu'il a déjà lu doit être considéré comme connu : si ce poste est perdu ou volé, changez les mots de passe importants.", "Retirer ce poste", async () => {
     const done = await attempt(() => invoke("device_revoke", { id: device.device_id }));
-    if (done) toast(done.confirmed ? "Poste retiré, clé du coffre changée" : "Poste retiré. Copie de sécurité du retrait en attente sur le serveur");
+    if (done) toast("Poste retiré." + (done.rekeyed ? " Clé du coffre changée." : " La clé du coffre changera à la prochaine synchronisation.") + (done.confirmed ? "" : " Copie de sécurité du retrait en attente sur le serveur."));
     go("settings");
   }, "bad");
 }

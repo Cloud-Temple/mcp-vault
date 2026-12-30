@@ -59,6 +59,13 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![desk])
-        .run(tauri::generate_context!())
-        .expect("démarrage de la fenêtre");
+        .build(tauri::generate_context!())
+        .expect("démarrage de la fenêtre")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(Shared(Ok(desk))) = app.try_state::<Shared>().as_deref()
+            {
+                desk.leave();
+            }
+        });
 }

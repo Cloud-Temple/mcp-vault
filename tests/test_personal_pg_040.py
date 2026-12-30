@@ -535,7 +535,16 @@ def test_aucun_secret_dans_les_evenements(banc, person):
 
 @pytest.fixture
 def administration(banc, monkeypatch):
-    """API admin réelle, jusqu'à la vérification du jeton. Le magasin de jetons est en mémoire."""
+    """API admin réelle, jusqu'à la vérification du jeton. Les droits sont en mémoire, la ligne du jeton en base."""
+    from pathlib import Path
+    import mcp_vault.storage.postgres as postgres
+    from tests.personal_pg import ROLES
+    sql(banc, Path(postgres.__file__).with_name("schema").joinpath("001.sql").read_text())
+    sql(banc, f"GRANT USAGE ON SCHEMA vault_metadata TO {ROLES['app']}")
+    sql(banc, f"GRANT SELECT,UPDATE ON vault_metadata.tokens TO {ROLES['app']}")
+    for token in ("adm-a", "adm-b", "adm-c"):
+        sql(banc, "INSERT INTO vault_metadata.tokens(instance_id,token_hash,payload,revision) VALUES('banc',%s,'{}',1)",
+            (hashlib.sha256(token.encode()).hexdigest(),))
     from mcp_vault.admin import api as admin_api
     from mcp_vault.storage.postgres import request_facts
     infos = {"adm-a": ("alice", ["admin"]), "adm-b": ("bob", ["admin"]), "adm-c": ("carol", ["admin"]), "ecr": ("robot", ["read", "write"])}
@@ -552,7 +561,7 @@ def administration(banc, monkeypatch):
 
     async def app(scope, receive, send):
         from mcp_vault.auth.bearer import bearer_token
-        facts = request_facts.set({"owners": {}, "actor_hash": hashlib.sha256(bearer_token(scope).encode()).hexdigest()})
+        facts = request_facts.set({"owners": {}, "actor_revision": 1, "actor_hash": hashlib.sha256(bearer_token(scope).encode()).hexdigest()})
         try:
             await admin_api._handle_authenticated_admin(scope, receive, send, None)
         finally:
@@ -797,3 +806,90 @@ async def test_deux_suppressions_de_contenus_differents_restent_un_conflit(banc,
     sql(banc, "UPDATE vault_personal.items SET trashed_at=clock_timestamp()-interval '31 days'")
     assert store.maintain()["purged"] == 0
     assert (await device.sync())["items"][0]["branches"][0]["content"] == late["content"]
+
+
+# ── Troisième relecture ──────────────────────────────────────────────────────
+
+REVOKE = "UPDATE vault_metadata.tokens SET revision=revision+1,payload='{\"revoked\":true}' WHERE token_hash=%s"
+ADMIN_A = hashlib.sha256(b"adm-a").hexdigest()
+
+
+async def test_administrateur_revoque_pendant_sa_requete(banc, administration, person, device, monkeypatch):
+    """La révocation tombe entre l'entrée de la requête et son effet."""
+    gate = journal.gate
+
+    def revoked_meanwhile():
+        gate()
+        sql(banc, REVOKE, (ADMIN_A,))
+    monkeypatch.setattr(journal, "gate", revoked_meanwhile)
+    answer = await administration("adm-a")("POST", f"{ADMIN}people/{person}/suspend")
+    assert answer.status == 503
+    monkeypatch.setattr(journal, "gate", gate)
+    assert (await device("GET", API + "sync?since=0")).status == 200, "la suspension n'aurait pas dû avoir lieu"
+    # Témoin : un administrateur valide y parvient, et le poste n'est pas soumis à ce contrôle.
+    assert (await administration("adm-b")("POST", f"{ADMIN}people/{person}/suspend")).status == 200
+
+
+async def test_revocation_d_un_administrateur_attend_son_action_en_cours(banc, administration, person):
+    import psycopg
+    with admin(banc.db) as conn:
+        conn.execute("BEGIN")
+        conn.execute("SELECT 1 FROM vault_personal.principals FOR UPDATE")
+        task = asyncio.create_task(administration("adm-a")("POST", f"{ADMIN}people/{person}/suspend"))
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if sql(banc, "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")[0][0]:
+                break
+        else:
+            raise AssertionError("l'action n'a jamais attendu : l'essai ne prouve rien")
+        with admin(banc.db) as other, pytest.raises(psycopg.errors.LockNotAvailable):
+            other.execute("SET lock_timeout='200ms'")
+            other.execute(REVOKE, (ADMIN_A,))
+        conn.execute("COMMIT")
+    assert (await task).status == 200
+
+
+async def test_rien_ne_sert_pendant_une_intervention(banc, administration, person, device, monkeypatch):
+    """Restauration sans aucun retrait perdu : le journal ne voit rien, mais une annulation a disparu."""
+    from mcp_vault.config import get_settings
+    request = store.request_recovery("tok_x", "xavier", person, "départ sans passation")["recovery_id"]
+    store.approve_recovery(BOB, "yves", request)
+    store.approve_recovery(CAROL, "zoé", request)
+    restore = snapshot(banc.db)
+    store.cancel_recovery(ALICE, request)
+    restore()
+    monkeypatch.setenv("METADATA_OPERATOR_MODE", "install")
+    get_settings.cache_clear()
+    export = lambda: administration("adm-a")("POST", f"{ADMIN}recoveries/{request}/export")   # noqa: E731
+    for answer in (await export(), await device("GET", API + "sync?since=0")):
+        assert (answer.status, answer.json["error_type"]) == (503, "service_closed")
+    assert journal.reopen()["status"] == "ok"
+    monkeypatch.setenv("METADATA_OPERATOR_MODE", "disabled")
+    get_settings.cache_clear()
+    assert (await export()).json["error_type"] == "recovery_closed"
+    assert (await device("GET", API + "sync?since=0")).status == 200
+
+
+@pytest.mark.parametrize("without_proof", (False, True))
+async def test_retrait_copie_sans_que_la_tete_ait_suivi(banc, person, device, monkeypatch, without_proof):
+    first, stolen = await second(banc, device), await second(banc, device)
+    await device("DELETE", API + "devices/" + first.device_id)
+    restore = snapshot(banc.db)
+    real = journal._write
+
+    def broken(name, value, **options):
+        if name == "head":
+            raise journal.MetadataUnavailable("panne")
+        real(name, value, **options)
+    monkeypatch.setattr(journal, "_write", broken)
+    assert (await device("DELETE", API + "devices/" + stolen.device_id)).json["confirmed"] is False
+    monkeypatch.setattr(journal, "_write", real)
+    restore()
+    assert (await stolen("GET", API + "sync?since=0")).status == 503, "le poste retiré serait de nouveau accepté"
+    assert journal.reopen(without_proof=without_proof)["replayed"] == (0 if without_proof else 1)
+    assert (await stolen("GET", API + "sync?since=0")).status == 401
+    # Le journal continue normalement ensuite.
+    again = Device(banc.app)
+    assert (await again.enroll(store.invite(ALICE, person)["code"])).status == 200
+    store.revoke_device(ALICE, person, again.device_id)
+    assert journal.flush() is True

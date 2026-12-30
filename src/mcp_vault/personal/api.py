@@ -211,44 +211,56 @@ async def handle_admin(scope, receive, send, token_info):
     await _guarded(send, lambda: _admin_route(tool, ids, scope, receive, token_info))
 
 
+async def _admin(fn, *args):
+    """Le jeton de l'administrateur a pu être révoqué depuis l'entrée de la requête."""
+    def run():
+        mark = store.as_admin.set(True)
+        try:
+            return fn(*args)
+        finally:
+            store.as_admin.reset(mark)
+    return await run_blocking(run)
+
+
 async def _admin_route(tool, ids, scope, receive, token_info):
     actor, name = _actor(token_info)
     body = await read_json(scope, receive, 65536) if scope["method"] == "POST" else {}
     await run_blocking(journal.gate)
     if tool == "personal_org_list":
-        return await run_blocking(store.list_orgs)
+        return await _admin(store.list_orgs)
     if tool == "personal_org_create":
         v.exact(body, ("name", "escrow_public", "threshold", "shares"))
         shares = v.integer(body["shares"], "shares", 2, 16)
-        return await run_blocking(store.create_org, actor, v.text(body["name"], "name", 120), v.escrow(body["escrow_public"]),
+        return await _admin(store.create_org, actor, v.text(body["name"], "name", 120), v.escrow(body["escrow_public"]),
                                   v.integer(body["threshold"], "threshold", 2, shares), shares)
     if tool == "personal_person_list":
         org_id = v.exact(_query(scope), (), ("org_id",)).get("org_id")
-        return await run_blocking(store.list_principals, org_id and v.identifier(org_id, "org_id"))
+        return await _admin(store.list_principals, org_id and v.identifier(org_id, "org_id"))
     if tool == "personal_person_create":
         v.exact(body, ("org_id", "display_name"), ("email",))
-        return await run_blocking(store.create_principal, actor, v.identifier(body["org_id"], "org_id"),
+        return await _admin(store.create_principal, actor, v.identifier(body["org_id"], "org_id"),
                                   v.text(body["display_name"], "display_name", 120), v.text(body.get("email", ""), "email", 254, minimum=0))
     if tool == "personal_person_get":
-        return await run_blocking(store.person_detail, *ids)
+        return await _admin(store.person_detail, *ids)
     if tool == "personal_person_hold":
         v.exact(body, ("reason",))
-        return await run_blocking(store.hold, actor, *ids, v.text(body["reason"], "reason", 500, minimum=0))
+        return await _admin(store.hold, actor, *ids, v.text(body["reason"], "reason", 500, minimum=0))
     if tool == "personal_recovery_request":
         v.exact(body, ("reason",))
-        return await run_blocking(store.request_recovery, actor, name, *ids, v.text(body["reason"], "reason", 500, minimum=10))
+        return await _admin(store.request_recovery, actor, name, *ids, v.text(body["reason"], "reason", 500, minimum=10))
     v.exact(body, ())
     if tool == "personal_person_invite":
-        return await run_blocking(store.invite, actor, *ids)
+        return await _admin(store.invite, actor, *ids)
     if tool == "personal_recovery_approve":
-        return await run_blocking(store.approve_recovery, actor, name, *ids)
+        return await _admin(store.approve_recovery, actor, name, *ids)
     if tool == "personal_recovery_cancel":
-        return await run_blocking(store.cancel_recovery, actor, *ids)
+        return await _admin(store.cancel_recovery, actor, *ids)
     if tool == "personal_recovery_export":
-        return {"export": await run_blocking(store.download_recovery, actor, *ids)}
+        return {"export": await _admin(store.download_recovery, actor, *ids)}
     withdrawal = {"personal_person_suspend": store.suspend, "personal_person_resume": store.resume,
                   "personal_person_close": store.close, "personal_device_revoke": store.revoke_device}[tool]
-    return await _withdrawal(withdrawal, actor, *ids)
+    result = await _admin(withdrawal, actor, *ids)
+    return {**result, "confirmed": await run_blocking(journal.flush)}
 
 
 # ── Entretien périodique ─────────────────────────────────────────────────────

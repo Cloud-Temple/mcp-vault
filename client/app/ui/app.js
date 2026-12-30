@@ -82,6 +82,8 @@ function create(found) {
       check();
       if (master.value !== again.value) throw { message: "Les deux saisies diffèrent" };
       const { account_key } = await invoke("enroll_create", { master: master.value });
+      // Coffre ouvert : la surveillance du verrouillage retirera aussi l'écran de la clé.
+      S.app = await invoke("state");
       kit(account_key);
     }));
 }
@@ -341,7 +343,7 @@ setInterval(async () => {
 }, 3000);
 
 addEventListener("keydown", (e) => {
-  if (S.app?.stage !== "unlocked" || $("#layer").firstChild) return;
+  if (S.app?.stage !== "unlocked" || !$(".nav") || $("#layer").firstChild) return;
   const command = e.metaKey || e.ctrlKey;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
   if (command && e.key === "f") { e.preventDefault(); if (PAGES[S.view]) go("all").then(() => $(".search input").focus()); else $(".search input").focus(); }

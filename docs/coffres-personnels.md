@@ -89,7 +89,9 @@ La personne est prévenue sur ses postes, et chaque étape est au journal.
 Après restauration de la base, les coffres personnels restent fermés s'il manque des retraits d'accès (503,
 « fermés après une restauration »). Les coffres de service, eux, fonctionnent.
 
-1. Restaurer OpenBao, puis PostgreSQL. Démarrer en `METADATA_OPERATOR_MODE=install`.
+1. Restaurer OpenBao, puis PostgreSQL. Démarrer en `METADATA_OPERATOR_MODE=install` : les coffres personnels
+   restent fermés dans ce mode. **Ne pas démarrer autrement avant l'étape 2** : une récupération annulée depuis la
+   sauvegarde serait de nouveau exportable.
 2. Rouvrir, **même si le service paraît ouvert** : les postes savent ainsi qu'une restauration a eu lieu et
    proposent de renvoyer ce qui manque.
 
@@ -109,7 +111,8 @@ Après restauration de la base, les coffres personnels restent fermés s'il manq
    - un poste ajouté depuis la sauvegarde n'est plus reconnu. Avant de l'oublier pour le relier, recopier les fiches
      qui ne sont que là : **l'oubli les efface** ;
    - les demandes de récupération ouvertes sont annulées et à refaire ;
-   - une récupération téléchargée depuis la sauvegarde n'est plus signalée à la personne : le journal d'audit la garde.
+   - une récupération téléchargée depuis la sauvegarde ne leur est plus signalée, et sa trace d'audit est perdue avec
+     le reste de la base. Seule une copie externe de l'audit la garde.
 
 Faire l'exercice depuis un environnement vide avant la mise en service, puis deux fois par an.
 

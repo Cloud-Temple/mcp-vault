@@ -97,25 +97,40 @@ def _flush():
 def _problem():
     """Motif de fermeture, ou None si la base est au moins aussi récente que le journal."""
     head = _read("head")
+    # Écrit juste avant une panne, un retrait peut suivre la tête sans qu'elle le dise.
+    beyond = _read(str(head["n"] + 1)) if head else None
 
     def run(conn, meta):
-        row = None
+        row, follows = None, True
+        if beyond:
+            after = conn.execute("SELECT event FROM vault_personal.withdrawals WHERE instance_id=%s AND n=%s",
+                                 (store._instance(), head["n"] + 1)).fetchone()
+            follows = bool(after) and after["event"] == beyond["event"]
         if head:
             row = conn.execute("SELECT event FROM vault_personal.withdrawals WHERE instance_id=%s AND n=%s",
                                (store._instance(), head["n"])).fetchone()
         copied = conn.execute("SELECT count(*) AS n FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NOT NULL",
                               (store._instance(),)).fetchone()["n"]
-        return meta, row, copied
-    meta, row, copied = transaction(run, durable=False)
+        return meta, row, copied, follows
+    meta, row, copied, follows = transaction(run, durable=False)
     if head is None:
         return "personal_journal_missing" if copied else None
-    if row is None or _digest(row["event"]) != head["digest"]:
+    if row is None or _digest(row["event"]) != head["digest"] or not follows:
         return "personal_database_restored"
     return None if head["epoch"] == meta["epoch"] else "personal_epoch_mismatch"
 
 
-def gate(*, force=False):
-    """Refuse tout service personnel tant que la base et le journal ne concordent pas."""
+def gate():
+    """Refuse tout service personnel pendant une installation ou une restauration."""
+    if get_settings().metadata_operator_mode == "install":
+        # Une base restaurée peut contenir des accès ou des approbations retirés depuis : rien ne
+        # sert avant que l'exploitant ait rouvert, même si le journal ne montre aucun écart.
+        raise Refused(503, "service_closed", "Coffres personnels fermés pendant une intervention de l'exploitation")
+    _concordance()
+
+
+def _concordance(*, force=False):
+    """La base et le journal concordent, ou le service reste fermé."""
     now = time.monotonic()
     if force or _checked["at"] is None or now - _checked["at"] >= CHECK_SECONDS:
         problem = _problem()
@@ -190,6 +205,12 @@ def reopen(*, without_proof=False):
                 missing.append((n, entry["event"]))
             if missing and _digest(missing[-1][1]) != head["digest"]:
                 raise Refused(409, "journal_incomplete", "La fin du journal ne correspond pas à son dernier numéro")
+        # Retraits copiés sans que la tête ait suivi : ils comptent aussi, et leurs numéros sont pris.
+        taken = max(known, have) if without_proof else known
+        while (entry := _read(str(taken + 1))) is not None:
+            taken += 1
+            if not without_proof:
+                missing.append((taken, entry["event"]))
 
         def run(conn, meta):
             replayed = 0
@@ -210,7 +231,7 @@ def reopen(*, without_proof=False):
                              (store._instance(), n, store._json(event)))
                 replayed += 1
             conn.execute("UPDATE vault_personal.meta SET withdrawals=GREATEST(withdrawals,%s),epoch=%s WHERE instance_id=%s",
-                         (known, str(uuid.uuid4()), store._instance()))
+                         (taken, str(uuid.uuid4()), store._instance()))
             # Une invitation consommée pendant les minutes perdues redeviendrait utilisable.
             conn.execute("UPDATE vault_personal.invitations SET revoked_at=clock_timestamp() WHERE instance_id=%s AND revoked_at IS NULL "
                          "AND device_id IS NULL", (store._instance(),))
@@ -233,5 +254,5 @@ def reopen(*, without_proof=False):
             "UPDATE vault_personal.withdrawals SET journaled_at=clock_timestamp() WHERE instance_id=%s AND journaled_at IS NULL AND n<=%s",
             (store._instance(), done["n"])) and None)
         reset_for_tests()
-    gate(force=True)
+    _concordance(force=True)
     return {"status": "ok", "epoch": done["epoch"], "replayed": done["replayed"], "all_devices_revoked": without_proof}

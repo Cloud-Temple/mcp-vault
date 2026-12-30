@@ -716,7 +716,8 @@ impl Vault {
             }
             for value in page["items"].as_array().ok_or_else(broken)? {
                 let row: Row = serde_json::from_value(value.clone()).map_err(|_| broken())?;
-                weight += 512 + row.versions().map(|v| 512 + v.content.len() + v.wrapped_key.len()).sum::<usize>();
+                // Toute la ligne compte, pas seulement son contenu : chaque texte vient du serveur.
+                weight += 1024 + text(value).len();
                 if weight > self.pull_weight {
                     return Err(Error::Alert("le serveur envoie plus que ce qu'un coffre peut contenir".into()));
                 }

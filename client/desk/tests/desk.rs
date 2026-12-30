@@ -370,6 +370,12 @@ fn copie_effacee_sauf_si_autre_chose_a_ete_copie() {
     post.board.copy("texte de la personne").unwrap();
     std::thread::sleep(Duration::from_millis(5600));
     assert_eq!(post.board.now(), "texte de la personne");
+    // Fermeture avant l'échéance : même règle, sans attendre.
+    post.desk.leave();
+    assert_eq!(post.board.now(), "texte de la personne");
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    post.desk.leave();
+    assert_eq!(post.board.now(), "");
 }
 
 #[test]

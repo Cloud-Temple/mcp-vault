@@ -4,7 +4,7 @@
  *
  * Une réponse arrivée après un verrouillage ne doit rien afficher : ni la fenêtre d'un secret de
  * service, ni une page calculée avant. Le témoin (sans verrouillage) prouve que l'essai regarde
- * au bon endroit.
+ * au bon endroit. L'écran qui montre la clé de compte à la création se ferme aussi au verrouillage.
  */
 const fs = require('fs');
 const os = require('os');
@@ -50,13 +50,18 @@ root.append(body);
 for (const id of ['app', 'layer', 'toast']) { const n = new Node('div'); n.id = id; body.append(n); }
 const $ = (s) => root.querySelector(s);
 
-let stage = 'unlocked';
+let stage = 'welcome';
+const KEY = 'MV1-CLE-DE-COMPTE';
+let tick = null;            // surveillance périodique de l'interface
 const answers = {
     state: () => ({ version: '0', stage, stamp: 1, problem: null, settings: { theme: 'light', lock_minutes: 10, clipboard_seconds: 30 },
         account: { display_name: 'Dominique', org_name: 'Exemple', email: '', server: 'https://v.test' },
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
-    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
+    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; },
+    enroll: () => ({ exists: false, escrow_checked: true, account: { org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
+    enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; },
+    unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
 };
 let held = null;            // commande dont la réponse est retenue
 let release = () => {};
@@ -66,7 +71,7 @@ define('navigator', { platform: 'Linux' });
 define('matchMedia', () => ({ matches: false, addEventListener() {} }));
 define('addEventListener', () => {});
 define('requestAnimationFrame', () => {});
-define('setInterval', () => 0);
+define('setInterval', (fn) => { tick = fn; return 0; });
 define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
 define('window', { __TAURI__: { core: { invoke: async (_, { command }) => {
     const answer = answers[command]();
@@ -90,6 +95,18 @@ const click = async (text) => {
         fs.writeFileSync(path.join(folder, 'package.json'), '{"type":"module"}');
         await import(pathToFileURL(path.join(folder, 'app.js')));
         await settle();
+        const submit = async () => { await root.querySelector('form').listeners.submit({ preventDefault() {} }); await settle(); };
+        await submit();          // lien d'invitation
+        await submit();          // mot de passe maître
+        assert($('#app').textContent.includes(KEY), 'la clé de compte aurait dû être montrée');
+        await tick();
+        await settle();
+        assert($('#app').textContent.includes(KEY), 'la surveillance ne doit pas retirer la clé tant que le coffre est ouvert');
+        stage = 'locked';        // verrouillage par inactivité, décidé par le programme
+        await tick();
+        await settle();
+        assert(!$('#app').textContent.includes(KEY), 'clé de compte affichée sur un poste verrouillé');
+        await submit();
         for (const step of ['Coffres de service', 'web']) await click(step);
 
         // Témoin : sans verrouillage, la réponse tardive ouvre bien la fenêtre du secret.
@@ -109,8 +126,7 @@ const click = async (text) => {
         assert.equal($('#layer').children.length, 0, 'secret de service affiché après le verrouillage');
 
         // Une page préparée avant le verrouillage ne remplace pas l'écran verrouillé.
-        await root.querySelector('form').listeners.submit({ preventDefault() {} });
-        await settle();
+        await submit();
         assert(root.querySelector('nav'), 'le coffre aurait dû se rouvrir');
         held = 'health';
         await click('Santé');

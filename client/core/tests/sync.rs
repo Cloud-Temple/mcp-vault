@@ -724,7 +724,7 @@ fn serveur_qui_envoie_trop_abandonne_avant_de_remplir_la_memoire() {
     let counted = pages.clone();
     let row = json!({"item_id": id, "epoch": Uuid::new_v4(), "revision": 1, "change_seq": 1, "state": "live",
         "current": {"mutation_id": Uuid::new_v4(), "parent_epoch": null, "parent_revision": null, "state": "live", "generation": 1,
-                    "wrapped_key": "A".repeat(80), "content": "A".repeat(20_000), "created_at": "", "device_id": Uuid::new_v4()}, "branches": []});
+                    "wrapped_key": "A".repeat(80), "content": "", "created_at": "A".repeat(20_000), "device_id": Uuid::new_v4()}, "branches": []});
     let mut cursor = 1_000_000;
     a.line.on(move |method, path, answer| {
         answer.map(|mut page| {

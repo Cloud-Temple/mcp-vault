@@ -113,10 +113,28 @@ impl Clipboard for SystemClipboard {
     }
 }
 
-/// Efface plus tard, sur un autre fil.
-pub(crate) fn clear_later(board: std::sync::Arc<dyn Clipboard>, text: Zeroizing<String>, after: Duration) {
+/// Dernière valeur copiée et son numéro d'ordre, tant qu'elle n'est pas effacée.
+pub(crate) type Copied = std::sync::Arc<std::sync::Mutex<(u64, Option<Zeroizing<String>>)>>;
+
+pub(crate) fn clear_now(board: &dyn Clipboard, copied: &Copied) {
+    if let Some(text) = crate::hold(copied).1.take() {
+        board.clear_if(&text);
+    }
+}
+
+/// Efface plus tard, sur un autre fil, sauf si une autre valeur a été copiée entre-temps.
+pub(crate) fn clear_later(board: std::sync::Arc<dyn Clipboard>, copied: &Copied, text: Zeroizing<String>, after: Duration) {
+    let mine = {
+        let mut last = crate::hold(copied);
+        *last = (last.0 + 1, Some(text));
+        last.0
+    };
+    let copied = copied.clone();
     std::thread::spawn(move || {
         std::thread::sleep(after);
-        board.clear_if(&text);
+        let text = Some(&mut *crate::hold(&copied)).filter(|last| last.0 == mine).and_then(|last| last.1.take());
+        if let Some(text) = text {
+            board.clear_if(&text);
+        }
     });
 }

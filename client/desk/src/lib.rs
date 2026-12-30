@@ -68,6 +68,8 @@ pub struct Desk {
     settings: Mutex<Settings>,
     clock: Mutex<Clock>,
     problem: Mutex<Option<Value>>,
+    /// Dernière valeur copiée, à effacer si le programme se ferme avant l'heure.
+    copied: platform::Copied,
 }
 
 struct Clock {
@@ -141,6 +143,7 @@ impl Desk {
             settings: Mutex::new(settings),
             clock: Mutex::new(Clock { active: Instant::now(), beat: SystemTime::now(), synced: None }),
             problem: Mutex::new(None),
+            copied: platform::Copied::default(),
         };
         desk.load()?;
         Ok(desk)
@@ -194,6 +197,11 @@ impl Desk {
     /// fait QUE cela : aucun appel réseau ici, un serveur lent garderait sinon le coffre ouvert.
     pub fn tick(&self) -> bool {
         self.tick_at(Instant::now(), SystemTime::now())
+    }
+
+    /// À la fermeture : le fil qui devait effacer la copie s'arrête avec le programme.
+    pub fn leave(&self) {
+        platform::clear_now(&*self.clipboard, &self.copied);
     }
 
     /// Synchronise quand c'est l'heure, sur un autre fil que `tick`.
@@ -382,7 +390,7 @@ impl Desk {
                 let confirmed = vault.revoke_device(id()?)?;
                 // La clé du coffre est changée tout de suite, sans attendre le prochain passage.
                 self.sync(&vault);
-                json!({ "confirmed": confirmed })
+                json!({ "confirmed": confirmed, "rekeyed": hold(&self.problem).is_none() })
             }
             "account_key" => value(self.vault()?.account_key()?.as_str()),
             "change_password" => {
@@ -520,7 +528,7 @@ impl Desk {
     fn copy(&self, text: Zeroizing<String>) -> Result<Value> {
         let seconds = hold(&self.settings).clipboard_seconds;
         self.clipboard.copy(&text)?;
-        platform::clear_later(self.clipboard.clone(), text, Duration::from_secs(seconds.into()));
+        platform::clear_later(self.clipboard.clone(), &self.copied, text, Duration::from_secs(seconds.into()));
         Ok(json!({ "seconds": seconds }))
     }
 

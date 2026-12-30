@@ -8,9 +8,10 @@ import hashlib
 import json
 import threading
 import uuid
+from contextvars import ContextVar
 
 from ..config import get_settings
-from ..storage.postgres import MetadataUnavailable, connection, validate_durability
+from ..storage.postgres import MetadataUnavailable, connection, revalidate_actor, validate_durability
 from . import codes
 
 SCHEMA_VERSION = 1
@@ -53,6 +54,10 @@ def _instance():
     return get_settings().metadata_instance_id
 
 
+# Vrai pendant une action d'administration : son auteur est revérifié dans CHAQUE transaction.
+as_admin = ContextVar("personal_admin", default=False)
+
+
 def transaction(operation, *, durable=True, snapshot=False):
     """Exécute `operation(conn, meta)` et valide. Rien n'est écrit si elle lève.
 
@@ -65,6 +70,8 @@ def transaction(operation, *, durable=True, snapshot=False):
         try:
             if durable:
                 validate_durability(conn)
+            if as_admin.get():
+                revalidate_actor(conn)  # Verrou gardé jusqu'au COMMIT : une révocation l'emporte ou attend.
             meta = conn.execute(
                 "SELECT schema_version,epoch::text,withdrawals FROM vault_personal.meta WHERE instance_id=%s",
                 (_instance(),)).fetchone()

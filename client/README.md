@@ -20,7 +20,7 @@ aussi sans réseau. Mise en service côté serveur : [docs/coffres-personnels.md
 | Identifiants, notes, cartes, clés, codes à usage unique | Touch ID, Windows Hello |
 | Recherche, favoris, corbeille, historique des mots de passe | Remplissage dans le navigateur |
 | Générateur, mots de passe faibles ou réutilisés | Ouverture d'un lien `mcpvault://` par clic |
-| Copie effacée après 30 secondes, verrouillage automatique | Icône de barre système, raccourci global |
+| Copie effacée après 30 secondes ou à la fermeture, verrouillage automatique | Icône de barre système, raccourci global |
 | Conflits entre postes montrés, jamais tranchés en silence | Partage, lien avec les agents du poste |
 | Coffres de service, avec un jeton MCP Vault et ses droits | Mise à jour automatique |
 
