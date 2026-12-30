@@ -147,6 +147,27 @@ jobs:
       - name: Exécuter la suite de tests dans l'image
         run: docker run --rm mcp-vault:ci-test
 
+  # Coffres personnels (v0.40.0) : PostgreSQL et OpenBao réels, puis le client Rust
+  # contre ce même serveur. La suite précédente n'a pas de base et saute ces essais ;
+  # ici, une base absente est un échec.
+  coffres-personnels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Construire l'image de test
+        run: docker build --target test -t mcp-vault:ci-test .
+
+      - name: Serveur sur PostgreSQL et OpenBao réels
+        run: tests/bench/personal_pg.sh mcp-vault:ci-test
+
+      - name: Client Rust contre le vrai serveur
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          tests/bench/personal_client.sh mcp-vault:ci-test --locked
+
   # Banc du WAF RÉEL (#118). Construit l'image waf/ et la démarre devant un
   # backend factice qui journalise ce qu'il reçoit, devant l'image de
   # production mcp-vault (mode dégradé) et en TLS/HTTP/2. Il vérifie que /mcp

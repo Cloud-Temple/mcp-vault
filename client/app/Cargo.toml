@@ -1,0 +1,21 @@
+[package]
+name = "mcp-vault-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Application de bureau MCP Vault"
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+mcp-vault-core = { path = "../core" }
+mcp-vault-desk = { path = "../desk" }
+open = "5"
+serde_json = "1.0.158"
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
