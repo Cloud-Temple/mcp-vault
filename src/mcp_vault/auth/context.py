@@ -292,6 +292,20 @@ PKI_SIGN_USAGES = ("server", "client", "peer")
 PKI_SIGN_QUALIFIED = {u: f"{PKI_SIGN_TOOL}:{u}" for u in PKI_SIGN_USAGES if u != "server"}
 
 
+def _read_signing_policy(policy_id: str) -> tuple:
+    """(policy, None), ou (None, erreur) si le magasin ne peut pas répondre."""
+    from .policies import get_policy_store, PolicyStoreUnavailable
+    store = get_policy_store()
+    try:
+        if store:
+            return store.get(policy_id), None
+    except PolicyStoreUnavailable:
+        pass
+    return None, {"status": "error", "error_type": "policy_store_unavailable",
+                  "message": f"PolicyStore indisponible — policy '{policy_id}' ne peut être vérifiée",
+                  "policy_id": policy_id}
+
+
 def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
     """Garde de `pki_sign_csr` (issues #206, #229) : émettre une identité TLS de confiance.
 
@@ -310,6 +324,8 @@ def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
     Un jeton dont la policy ne nomme que `pki_sign_csr` ne signe donc que des
     certificats serveur. Un refus est journalisé sous `pki_sign_csr`, l'usage en
     détail (jamais sous le nom qualifié).
+
+    Le DOMAINE n'est pas jugé ici : voir `check_pki_domain_permission`.
     """
     if usage not in PKI_SIGN_USAGES:
         return {"status": "error", "error_type": "invalid_input",
@@ -340,18 +356,9 @@ def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
     policy_id = token_info.get("policy_id", "")
     if not isinstance(policy_id, str) or not policy_id:
         return refuse()
-    from .policies import get_policy_store, PolicyStoreUnavailable
-    store = get_policy_store()
-    if not store:
-        return {"status": "error", "error_type": "policy_store_unavailable",
-                "message": f"PolicyStore indisponible — policy '{policy_id}' ne peut être vérifiée",
-                "policy_id": policy_id}
-    try:
-        policy = store.get(policy_id)
-    except PolicyStoreUnavailable:
-        return {"status": "error", "error_type": "policy_store_unavailable",
-                "message": f"PolicyStore indisponible — policy '{policy_id}' ne peut être vérifiée",
-                "policy_id": policy_id}
+    policy, store_err = _read_signing_policy(policy_id)
+    if store_err:
+        return store_err
     allowed = policy.get("allowed_tools") if isinstance(policy, dict) else None
     if not isinstance(allowed, list) or PKI_SIGN_TOOL not in allowed:
         return refuse()
@@ -359,9 +366,10 @@ def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
         return None
 
     qualified = PKI_SIGN_QUALIFIED[usage]
+    from .policies import get_policy_store, PolicyStoreUnavailable
     try:
         # Même méthode que check_policy : les refus (exacts ou par motif) priment.
-        not_denied = store.is_tool_allowed(policy_id, qualified)
+        not_denied = get_policy_store().is_tool_allowed(policy_id, qualified)
     except PolicyStoreUnavailable:
         return {"status": "error", "error_type": "policy_store_unavailable",
                 "message": f"PolicyStore indisponible — policy '{policy_id}' ne peut être vérifiée",
@@ -378,6 +386,51 @@ def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
     return {"status": "error", "error_type": "permission_denied",
             "message": f"L'usage « {usage} » exige une policy qui nomme explicitement "
                        f"`{qualified}` dans allowed_tools (ni liste vide, ni joker), sans le refuser"}
+
+
+def check_pki_domain_permission(domain: str, usage: str) -> Optional[dict]:
+    """Droit par domaine de `pki_sign_csr` (#211), EN PLUS de `check_pki_sign_permission`.
+
+    `domain` est le domaine CONFIGURÉ dont relève la CSR (`csr_parent_domain`, le plus
+    précis). Admin : tous. Policy sans `pki_rules` : domaine historique seulement.
+    Policy avec `pki_rules` : il faut une règle portant ce domaine EXACT et cet usage ;
+    un droit sur `exemple.fr` ne couvre donc pas `prod.exemple.fr` configuré à part.
+    Règles illisibles = refus.
+    """
+    token_info = current_token_info.get()
+    if token_info is None:
+        return {"status": "error", "error_type": "unauthenticated",
+                "message": "Authentification requise"}
+    if "admin" in token_info.get("permissions", []):
+        return None
+
+    policy_id = token_info.get("policy_id", "")
+    policy, store_err = _read_signing_policy(policy_id)
+    if store_err:
+        return store_err
+    if isinstance(policy, dict):
+        if "pki_rules" not in policy:
+            from ..vault.pki_ca import csr_domains
+            granted = [domain] == csr_domains()[:1]
+        else:
+            from .policies import normalize_pki_rules
+            try:
+                granted = any(rule["domain"] == domain and usage in rule["usages"]
+                              for rule in normalize_pki_rules(policy["pki_rules"]))
+            except ValueError:
+                granted = False
+        if granted:
+            return None
+
+    try:
+        from ..audit import log_audit
+        log_audit(PKI_SIGN_TOOL, "denied",
+                  detail=f"usage={usage} domaine={domain} non autorisé par policy '{policy_id}'",
+                  client_name=token_info.get("client_name", "?"))
+    except Exception:
+        pass
+    return {"status": "error", "error_type": "permission_denied",
+            "message": f"La policy n'autorise pas l'usage « {usage} » de `{PKI_SIGN_TOOL}` pour ce domaine"}
 
 
 # ── Permission `wrap` — broker JIT non-admin (issue #115) ────────────────────

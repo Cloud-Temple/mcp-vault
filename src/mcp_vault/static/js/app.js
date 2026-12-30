@@ -26,6 +26,7 @@ const ACTIONS = {
     promptOperatorSshAccess, doOperatorSshAccess,
     openCreateTokenModal, doCreateToken, openEditTokenAt, doUpdateToken, revokeToken, purgeRevokedTokens,
     openPolicy, selectPolicy, backToPolicies, openCreatePolicyModal, doCreatePolicy, deletePolicy, addPathRule, removePathRule,
+    addPkiRule, removePkiRule,
     filterAuditVault, filterAuditSince, filterAuditAlerts, clearAuditFilters, toggleAuditRefresh,
     openPkiSetup, openPkiReplay, doPkiSetup, openPkiRotate, doPkiRotate, openPkiSignCsr, doPkiSignCsr,
     doPkiIssue, pkiRevokeAt, pkiCopyUrl, pkiPage,
@@ -33,6 +34,7 @@ const ACTIONS = {
 const CHANGES = {
     secretType: value => renderSecretFields(value),
     policyMode: () => _updateToolModeVisibility(),
+    pkiRulesMode: () => _updatePkiRulesVisibility(),
     auditCategory: value => setAuditFilter('category', value),
     auditStatus: value => setAuditFilter('status', value),
 };

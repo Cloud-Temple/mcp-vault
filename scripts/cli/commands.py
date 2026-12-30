@@ -1016,7 +1016,8 @@ def pki_sign_csr_cmd(ctx, csr_file, cert_out, chain_out, usage, output_json):
     \b
     CSR_FILE : fichier PEM, ou « - » pour l'entrée standard.
     La clé privée reste chez vous : seule la CSR est envoyée.
-    Un seul nom DNS, sous le domaine configuré sur l'instance (PKI_CSR_DOMAIN).
+    Un seul nom DNS, sous un domaine configuré sur l'instance (PKI_CSR_DOMAIN)
+    et ouvert à votre policy (pki_rules).
     Rendu : certificat + chaîne intermédiaire (sans la racine).
     Même autorisation que l'outil MCP pki_sign_csr ; client et peer exigent
     en plus pki_sign_csr:client / pki_sign_csr:peer dans la policy.
@@ -1093,9 +1094,10 @@ def policy_group(ctx):
     Sous-commandes : create, list, get, delete.
 
     \b
-    Une policy contrôle 3 niveaux d'accès :
+    Une policy contrôle 4 niveaux d'accès :
       - allowed_tools / denied_tools : quels outils MCP (wildcards: ssh_*)
       - path_rules  : quels vaults et quels chemins de secrets
+      - pki_rules   : quels domaines et usages pour pki_sign_csr
     Les denied_tools sont TOUJOURS prioritaires sur les allowed_tools.
     """
     pass
@@ -1108,9 +1110,12 @@ def policy_group(ctx):
 @click.option("--denied", "-D", default="", help="Outils refusés (virgule, PRIORITAIRE, ex: 'vault_delete')")
 @click.option("--path-rules", "-R", "path_rules_json", default="",
               help="Règles par chemin JSON (ex: '[{\"vault_pattern\":\"shared-*\",\"permissions\":[\"read\"],\"allowed_paths\":[\"shared/*\"]}]')")
+@click.option("--pki-rules", "pki_rules_json", default=None,
+              help="Domaines de signature JSON (ex: '[{\"domain\":\"prod.exemple.fr\",\"usages\":[\"server\"]}]') ; "
+                   "omis : premier domaine de l'instance ; '[]' : aucun. Serveur ≥ 0.40.0.")
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
 @click.pass_context
-def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_json, output_json):
+def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_json, pki_rules_json, output_json):
     """Créer une policy MCP (contrôle d'accès outils + chemins).
 
     \b
@@ -1131,6 +1136,11 @@ def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_j
       permissions    — ["read"], ["read","write"], ou ["read","write","admin"]
       allowed_paths  — patterns de chemins autorisés (ex: ["shared/*", "db/*"])
                        vide = tous les chemins du vault sont accessibles
+
+    \b
+    Exemple PKI (deux domaines ; client exige aussi pki_sign_csr:client) :
+      policy create etcd-prod --allowed "pki_sign_csr,pki_sign_csr:client" \\
+        --pki-rules '[{"domain":"prod.exemple.fr","usages":["server","client"]}]'
     """
     import json as json_module
     async def _run():
@@ -1147,11 +1157,24 @@ def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_j
             except json_module.JSONDecodeError as e:
                 show_error(f"JSON invalide dans --path-rules : {e}")
                 return
-        result = await client.call_tool("policy_create", {
-            "policy_id": policy_id, "description": description,
-            "allowed_tools": at, "denied_tools": dt,
-            "path_rules": pr,
-        })
+        args = {"policy_id": policy_id, "description": description,
+                "allowed_tools": at, "denied_tools": dt, "path_rules": pr}
+        if pki_rules_json is not None:
+            try:
+                args["pki_rules"] = json_module.loads(pki_rules_json)
+            except json_module.JSONDecodeError as e:
+                show_error(f"JSON invalide dans --pki-rules : {e}")
+                raise SystemExit(1)
+            if not isinstance(args["pki_rules"], list):
+                show_error("--pki-rules doit être un tableau JSON (ex: '[{...}]')")
+                raise SystemExit(1)
+        result = await client.call_tool("policy_create", args)
+        # Un serveur antérieur à 0.40.0 ignore `pki_rules` : la policy créée ouvre
+        # alors tout son domaine. Ne pas l'annoncer comme restreinte.
+        if "pki_rules" in args and result.get("status") == "created" and "pki_rules" not in result:
+            show_error(f"Policy '{policy_id}' créée SANS ses pki_rules : serveur antérieur à 0.40.0. "
+                       "Supprimez-la avant de l'affecter à un jeton.")
+            raise SystemExit(1)
         if output_json:
             show_json(result)
         else:
@@ -1179,7 +1202,7 @@ def policy_list_cmd(ctx, output_json):
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
 @click.pass_context
 def policy_get_cmd(ctx, policy_id, output_json):
-    """Détails complets d'une policy (allowed/denied tools, path rules)."""
+    """Détails complets d'une policy (allowed/denied tools, path rules, pki rules)."""
     async def _run():
         client = MCPClient(ctx.obj["url"], ctx.obj["token"])
         result = await client.call_tool("policy_get", {"policy_id": policy_id})

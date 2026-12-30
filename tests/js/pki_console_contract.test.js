@@ -244,6 +244,14 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     assert.ok(empeche, 'Échap ferme la fenêtre de résultat');
     assert.strictEqual(elements.get('pkiSignCsrUsage').value, 'server', 'usage serveur par défaut');
 
+    /* 7 ter. #211 : tous les domaines de l'instance sont annoncés, sur la page et avant de signer */
+    scenario();
+    server['/pki/status'].csr_domains = ['dbaas.example.test', 'prod.example.test'];
+    await pki.loadPki();
+    assert.ok(elements.get('page-pki').innerHTML.includes('dbaas.example.test, prod.example.test'), 'domaines affichés');
+    pki.openPkiSignCsr();
+    assert.strictEqual(elements.get('pkiSignCsrDomain').textContent, 'dbaas.example.test, prod.example.test');
+
     /* 7 bis. #229 : usage client/pair envoyé ; réponse d'un serveur ancien refusée */
     scenario();
     server['/pki/sign-csr'] = (endpoint, options) => {

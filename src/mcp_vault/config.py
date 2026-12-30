@@ -1,9 +1,27 @@
 # -*- coding: utf-8 -*-
 """Configuration du service MCP Vault via pydantic-settings."""
 
+import re
 from functools import lru_cache
 from pydantic_settings import BaseSettings
 from pydantic import Field, model_validator
+
+
+# Un domaine ajouté entre dans le nom de ses rôles OpenBao (`csr-servers.<domaine>`),
+# bornés à 128 caractères par `pki_ca_role_info` : 128 - len("csr-servers.").
+PKI_CSR_ADDED_DOMAIN_MAX = 116
+
+
+def is_fqdn(value) -> bool:
+    """FQDN en minuscules, sans joker ni point final."""
+    label = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+    return (isinstance(value, str) and len(value) <= 253
+            and re.fullmatch(rf"{label}(\.{label})*\.[a-z]{{2,}}", value) is not None)
+
+
+def split_pki_csr_domains(value: str) -> list[str]:
+    """PKI_CSR_DOMAIN → domaines, le premier étant le domaine historique ; vide = aucun."""
+    return [d.strip() for d in value.split(",")] if value.strip() else []
 
 
 class Settings(BaseSettings):
@@ -306,17 +324,22 @@ class Settings(BaseSettings):
     # strict. VIDE = fonction désactivée (l'outil refuse) : signer des identités
     # TLS n'est ouvert que sur l'instance qui le déclare. Ex. instance DBaaS :
     # `dbaas.cloud-temple.app`. Durée des certificats signés : PKI_CSR_TTL.
+    # Plusieurs domaines (#211) : séparés par des virgules, sous la même autorité.
+    # Le PREMIER est le domaine historique : ses rôles gardent leur nom, et une
+    # policy sans `pki_rules` ne signe que pour lui. Ajouter à la fin.
     pki_csr_domain: str = ""
     pki_csr_ttl: str = "2160h"
 
     @model_validator(mode="after")
     def validate_pki_csr(self):
-        import re
-        domain = self.pki_csr_domain.strip()
-        label = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
-        if domain and (len(domain) > 253
-                       or not re.fullmatch(rf"{label}(\.{label})*\.[a-z]{{2,}}", domain)):
+        domains = split_pki_csr_domains(self.pki_csr_domain)
+        if not all(is_fqdn(d) for d in domains):
             raise ValueError("PKI_CSR_DOMAIN invalide : FQDN en minuscules, sans joker ni point final")
+        if len(set(domains)) != len(domains):
+            raise ValueError("PKI_CSR_DOMAIN invalide : domaine en double")
+        if any(len(d) > PKI_CSR_ADDED_DOMAIN_MAX for d in domains[1:]):
+            raise ValueError("PKI_CSR_DOMAIN invalide : un domaine ajouté dépasse "
+                             f"{PKI_CSR_ADDED_DOMAIN_MAX} caractères")
         match = re.fullmatch(r"(\d{1,6})([smhd])", self.pki_csr_ttl.strip())
         if not match or int(match.group(1)) == 0:
             raise ValueError("PKI_CSR_TTL invalide (ex. 2160h, 90d)")

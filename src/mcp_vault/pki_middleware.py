@@ -30,7 +30,7 @@ import httpx
 
 from .config import get_settings
 from .vault.pki_ca import (_INT_MOUNT as _PKI_INT_MOUNT, _ROOT_MOUNT as _PKI_ROOT_MOUNT,
-                           RESERVED_CSR_ROLES, TLS_CONTEXT)
+                           TLS_CONTEXT, is_reserved_csr_role)
 
 logger = logging.getLogger("mcp-vault.pki-middleware")
 
@@ -106,7 +106,7 @@ class PkiMiddleware:
             # #229 : les rôles de signature de CSR ne sont JAMAIS servis par la
             # façade publique, quelle que soit la configuration d'OpenBao.
             role = path.split("/roles/", 1)[1].split("/", 1)[0]
-            if role in RESERVED_CSR_ROLES:
+            if is_reserved_csr_role(role):
                 logger.warning("⚠️ PkiMiddleware : ACME refusé pour le rôle réservé %s", role)
                 return await self._error(send, 403, "ACME not available for this role")
             return await self._proxy_acme_long(scope, receive, send, path)

@@ -422,6 +422,45 @@ process.exitCode = 1;
         assert.strictEqual(button.disabled, false, 'bouton Générer bloqué après reconnexion');
     }
 
+    /* 13. #211 : domaines de signature d'une policy. Champ absent, liste vide et règles
+       ont trois sens différents côté serveur : la console envoie celui qui est choisi. */
+    {
+        const w = start();
+        const creer = async (mode, saisies = []) => {
+            w.get('cpPolicyId').value = 'p'; w.get('cpMode').value = 'allow'; w.get('cpPkiMode').value = mode;
+            const forms = saisies.map(([domaine, usages], n) => {
+                w.get(`pk_domain_${n}`).value = domaine;
+                for (const u of ['server', 'client', 'peer']) w.get(`pk_usage_${u}_${n}`).checked = usages.includes(u);
+                return { id: `pkiRule_${n}` };
+            });
+            w.world.document.querySelectorAll = (sel) => sel.startsWith('#cpToolsList') ? [{ value: 'pki_sign_csr' }]
+                : sel.startsWith('#cpPkiRulesContainer') ? forms : [];
+            const avant = w.world.alerts.length;
+            w.world.doCreatePolicy();
+            await tick();
+            if (w.world.alerts.length > avant) return 'bloqué';
+            return JSON.parse((await w.answer('POST /admin/api/policies', { status: 'error' }, 400)).body);
+        };
+        assert.ok(!('pki_rules' in await creer('historic', [['oublie.test', ['server']]])), 'champ envoyé sans le demander');
+        assert.deepStrictEqual((await creer('rules')).pki_rules, []);
+        assert.deepStrictEqual((await creer('rules', [[' prod.test ', ['server', 'peer']], ['lan.test', ['client']]])).pki_rules,
+            [{ domain: 'prod.test', usages: ['server', 'peer'] }, { domain: 'lan.test', usages: ['client'] }]);
+        assert.strictEqual(await creer('rules', [['', ['server']]]), 'bloqué');
+        assert.strictEqual(await creer('rules', [['prod.test', []]]), 'bloqué');
+
+        let form = '';
+        w.get('cpPkiRulesContainer').insertAdjacentHTML = (_, text) => { form += text; };
+        w.world.addPkiRule();
+        const usages = fs.readFileSync(path.join(racine, 'src', 'mcp_vault', 'auth', 'context.py'), 'utf8')
+            .match(/PKI_SIGN_USAGES = \(([^)]*)\)/)[1].match(/[a-z]+/g);
+        assert.deepStrictEqual([...form.matchAll(/id="pk_usage_([a-z]+)_0"/g)].map(m => m[1]), usages);
+
+        const affiche = (policy) => w.world.policyPkiRules(policy);
+        assert.ok(affiche({}).includes('premier domaine') && affiche({ pki_rules: [] }).includes('aucune signature'));
+        const detail = affiche({ pki_rules: [{ domain: '<img src=x>', usages: ['peer'] }] });
+        assert.ok(detail.includes('&lt;img') && !detail.includes('<img') && detail.includes('peer'), detail);
+    }
+
     process.exitCode = 0;
     console.log('console_socle_contract : OK');
 })().catch((e) => { console.error(e); process.exit(1); });

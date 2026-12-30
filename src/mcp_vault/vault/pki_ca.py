@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from ..config import get_settings
+from ..config import get_settings, split_pki_csr_domains
 from ._hvac_utils import safe_list_keys
 
 logger = logging.getLogger("mcp-vault.pki-ca")
@@ -60,6 +60,17 @@ _CSR_USAGES = {
 # authentifiée) : ni autorisés dans config/acme, ni joignables par un chemin
 # ACME lié au rôle, ni rôle du répertoire générique (pki_middleware).
 RESERVED_CSR_ROLES = frozenset(role for role, _, _ in _CSR_USAGES.values())
+
+
+def is_reserved_csr_role(role: str) -> bool:
+    """Rôle de signature de CSR : `csr-servers`…, ou `csr-servers.<domaine>`… (#211).
+
+    Jugé sur la forme du nom et non sur la configuration : le rôle d'un domaine
+    retiré de PKI_CSR_DOMAIN existe encore dans OpenBao et reste réservé.
+    """
+    return role.split(".", 1)[0] in RESERVED_CSR_ROLES
+
+
 _EKU_ATTENDUS = {
     "server": frozenset({x509.ExtendedKeyUsageOID.SERVER_AUTH}),
     "client": frozenset({x509.ExtendedKeyUsageOID.CLIENT_AUTH}),
@@ -591,7 +602,7 @@ async def setup_pki_ca(lab_mode: bool = True,
             # ne doit jamais être pris pour une liste vide à écraser.
             closed, acme_roles = await run_blocking(_read_acme_setup, client)
             enable_acme = not closed if acme is None else acme
-            if enable_acme and RESERVED_CSR_ROLES.intersection(acme_roles):
+            if enable_acme and any(map(is_reserved_csr_role, acme_roles)):
                 raise ValueError("Les rôles de signature de CSR ne peuvent pas être exposés par ACME")
 
             # Durées effectives (issue #206) : explicite > plafond existant > défaut.
@@ -879,7 +890,7 @@ async def get_pki_status() -> dict:
         # Réglages de la signature de CSR (#206), non secrets : domaine vide =
         # fonction désactivée sur cette instance.
         settings = get_settings()
-        csr_domain = (settings.pki_csr_domain or "").strip() or None
+        domains = csr_domains()
 
         base = _base_url()
         return {
@@ -889,8 +900,9 @@ async def get_pki_status() -> dict:
             "root_fingerprint_sha256": root_fp,
             "int_expires": int_expires,
             "crl_next_update": crl_next_update,
-            "csr_domain": csr_domain,
-            "csr_ttl": settings.pki_csr_ttl.strip() if csr_domain else None,
+            "csr_domain": domains[0] if domains else None,  # domaine historique
+            "csr_domains": domains,
+            "csr_ttl": settings.pki_csr_ttl.strip() if domains else None,
             "cert_count": cert_count,
             "acme_enabled": acme_enabled,
             "eab_policy": eab_policy,
@@ -1226,8 +1238,31 @@ def _csr_rejected(reason: str) -> dict:
     return {"status": "error", "error_type": "csr_rejected", "message": f"CSR refusée : {reason}"}
 
 
-def _validate_csr(csr_pem, domain: str):
-    """Valide une CSR pour le rôle `csr-servers`. Retourne (csr, nom_dns) ou (None, erreur).
+def csr_domains() -> list[str]:
+    """Domaines de signature de l'instance ; le premier est le domaine historique."""
+    return split_pki_csr_domains(get_settings().pki_csr_domain or "")
+
+
+def _parent_domain(name: str, domains: list) -> Optional[str]:
+    """Domaine configuré le plus précis contenant `name`, par étiquettes DNS entières."""
+    return max((d for d in domains if name == d or name.endswith("." + d)), key=len, default=None)
+
+
+def csr_parent_domain(csr_pem) -> Optional[str]:
+    """Domaine configuré dont relève une CSR, pour la garde de droits (#211).
+
+    None si la CSR n'est pas conforme : `sign_csr`, qui applique la même validation,
+    la refusera avec son motif.
+    """
+    domains = csr_domains()
+    if not domains:
+        return None
+    csr, name = _validate_csr(csr_pem, domains)
+    return _parent_domain(name, domains) if csr is not None else None
+
+
+def _validate_csr(csr_pem, domains: list):
+    """Valide une CSR pour un rôle de signature. Retourne (csr, nom_dns) ou (None, erreur).
 
     Contrôle LOCAL, avant tout appel OpenBao : mesuré sur 2.5.1, `/sign/<rôle>`
     ACCEPTE une CSR à deux SAN (ou CN ≠ SAN) et IGNORE silencieusement une
@@ -1265,8 +1300,12 @@ def _validate_csr(csr_pem, domain: str):
     if ("*" in name or name != name.lower() or len(name) > 253
             or not _DOMAIN_PATTERN.fullmatch(name)):
         return None, _csr_rejected(f"nom DNS invalide : {name[:80]!r} (ni joker, minuscules)")
-    if not name.endswith("." + domain):
-        return None, _csr_rejected(f"{name} n'est pas un sous-domaine de {domain}")
+    # Le nom d'un domaine configuré n'est signé par aucun, pas même par un domaine qui
+    # l'englobe. À plusieurs domaines, le refus n'énumère pas ceux de l'instance.
+    if _parent_domain(name, domains) in (None, name):
+        return None, _csr_rejected(
+            f"{name} n'est pas un sous-domaine de {domains[0]}" if len(domains) == 1
+            else f"{name} n'est signable sous aucun domaine de l'instance")
 
     constraints = by_type.get(x509.BasicConstraints)
     usage = by_type.get(x509.KeyUsage)
@@ -1335,7 +1374,7 @@ async def acme_generic_directory_safe() -> bool:
         return True
     if isinstance(policy, str) and policy.startswith("role:"):
         role = policy[len("role:"):]
-        return bool(role) and role not in RESERVED_CSR_ROLES
+        return bool(role) and not is_reserved_csr_role(role)
     return False
 
 
@@ -1360,9 +1399,12 @@ async def sign_csr(csr_pem: str, usage: str = "server") -> dict:
     `csr-peers`, EKU serverAuth + clientAuth). Mêmes contrôles de CSR pour tous.
 
     La clé privée reste chez l'appelant : rien n'est généré, reçu ni rendu.
-    Domaine et durée viennent de PKI_CSR_DOMAIN / PKI_CSR_TTL ; domaine vide =
-    fonction désactivée. Le certificat rendu est contrôlé (un seul SAN, non-CA,
-    même clé publique que la CSR, durée complète) avant d'être remis.
+    Domaines et durée viennent de PKI_CSR_DOMAIN / PKI_CSR_TTL ; domaine vide =
+    fonction désactivée. Chaque domaine ajouté a ses propres rôles,
+    `csr-servers.<domaine>`… (#211) : OpenBao y refuse tout autre domaine. Le droit
+    de l'appelant sur le domaine est vérifié AVANT, par `check_pki_domain_permission`.
+    Le certificat rendu est contrôlé (un seul SAN, non-CA, même clé publique que la
+    CSR, durée complète) avant d'être remis.
 
     Returns: {status, usage, dns_name, serial_number, certificate, ca_chain
               (intermédiaire(s) sans la racine), not_after, root_fingerprint_sha256}
@@ -1372,17 +1414,20 @@ async def sign_csr(csr_pem: str, usage: str = "server") -> dict:
                 "message": "usage invalide : server, client ou peer"}
     role, server_flag, client_flag = _CSR_USAGES[usage]
     settings = get_settings()
-    domain = (settings.pki_csr_domain or "").strip()
-    if not domain:
+    domains = csr_domains()
+    if not domains:
         return {"status": "error", "error_type": "feature_disabled",
                 "message": "Signature de CSR désactivée sur cette instance (PKI_CSR_DOMAIN vide)"}
     ttl = settings.pki_csr_ttl.strip()
     ttl_seconds = _ttl_to_seconds(ttl)
 
-    csr, name_or_error = _validate_csr(csr_pem, domain)
+    csr, name_or_error = _validate_csr(csr_pem, domains)
     if csr is None:
         return name_or_error
     name = name_or_error
+    domain = _parent_domain(name, domains)
+    if domain != domains[0]:
+        role = f"{role}.{domain}"
 
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
@@ -1410,7 +1455,7 @@ async def sign_csr(csr_pem: str, usage: str = "server") -> dict:
             acme_roles = data.get("allowed_roles") if isinstance(data, dict) else None
         if (not isinstance(acme_roles, list)
                 or any(not isinstance(r, str) or not r.strip() for r in acme_roles)
-                or RESERVED_CSR_ROLES.intersection(acme_roles)
+                or any(map(is_reserved_csr_role, acme_roles))
                 or ("*" in acme_roles and not (acme_roles == ["*"] and _acme_closed(data)))):
             return {"status": "error", "error_type": "unsafe_configuration",
                     "message": "La configuration ACME autorise un rôle de signature de CSR "

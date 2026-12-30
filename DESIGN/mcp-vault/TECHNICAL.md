@@ -155,7 +155,7 @@ Utilise `pydantic-settings` pour charger la configuration depuis les variables d
 | `VAULT_S3_PREFIX`        | `_storage`                | Préfixe S3 pour le sync. N'isole PAS deux instances : **un bucket par instance** |
 | `VAULT_S3_SYNC_INTERVAL` | `60`                      | Intervalle sync en secondes |
 | `PKI_BASE_URL`           | *(vide)*                  | Override URL base PKI (ACME directory, CDPs). Utile en test Docker : `http://mcp-vault:8030`. Doit être http(s)://. |
-| `PKI_CSR_DOMAIN`         | *(vide)*                  | Domaine parent de `pki_sign_csr` (#206) : un seul nom DNS, sous-domaine strict. Vide = signature de CSR **désactivée**. Instance DBaaS : `dbaas.cloud-temple.app`. |
+| `PKI_CSR_DOMAIN`         | *(vide)*                  | Domaine parent de `pki_sign_csr` (#206) : un seul nom DNS, sous-domaine strict. Vide = signature de CSR **désactivée**. Instance DBaaS : `dbaas.cloud-temple.app`. Plusieurs domaines (v0.40.0, #211) : séparés par des virgules, le domaine historique en premier. |
 | `PKI_CSR_TTL`            | `2160h`                   | Durée des certificats signés par `pki_sign_csr` (90 jours). Jamais tronquée : refus si l'intermédiaire expire avant. |
 | `MCP_AUTH_MODE`          | `bearer`                  | PEP mission JWT porte /mcp (#47). `bearer` = bearer valide **exigé** — sans jeton ou jeton invalide, 401 au middleware (#116). `bearer-anonymous` = ⚠️ mode d'exception, ancien comportement (appelant anonyme accepté), CRITICAL au démarrage. `jwt` = mission_token obligatoire. `dual-stack` = JWT valide OU bearer (migration). `jwt`/`dual-stack` exigent `MISSION_JWKS_URL` + `MCP_INSTANCE_ID` + `ENFORCE_MISSION_TOKEN_VALIDATION=true` + `MISSION_STATUS_URL` (fail-fast au boot, #86). |
 | `MCP_INSTANCE_ID`        | *(vide)*                  | Identifiant d'instance de CE vault : doit figurer dans `aud` du mission_token ET valoir `component_id[MCP_COMPONENT_KIND]`. Source unique d'audience (`resolved_mission_aud`) — remplace `MISSION_TOKEN_AUD` (alias legacy ; divergence des deux = fail-fast boot). |
@@ -551,6 +551,24 @@ CA interne souveraine basée sur l'engine PKI d'OpenBao. CA globale (non par vau
 
 *Usages client et pair (v0.30.0, #229)* : `pki_sign_csr(csr, usage="server"|"client"|"peer")`. `server` (défaut) est inchangé (rôle `csr-servers`, EKU serverAuth). `client` → rôle `csr-clients`, EKU **clientAuth seul** ; `peer` → rôle `csr-peers`, EKU **serverAuth + clientAuth**. Les trois rôles ne diffèrent que par `server_flag` / `client_flag` ; la validation de la CSR est la même. L'EKU du certificat rendu est contrôlé et un écart n'est jamais remis (`backend_error`). La réponse et l'inventaire (`pki_list_certs`, `/admin/api/pki/certs`) portent `usage` (`server`/`client`/`peer`/`other`). **Autorisation** : pour `client`/`peer`, en plus de la règle de `pki_sign_csr`, la policy doit nommer EXACTEMENT `pki_sign_csr:client` / `pki_sign_csr:peer` dans `allowed_tools` (aucun joker ne l'accorde : ni `pki_*`, ni `pki_sign_csr:*`, ni `*`, ni liste vide) et ne pas le refuser dans `denied_tools` (refus exact ou par motif ; `pki_sign_csr:*` refuse les usages client et pair, pas l'usage serveur). Ces entrées qualifiées sont admises par la validation des policies ; ce ne sont pas des outils MCP (catalogue et contrat d'audit inchangés). Un refus est journalisé sous `pki_sign_csr`, l'usage en détail. **ACME** : les rôles `csr-servers`, `csr-clients`, `csr-peers` ne sont jamais servis par la façade publique : chemins ACME liés à l'un d'eux refusés en 403 avant OpenBao ; répertoire générique refusé si `default_directory_policy` n'est ni `forbid` ni `role:<rôle non réservé>`, ou si `config/acme` est illisible ; `sign_csr` et `pki_ca_setup` refusent une configuration ACME qui autorise l'un de ces rôles. **Transition** : un serveur antérieur à 0.30.0 ignore `usage` et signe un certificat serveur sans renvoyer `usage`. Un client qui demande `client` ou `peer` fait DEUX contrôles cumulatifs : (1) avant l'appel, la capacité du serveur (`usage` présent dans le schéma de `pki_sign_csr` via `tools/list`, ou version ≥ 0.30.0) ; (2) après l'appel, l'égalité exacte de `usage` dans la réponse avec l'usage demandé (la CLI et la console le font, et n'écrivent ni n'affichent rien sinon). **Erreurs** : par MCP, une valeur d'`usage` inconnue ou d'un autre type est refusée par le schéma (`isError=true`, le corps de l'outil n'est pas exécuté) ; par l'API admin, elle est refusée en 400 `invalid_input` avant tout appel métier.
 
+*Plusieurs domaines (v0.40.0, #211)* : `PKI_CSR_DOMAIN` accepte une liste, sous la même autorité. Le **premier** est le domaine historique. Une valeur unique se comporte comme avant. Une valeur invalide, vide entre deux virgules ou en double empêche le démarrage.
+
+| Policy | Domaines ouverts à `pki_sign_csr` |
+|---|---|
+| Sans `pki_rules` | Le premier seulement : ajouter un domaine ne donne rien à un jeton existant |
+| `pki_rules: [{"domain": "prod.exemple.fr", "usages": ["server"]}]` | Ceux listés, pour ces usages |
+| `pki_rules: []` | Aucun |
+| Admin | Tous |
+
+- **En plus, jamais à la place** : `pki_rules` ne remplace ni l'outil nommé, ni les usages qualifiés (`pki_sign_csr:client`, `pki_sign_csr:peer`), ni `denied_tools`.
+- **Domaine applicable** : le domaine configuré le plus précis, par étiquettes DNS entières. `a.faux-prod.exemple.fr` n'est pas sous `prod.exemple.fr`. La règle doit nommer exactement ce domaine : un droit sur `exemple.fr` ne couvre pas `prod.exemple.fr` configuré à part, et une règle sur un domaine non configuré n'ouvre rien.
+- **Conséquence à prévoir** : configurer `prod.exemple.fr` à côté de `exemple.fr` retire les noms sous `prod.exemple.fr` aux policies qui n'ont que `exemple.fr`. Le nom `prod.exemple.fr` lui-même n'est alors plus signé. Accorder les `pki_rules` avant le prochain renouvellement.
+- **Rôles OpenBao** : inchangés pour le premier domaine ; `csr-servers.<domaine>`, `csr-clients.<domaine>`, `csr-peers.<domaine>` pour les autres (116 caractères au plus par domaine ajouté). Ils sont écrits à la première signature ; les certificats émis ne sont pas touchés. OpenBao refuse un nom hors du domaine de son rôle, même si la garde Python se trompe. **Limite** : le rôle d'un domaine parent accepte, côté OpenBao, les noms d'un enfant configuré à part ; entre domaines emboîtés, seule la garde Python sépare.
+- **ACME** : ces rôles sont réservés comme les trois premiers, y compris celui d'un domaine retiré de la configuration.
+- **Refus** : jugé avant tout appel à OpenBao (`permission_denied`), journalisé avec l'usage et le domaine. La réponse n'énumère pas les domaines de l'instance ; ils restent lisibles par tout jeton valide dans `pki_ca_list_roles` et `GET /admin/api/pki/status` (`csr_domains`).
+- **Changer le premier domaine** déplace le droit de toutes les policies sans `pki_rules`. Ajouter à la fin.
+- **Retour à une version antérieure** : elle refuse de démarrer avec plusieurs domaines, ignore `pki_rules` (la policy retrouve le domaine unique, même avec une liste vide) et, en mode S3, efface le champ à la première écriture de policy. Retirer d'abord `pki_sign_csr` des policies concernées. La CLI signale un serveur qui n'a pas enregistré `pki_rules`.
+
 **Sync S3 forcée** : `setup_pki_ca`, `revoke_cert`, `rotate_intermediate` appellent `upload_to_s3()` avant de retourner — la fenêtre de perte S3 est documentée comme acceptable si crash entre appel OpenBao et upload.
 
 **Middleware ACME** (`pki_middleware.py`) : couche ASGI la plus externe, proxy transparent :
@@ -648,13 +666,14 @@ Même pattern que `token_store.py` : singleton + cache mémoire TTL 5 min + stoc
     "allowed_tools": list,     # patterns fnmatch (ex: ["system_*", "vault_list"])
     "denied_tools": list,      # patterns fnmatch (priorité sur allowed_tools)
     "path_rules": list,        # [{"vault_pattern": "prod-*", "permissions": ["read"]}]
+    "pki_rules": list,         # facultatif : [{"domain": "prod.exemple.fr", "usages": ["server"]}]
     "created_at": str,         # ISO 8601
     "created_by": str,         # nom du créateur
 }
 ```
 
 **CRUD** :
-- `create(policy_id, description, allowed_tools, denied_tools, path_rules, created_by)` → validation + sauvegarde S3
+- `create(policy_id, description, allowed_tools, denied_tools, path_rules, created_by, pki_rules)` → validation + sauvegarde S3
 - `get(policy_id)` → lookup avec refresh cache TTL
 - `list_all()` → résumé avec compteurs (allowed_tools_count, denied_tools_count, path_rules_count)
 - `delete(policy_id)` → supprime + sauvegarde S3
@@ -667,6 +686,9 @@ Même pattern que `token_store.py` : singleton + cache mémoire TTL 5 min + stoc
 **Validation** :
 - `policy_id` : alphanum + tirets + underscores, max 64 chars
 - `path_rules` : chaque règle doit avoir `vault_pattern`, permissions ∈ {read, write, admin}
+- `pki_rules` (facultatif) : 100 règles au plus, chacune portant exactement `domain` (FQDN en
+  minuscules, unique) et `usages` (au moins un parmi server, client, peer, sans doublon). Une clé
+  inconnue est refusée. Effet : voir « Plusieurs domaines » au §3.11b
 - Doublon interdit (policy_id unique)
 - `_validate_and_normalize_policy()` (interne) : validation stricte partagée par `load()`
   (chaque policy du blob S3) et `create()` — champs `allowed_tools`/`denied_tools`/`path_rules`
