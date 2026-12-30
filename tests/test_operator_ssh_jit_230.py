@@ -883,6 +883,8 @@ class TestOpenBaoSSHSignParameters:
         from mcp_vault.vault.ssh_ca import sign_ssh_key
 
         client = MagicMock()
+        client.sys.list_mounted_secrets_engines.return_value = {
+            "data": {"agentic-platform/": {"type": "kv"}}}
         client.write.return_value = {
             "data": {"signed_key": "ssh-cert", "serial_number": "42"}
         }
@@ -1315,6 +1317,8 @@ class TestSshCaDoesNotLeakBackendDiagnostics:
         from mcp_vault.vault.ssh_ca import sign_ssh_key
 
         client = MagicMock()
+        client.sys.list_mounted_secrets_engines.return_value = {
+            "data": {"agentic-platform/": {"type": "kv"}}}
         client.write.side_effect = RuntimeError("root_token=s.SENSITIVE1234 at 10.0.0.5")
         with patch("mcp_vault.vault.ssh_ca.get_hvac_client", return_value=client):
             result = _run(sign_ssh_key("agentic-platform", "bastion-operator", PUBLIC_KEY, "900s"))
