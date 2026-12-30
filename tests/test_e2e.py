@@ -2101,8 +2101,9 @@ async def test_15_waf_security():
     print("\n    ── 15h-ter. /admin/api, PKI, ACME inchangés ──")
 
     status = waf_request("POST", "/admin/api/tokens",
-                         body=json.dumps({"description": "matérialisation du .env"}))
-    check_true("/admin/api : '.env' toujours bloqué (hors périmètre du fix)",
+                         body=json.dumps({"description": "matérialisation du .envrc"}))
+    # `.envrc` : CRS 4.25 LTS a retiré `.env` de la règle 930120 (cf. waf/tests).
+    check_true("/admin/api : '.envrc' toujours bloqué (hors périmètre du fix)",
                status == 403, f"status={status}")
 
     # ⚠️ Attendre 200 serait FAUX : sur un coffre dont la PKI n'est pas encore
