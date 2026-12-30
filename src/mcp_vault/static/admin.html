@@ -378,6 +378,11 @@
         <input type="text" id="ssTtl" autocomplete="off" value="30m">
         <p class="help-text">Ex. 15m, 1h, 24h.</p>
       </div>
+      <div class="form-group">
+        <label for="ssMaxTtl">Durée maximale</label>
+        <input type="text" id="ssMaxTtl" autocomplete="off" placeholder="Identique">
+        <p class="help-text">Ce qu’une signature peut demander au plus.</p>
+      </div>
       </div>
       <div class="form-group">
         <label for="ssAllowedUsers">Utilisateurs autorisés <span class="field-required">*</span></label>
@@ -402,7 +407,8 @@
       </div>
       <div class="form-group">
         <label for="sgTtl">Durée du certificat</label>
-        <input type="text" id="sgTtl" autocomplete="off" value="30m">
+        <input type="text" id="sgTtl" autocomplete="off" placeholder="30m">
+        <p class="help-text">Vide : 30 min, ou moins si le rôle l’impose.</p>
       </div>
       </div>
       <div class="form-group">

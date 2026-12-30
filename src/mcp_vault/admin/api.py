@@ -1481,6 +1481,7 @@ async def _api_ssh_setup(send, vault_id, body):
         allowed_users=_text(data, "allowed_users", "*"),
         default_user=_text(data, "default_user", "ubuntu"),
         ttl=_text(data, "ttl", "30m"),
+        max_ttl=_text(data, "max_ttl"),
     )
     await _json_response(send, _generic_ssh_http_status(result), result)
 
@@ -1553,7 +1554,7 @@ async def _api_ssh_sign(send, vault_id, body):
         vault_id=vault_id,
         role_name=role_name,
         public_key=public_key,
-        ttl=_text(data, "ttl", "30m"),
+        ttl=_text(data, "ttl"),
     )
     await _json_response(send, _generic_ssh_http_status(result), result)
 

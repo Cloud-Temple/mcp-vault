@@ -16,6 +16,7 @@ import re
 from typing import Optional
 
 import hvac
+from cryptography.hazmat.primitives.serialization.ssh import load_ssh_public_identity
 
 from ..openbao.manager import for_key_generation, get_hvac_client
 from ._hvac_utils import safe_list_keys
@@ -28,6 +29,27 @@ SSH_MOUNT_PREFIX = "ssh-ca-"
 
 # SÉCURITÉ V3-11 : Validation regex de role_name (même pattern que vault_id)
 _ROLE_NAME_PATTERN = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$')
+
+
+# Durée d'un certificat quand l'appelant n'en demande pas, plafonnée par le rôle.
+_DEFAULT_TTL_SECONDS = 1800
+# OpenBao antidate les certificats de 30 s.
+_BACKDATE_SLACK_SECONDS = 60
+
+
+def _role_max_seconds(role: dict) -> int:
+    """Durée maximale d'un rôle : `max_ttl`, sinon `ttl`.
+
+    Les rôles créés avant la v0.31.0 n'ont pas de `max_ttl` : OpenBao n'y voit aucun
+    plafond en dessous de celui du système (768 h).
+    """
+    return int(role.get("max_ttl") or role.get("ttl") or _DEFAULT_TTL_SECONDS)
+
+
+def _too_long(max_seconds: int) -> dict:
+    return {"status": "error", "error_type": "ttl_exceeds_role_max",
+            "message": f"Durée demandée supérieure au maximum du rôle ({max_seconds} s). Demander "
+                       "moins, ou relever `max_ttl` avec ssh_ca_setup."}
 
 
 def _validate_role_name(role_name: str) -> Optional[dict]:
@@ -75,13 +97,16 @@ def _ca_public_key(client, mount_point: str) -> str:
 
 @business_target(ssh=True)
 async def setup_ssh_ca(vault_id: str, role_name: str, allowed_users: str = "*",
-                       default_user: str = "ubuntu", ttl: str = "30m") -> dict:
+                       default_user: str = "ubuntu", ttl: str = "30m",
+                       max_ttl: str = "") -> dict:
     """
     Configure un rôle SSH CA dans un espace vault.
 
     1. Monte le SSH secrets engine (si pas déjà monté)
     2. Génère la paire de clés CA (si pas déjà générée)
     3. Crée le rôle SSH
+
+    `max_ttl` borne la durée demandée à la signature. Vide : égale à `ttl`.
     """
     # SÉCURITÉ V3-11 : validation de role_name
     role_err = _validate_role_name(role_name)
@@ -92,16 +117,20 @@ async def setup_ssh_ca(vault_id: str, role_name: str, allowed_users: str = "*",
     if not client:
         return {"status": "error", "message": "OpenBao non connecté"}
 
+    # Sans durée, OpenBao retient son maximum système : 32 jours.
+    ttl = ttl or f"{_DEFAULT_TTL_SECONDS // 60}m"
     # Pris sans suspension depuis l'autorisation, rendu à la fin réelle de la génération :
     # le coffre ne peut pas changer de propriétaire entre-temps.
     try:
         with in_use(vault_id):
-            return await _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user, ttl)
+            return await _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user, ttl,
+                                       max_ttl or ttl)
     except VaultBusy as e:
         return {"status": "error", "error_type": "vault_busy", "message": str(e)}
 
 
-async def _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user, ttl) -> dict:
+async def _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user, ttl,
+                        max_ttl) -> dict:
     mount_point = _ssh_mount_point(vault_id)
 
     try:
@@ -135,14 +164,20 @@ async def _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user
             logger.info(f"✅ CA SSH générée pour {vault_id}")
 
         # 3. Créer le rôle
-        await bao_step(lambda: client.write(
-            f"{mount_point}/roles/{role_name}",
-            key_type="ca",
-            ttl=ttl,
-            allowed_users=allowed_users,
-            default_user=default_user,
-            allow_user_certificates=True,
-        ))
+        try:
+            await bao_step(lambda: client.write(
+                f"{mount_point}/roles/{role_name}",
+                key_type="ca",
+                ttl=ttl,
+                max_ttl=max_ttl,
+                allowed_users=allowed_users,
+                default_user=default_user,
+                allow_user_certificates=True,
+            ))
+        except hvac.exceptions.InvalidRequest:
+            return {"status": "error", "error_type": "invalid_request",
+                    "message": "Rôle refusé par OpenBao : `ttl` et `max_ttl` doivent être des durées "
+                               "valides (30m, 8h) et `ttl` ne pas dépasser `max_ttl`"}
         logger.info(f"✅ Rôle SSH créé: {role_name} dans {vault_id}")
 
         return {
@@ -153,6 +188,7 @@ async def _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user
             "allowed_users": allowed_users,
             "default_user": default_user,
             "ttl": ttl,
+            "max_ttl": max_ttl,
         }
     except Exception as e:
         # Ne jamais refléter/logger le diagnostic OpenBao brut (peut contenir
@@ -164,10 +200,15 @@ async def _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user
 
 @business_target(ssh=True)
 async def sign_ssh_key(vault_id: str, role_name: str, public_key: str,
-                       ttl: str = "30m", *, key_id: str = "",
+                       ttl: str = "", *, key_id: str = "",
                        valid_principals: str = "",
-                       critical_options: Optional[dict] = None) -> dict:
-    """Signe une clé publique SSH avec la CA du vault."""
+                       critical_options: Optional[dict] = None,
+                       limit_to_role: bool = True) -> dict:
+    """Signe une clé publique SSH avec la CA du vault.
+
+    La durée ne dépasse jamais le maximum du rôle ; omise, 30 min ou ce maximum.
+    `limit_to_role=False` : réservé au parcours opérateur, qui borne sa propre durée.
+    """
     # SÉCURITÉ V3-11 : validation de role_name
     role_err = _validate_role_name(role_name)
     if role_err:
@@ -184,6 +225,13 @@ async def sign_ssh_key(vault_id: str, role_name: str, public_key: str,
         _, missing = await _mounts_of_vault(client, vault_id)
         if missing:
             return missing
+        max_seconds = None
+        if limit_to_role:
+            role = ((await bao_step(lambda: client.read(f"{mount_point}/roles/{role_name}"))) or {}).get("data")
+            if not role:
+                return {"status": "error", "message": f"Rôle SSH '{role_name}' non trouvé"}
+            max_seconds = _role_max_seconds(role)
+        ttl = ttl or f"{min(_DEFAULT_TTL_SECONDS, max_seconds or _DEFAULT_TTL_SECONDS)}s"
         payload = {"public_key": public_key, "ttl": ttl}
         if key_id:
             payload["key_id"] = key_id
@@ -191,8 +239,19 @@ async def sign_ssh_key(vault_id: str, role_name: str, public_key: str,
             payload["valid_principals"] = valid_principals
         if critical_options is not None:
             payload["critical_options"] = critical_options
-        response = await bao_step(lambda: client.write(f"{mount_point}/sign/{role_name}", **payload))
+        try:
+            response = await bao_step(lambda: client.write(f"{mount_point}/sign/{role_name}", **payload))
+        except hvac.exceptions.InvalidRequest as e:
+            if max_seconds and "larger than maximum" in str(e):
+                return _too_long(max_seconds)
+            raise
         signed_key = response.get("data", {}).get("signed_key", "")
+        # Mesuré sur le certificat : aucune écriture de la durée (« 1h30m », « 2592000 »)
+        # n'échappe au contrôle. Trop long, il n'est pas remis.
+        if max_seconds:
+            cert = load_ssh_public_identity(signed_key.strip().encode())
+            if cert.valid_before - cert.valid_after > max_seconds + _BACKDATE_SLACK_SECONDS:
+                return _too_long(max_seconds)
         serial = response.get("data", {}).get("serial_number", "")
 
         logger.info(f"✅ Clé SSH signée: rôle={role_name}, serial={serial}")
@@ -230,7 +289,7 @@ async def sign_ssh_key(vault_id: str, role_name: str, public_key: str,
 
 @business_target(ssh=True)
 async def sign_ssh_key_generic(vault_id: str, role_name: str, public_key: str,
-                                ttl: str = "30m") -> dict:
+                                ttl: str = "") -> dict:
     """Point d'entrée générique gardé pour signer une clé SSH.
 
     Refuse structurellement tout coffre réservé à un profil opérateur JIT,
@@ -245,7 +304,8 @@ async def sign_ssh_key_generic(vault_id: str, role_name: str, public_key: str,
 
 @business_target(ssh=True)
 async def setup_ssh_ca_generic(vault_id: str, role_name: str, allowed_users: str = "*",
-                                default_user: str = "ubuntu", ttl: str = "30m") -> dict:
+                                default_user: str = "ubuntu", ttl: str = "30m",
+                                max_ttl: str = "") -> dict:
     """Point d'entrée générique gardé pour configurer un rôle SSH CA.
 
     Cf. sign_ssh_key_generic() — même garde structurel.
@@ -254,7 +314,7 @@ async def setup_ssh_ca_generic(vault_id: str, role_name: str, allowed_users: str
     reserved_err = check_not_reserved_for_operator(vault_id)
     if reserved_err:
         return reserved_err
-    return await setup_ssh_ca(vault_id, role_name, allowed_users, default_user, ttl)
+    return await setup_ssh_ca(vault_id, role_name, allowed_users, default_user, ttl, max_ttl)
 
 
 @business_target(ssh=True)

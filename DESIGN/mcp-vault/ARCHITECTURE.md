@@ -764,8 +764,8 @@ légitime inclus). Voir CHANGELOG.md pour le détail complet.
 
 | Outil                                                                    | Perm  | Description                                                                 |
 | ------------------------------------------------------------------------ | ----- | --------------------------------------------------------------------------- |
-| `ssh_ca_setup(vault_id, role_name, allowed_users?, default_user?, ttl?)` | write | Configure une CA SSH + rôle dans un vault (crée le mount SSH si inexistant) |
-| `ssh_sign_key(vault_id, role_name, public_key, valid_principals?, ttl?)` | read  | Signe une clé publique SSH → retourne un certificat éphémère                |
+| `ssh_ca_setup(vault_id, role_name, allowed_users?, default_user?, ttl?, max_ttl?)` | write | Configure une CA SSH + rôle dans un vault (crée le mount SSH si inexistant) |
+| `ssh_sign_key(vault_id, role_name, public_key, valid_principals?, ttl?)` | read  | Signe une clé publique SSH, au plus pour la durée maximale du rôle |
 | `ssh_ca_public_key(vault_id)`                                            | read  | Récupère la clé publique CA (pour `TrustedUserCAKeys` sur les serveurs)     |
 | `ssh_ca_list_roles(vault_id)`                                            | read  | Liste les rôles SSH CA configurés dans un vault                             |
 | `ssh_ca_role_info(vault_id, role_name)`                                  | read  | Détails d'un rôle (TTL, allowed_users, extensions, etc.)                    |

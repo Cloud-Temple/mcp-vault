@@ -18,7 +18,7 @@ Routes interceptées :
     /v1/_sys_pki_int/roles/<role>/acme/<endpoint-client> → chemin natif inchangé
     /pki/ca/root.pem  → OpenBao /v1/_sys_pki_root/ca/pem
     /pki/ca/chain.pem → OpenBao /v1/_sys_pki_int/ca_chain
-    /pki/ca/crl.pem   → OpenBao /v1/_sys_pki_int/crl
+    /pki/ca/crl.pem   → une CRL par autorité intermédiaire, la courante d'abord
 """
 
 import json
@@ -179,16 +179,34 @@ class PkiMiddleware:
 
     async def _proxy_pki_ca(self, scope, receive, send, path: str) -> None:
         settings = get_settings()
+        if path == "/pki/ca/crl.pem":
+            return await self._published_crls(send)
         # Whitelist stricte — les paths /pki/ca/* sont fixes, pas d'injection possible
         path_map = {
             "/pki/ca/root.pem":  f"{settings.openbao_addr}/v1/{_PKI_ROOT_MOUNT}/ca/pem",
             "/pki/ca/chain.pem": f"{settings.openbao_addr}/v1/{_PKI_INT_MOUNT}/ca_chain",
-            "/pki/ca/crl.pem":   f"{settings.openbao_addr}/v1/{_PKI_INT_MOUNT}/crl/pem",  # /crl/pem = PEM, /crl = DER
         }
         target = path_map.get(path)
         if not target:
             return await self._error(send, 404, "Not found")
         await self._proxy_request(scope, receive, send, target)
+
+    async def _published_crls(self, send) -> None:
+        from .vault.pki_ca import read_published_crls
+        try:
+            body = "".join(pem.strip() + "\n" for pem in await read_published_crls()).encode()
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in (403, 404):  # PKI non configurée : pas une panne
+                return await self._error(send, e.response.status_code, "PKI not available")
+            logger.error("❌ PkiMiddleware : CRL illisible (HTTP %s)", e.response.status_code)
+            return await self._error(send, 502, "PKI backend unavailable")
+        except Exception as e:
+            logger.error("❌ PkiMiddleware : CRL illisible (%s)", type(e).__name__)
+            return await self._error(send, 502, "PKI backend unavailable")
+        await send({"type": "http.response.start", "status": 200, "headers": [
+            (b"content-type", b"application/x-pem-file"),
+            (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
 
     async def _proxy_request(self, scope, receive, send, target: str) -> None:
         method = scope.get("method", "GET")

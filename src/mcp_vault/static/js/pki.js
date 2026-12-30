@@ -354,8 +354,9 @@ async function pkiRevokeAt(index) {
     if (!confirm(`Révoquer le certificat ${cert.serial} ?`)) return;
     const here = viewMarker();
     const result = await api(`/pki/certs/${encodeURIComponent(cert.serial)}/revoke`, { method: 'POST', body: '{}' });
-    if (result.status !== 'ok') _pkiShowError('Erreur révocation : ' + (result.message || 'échec'));
-    else if (here()) return loadPki(_pki.offset);
+    if (result.status !== 'ok') { _pkiShowError('Erreur révocation : ' + (result.message || 'échec')); return; }
+    if (result.message) alert(result.message);  // révoqué, mais absent de la liste publiée
+    if (here()) return loadPki(_pki.offset);
 }
 
 function openPkiRotate() {

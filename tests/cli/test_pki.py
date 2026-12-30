@@ -140,6 +140,11 @@ def test_pki():
     check_value("serial_number transmis", args.get("serial_number"), "12:34:ab:cd:ef:12:34:56")
 
     # ── pki rotate ───────────────────────────────────────────────────────────
+    section("pki revoke — une révocation non publiée est annoncée")
+    r, mock = run_cli_mocked(["pki", "revoke", "12:34:ab:cd"],
+                             {**_PKI_REVOKE_OK, "crl_updated": False, "message": "absente de la liste"})
+    check_contains("avertissement affiché", r.output, "absente de la liste")
+
     section("pki rotate — appelle pki_ca_rotate_intermediate avec keep_old=True par défaut")
     r, mock = run_cli_mocked(["pki", "rotate"], _PKI_ROTATE_OK)
     check_value("Exit code", r.exit_code, 0)

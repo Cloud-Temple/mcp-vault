@@ -773,6 +773,7 @@ class TestOperatorAccessAuthorization:
         assert result["principal"] == "ctadmin"
         assert result["fingerprint"] == FINGERPRINT
         kwargs = signer.await_args.kwargs
+        assert kwargs["limit_to_role"] is False, "la durée de ce parcours vient du profil, pas du rôle"
         assert kwargs["vault_id"] == "agentic-platform"
         assert kwargs["role_name"] == "bastion-operator"
         assert kwargs["public_key"] == " ".join(PUBLIC_KEY.split()[:2])
@@ -897,6 +898,7 @@ class TestOpenBaoSSHSignParameters:
                 key_id="operator:identity:profile:nonce",
                 valid_principals="ctadmin",
                 critical_options={"verify-required": ""},
+                limit_to_role=False,
             ))
 
         assert result["status"] == "ok"

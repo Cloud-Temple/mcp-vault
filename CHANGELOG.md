@@ -38,6 +38,18 @@
 - Un coffre utilisé par une opération en cours ne peut pas être supprimé puis
   recréé par un autre.
 
+### Révocation et durée des accès
+
+- Un certificat émis avant une rotation de l’autorité intermédiaire puis révoqué
+  figure enfin dans `/pki/ca/crl.pem`. Le fichier contient une liste par autorité,
+  la courante d’abord.
+- `crl_updated` est vérifié dans la liste publiée. Il valait toujours `true`.
+- `keep_old_issuer=False` retire l’émission à l’ancienne autorité sans la
+  supprimer : elle seule peut signer la révocation de ses certificats.
+- La durée d’un rôle SSH est une limite. Un rôle de 30 min délivrait un
+  certificat de 29 jours à qui le demandait. Nouveau paramètre `max_ttl` (MCP, API,
+  CLI, console) pour autoriser davantage.
+
 ### Entrées et audit
 
 - Un en-tête `Authorization` non ASCII donne un 401, plus une erreur 500.
@@ -68,6 +80,14 @@
 - Nouvelle variable `S3_CONDITIONAL_WRITES` (`true` par défaut), utile au seul
   premier démarrage. `false` si le stockage ne prend pas en charge
   `If-None-Match`.
+- **Durée SSH** : demander plus que la durée du rôle est refusé
+  (`ttl_exceeds_role_max`), rôles existants compris. Pour l’autoriser, relancer
+  `ssh_ca_setup` avec `max_ttl`. L’ancienne CLI demande toujours 30 min : la mettre
+  à jour pour les rôles plus courts.
+- **Listes de révocation** : un service qui ne lit que le premier bloc de
+  `/pki/ca/crl.pem` doit lire tous les blocs pour voir les anciennes autorités.
+- Les certificats d’une autorité déjà supprimée par `pki rotate --no-keep-old` ne
+  peuvent plus être révoqués publiquement : les remplacer.
 - `ssh_ca_setup` exige que le coffre existe. Les noms de coffre commençant par
   `ssh-ca-` sont refusés à la création ; ceux qui existent restent utilisables.
 - `vault_create` et `vault_delete` peuvent rendre une erreur là où ils

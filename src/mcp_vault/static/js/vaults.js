@@ -627,6 +627,7 @@ function promptSshSetup(vaultId) {
     document.getElementById('ssRoleName').value = '';
     document.getElementById('ssDefaultUser').value = 'ubuntu';
     document.getElementById('ssTtl').value = '30m';
+    document.getElementById('ssMaxTtl').value = '';
     document.getElementById('ssAllowedUsers').value = '';
     openModal('modalSshSetup');
 }
@@ -643,6 +644,7 @@ async function doSshSetup() {
             role_name: roleName,
             default_user: document.getElementById('ssDefaultUser').value.trim() || 'ubuntu',
             ttl: document.getElementById('ssTtl').value.trim() || '30m',
+            max_ttl: document.getElementById('ssMaxTtl').value.trim(),
             allowed_users: allowedUsers,
         }),
     });
@@ -668,7 +670,7 @@ async function promptSshSign(vaultId) {
     if (!current()) return;
     document.getElementById('sgVaultId').value = vaultId;
     document.getElementById('sgPublicKey').value = '';
-    document.getElementById('sgTtl').value = '30m';
+    document.getElementById('sgTtl').value = '';
     document.getElementById('sgResult').innerHTML = '';
     document.getElementById('sgRoleName').innerHTML = (data.roles || [])
         .map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('');
@@ -679,7 +681,7 @@ async function doSshSign() {
     const vaultId = document.getElementById('sgVaultId').value;
     const roleName = document.getElementById('sgRoleName').value;
     const publicKey = document.getElementById('sgPublicKey').value.trim();
-    const ttl = document.getElementById('sgTtl').value.trim() || '30m';
+    const ttl = document.getElementById('sgTtl').value.trim();
     if (!publicKey) { alert('Collez votre clé publique SSH'); return; }
     if (!roleName) { alert('Sélectionnez un rôle SSH'); return; }
     const resultEl = document.getElementById('sgResult');

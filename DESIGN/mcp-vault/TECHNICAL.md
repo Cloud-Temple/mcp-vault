@@ -452,7 +452,7 @@ configurés pour un autre vault.
 
 | Opération                                        | Description                                                        |
 | ------------------------------------------------ | ------------------------------------------------------------------ |
-| `setup_ssh_ca(vault_id, role, users, user, ttl)` | Monte le SSH engine + génère la CA + crée le rôle                  |
+| `setup_ssh_ca(vault_id, role, users, user, ttl, max_ttl)` | Monte le SSH engine + génère la CA + crée le rôle                  |
 | `sign_ssh_key(vault_id, role, public_key, ttl)`  | Signe une clé publique → certificat éphémère avec serial number    |
 | `get_ca_public_key(vault_id)`                    | Retourne la clé publique CA + snippet sshd_config pour déploiement |
 | `list_ssh_roles(vault_id)`                       | Liste les rôles SSH CA configurés dans le vault                    |
@@ -465,6 +465,8 @@ configurés pour un autre vault.
 | **Vault** | Mount SSH CA dédié par vault        | CA cryptographiquement isolées                   |
 | **Token** | `vault_ids` dans le token MCP       | Accès aux outils SSH restreint au vault autorisé |
 | **Rôle**  | `allowed_users` + `ttl` + `max_ttl` | Contrôle fin de qui peut signer quel cert        |
+
+**Durée maximale** *(v0.31.0)* : `max_ttl` du rôle, sinon son `ttl`. La règle vaut aussi pour les rôles antérieurs, qui n’ont pas de `max_ttl` et pour lesquels OpenBao ne connaît que son plafond système (768 h). Au-delà, `ssh_sign_key` répond `ttl_exceeds_role_max` sans remettre de certificat. Sans durée demandée : 30 min, ou le maximum du rôle s’il est plus court. Le parcours opérateur JIT borne sa durée dans son profil.
 
 **Workflow typique** :
 1. `ssh_ca_setup("llmaas-infra", "adminct", allowed_users="adminct", ttl="1h")`
@@ -530,14 +532,16 @@ CA interne souveraine basée sur l'engine PKI d'OpenBao. CA globale (non par vau
 | `get_pki_role_info(role_name)` | Détails rôle (domaines, TTL, flags TLS) |
 | `list_issued_certs(limit, offset)` | Inventaire paginé des certificats émis |
 | `revoke_cert(serial_number)` | Révocation + CRL + sync S3 forcée |
-| `rotate_intermediate(keep_old_issuer, overlap_ttl, int_ttl)` | Rotation CA intermédiaire sans coupure + sync S3 ; durée optionnelle (#206) |
+| `rotate_intermediate(keep_old_issuer, overlap_ttl, int_ttl)` | Rotation CA intermédiaire sans coupure + sync S3 ; durée optionnelle (#206). `keep_old_issuer=False` : l’ancienne autorité n’émet plus, sans être supprimée |
 | `sign_csr(csr_pem)` | Signature d'une CSR sous le rôle restreint `csr-servers` (#206) — aucune clé privée générée, reçue ni rendue |
 
 **Sécurité** : validation regex `serial_number` (`^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2})+$`), validation FQDN/wildcard `allowed_domains`, `asyncio.Lock` sur `setup_pki_ca`, `follow_redirects=False` dans httpx.
 
 **Durées des autorités** *(#206, #214)*. `root_ttl` et `int_ttl` fixent la durée des certificats lors de la création et le `max_lease_ttl` des mounts. Au rejeu, le setup conserve les certificats d’autorité et règle les plafonds explicitement fournis. Une durée omise conserve le plafond existant. Les défauts à la création sont `87600h` pour la racine et `43800h` pour l’intermédiaire. La rotation explicite applique `int_ttl` au nouveau certificat et à son mount. Les durées doivent respecter `leaf_ttl < int_ttl < root_ttl`. OpenBao 2.5.1 peut tronquer le certificat au plafond du mount ou signer un intermédiaire qui survit à la racine. MCP Vault refuse alors l’import (`ttl_truncated` ou `issuer_expires_too_soon`) et conserve le plafond intermédiaire.
 
-**CRL intermédiaire.** Le setup active la publication, fixe une durée de validité de `168h` et demande à OpenBao de renouveler la liste de révocation quand il reste `72h` ou moins. Sur une PKI existante, rejouer le setup après la mise à niveau applique le réglage et régénère une CRL absente, expirée ou de durée différente avec le même émetteur. `pki_ca_public_key` renvoie l’échéance `crl_next_update` au format ISO 8601 UTC, ou `null` si la CRL est indisponible. La même échéance est lisible dans `/pki/ca/crl.pem` avec `openssl crl -noout -nextupdate`. La façade publie la CRL de l’intermédiaire courant.
+**CRL intermédiaire.** Le setup active la publication, fixe une durée de validité de `168h` et demande à OpenBao de renouveler la liste de révocation quand il reste `72h` ou moins. Sur une PKI existante, rejouer le setup après la mise à niveau applique le réglage et régénère une CRL absente, expirée ou de durée différente avec le même émetteur. `pki_ca_public_key` renvoie l’échéance `crl_next_update` au format ISO 8601 UTC, ou `null` si la CRL est indisponible. La même échéance est lisible dans `/pki/ca/crl.pem` avec `openssl crl -noout -nextupdate`.
+
+**Plusieurs autorités, plusieurs listes** *(v0.31.0)* : OpenBao tient une CRL par autorité, signée par elle. `/pki/ca/crl.pem` les publie toutes, à la suite : celle de l’intermédiaire courant d’abord, puis celles des précédents. OpenSSL (`-CRLfile`) charge tous les blocs. Un lecteur qui s’arrête au premier (`openssl crl`, par exemple) ne voit que l’autorité courante et doit être adapté. Si une seule liste est illisible, la façade répond 502 : une liste incomplète ferait passer pour valides des certificats révoqués. `pki_revoke_cert` ne rend `crl_updated: true` qu’après avoir trouvé le certificat dans la liste signée par sa propre autorité. Une autorité supprimée par une version antérieure (`keep_old_issuer=False`) ne peut plus rien signer : ses certificats restent acceptés jusqu’à leur expiration.
 
 **Jamais de troncature silencieuse** *(#206)* : `pki_issue_cert` et `pki_sign_csr` comparent le certificat rendu à la durée demandée (référence prise avant l'appel, tolérance 1 s = précision X.509) ; un certificat plus court n'est pas remis (`ttl_truncated`), sa clé non plus. Une feuille qui dépasserait un certificat de sa chaîne — y compris sur une PKI héritée dont l'intermédiaire survit à la racine — est refusée (`issuer_expires_too_soon`) : il faut faire tourner l'intermédiaire au moins une durée de feuille avant sa fin (90 jours pour la cible DBaaS).
 

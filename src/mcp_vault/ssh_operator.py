@@ -598,6 +598,7 @@ async def request_operator_ssh_access(profile_id: str, public_key: str,
         ttl=f"{profile.ttl_seconds}s",
         key_id=key_id,
         valid_principals=profile.principal,
+        limit_to_role=False,  # durée bornée par le profil
     )
     status = result.get("status", "error") if isinstance(result, dict) else "error"
     serial = result.get("serial_number", "") if isinstance(result, dict) else ""

@@ -352,6 +352,47 @@ async def _read_intermediate_crl() -> x509.CertificateRevocationList:
     return x509.load_pem_x509_crl(pem.encode())
 
 
+async def read_published_crls() -> list[str]:
+    """Listes de révocation de TOUTES les autorités intermédiaires, la courante d'abord.
+
+    OpenBao tient une liste par autorité, signée par elle : celle de l'autorité courante
+    ne dit rien des certificats émis avant une rotation. Une liste illisible fait échouer
+    l'ensemble : l'omettre ferait passer pour valides des certificats révoqués.
+    Lectures anonymes, comme la façade publique qui sert le résultat.
+    """
+    async with httpx.AsyncClient(timeout=10.0) as http_client:
+        response = await http_client.request(
+            "LIST", f"{get_settings().openbao_addr}/v1/{_INT_MOUNT}/issuers", follow_redirects=False)
+    response.raise_for_status()
+    issuers = response.json()["data"]["key_info"]
+    # Sans clé : la racine, importée avec la chaîne. Elle ne signe rien dans ce mount.
+    signing = [ref for ref, info in issuers.items() if info["key_id"]]
+    signing.sort(key=lambda ref: not issuers[ref]["is_default"])
+    if not signing:
+        raise ValueError("Aucune autorité intermédiaire ne peut signer de CRL")
+    return list(await asyncio.gather(
+        *(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem") for ref in signing)))
+
+
+def _authority_key_id(signed) -> Optional[bytes]:
+    return signed.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value.key_identifier
+
+
+async def _revocation_is_published(client, serial_number: str) -> bool:
+    """Le certificat figure-t-il dans la liste signée par SA propre autorité ?
+
+    Autorité supprimée : OpenBao range la révocation dans la liste d'une autre autorité,
+    qu'aucun client ne rattache à ce certificat.
+    """
+    response = await bao_step(lambda: client.read(f"{_INT_MOUNT}/cert/{serial_number}"))
+    cert = x509.load_pem_x509_certificate(response["data"]["certificate"].encode())
+    for pem in await read_published_crls():
+        crl = x509.load_pem_x509_crl(pem.encode())
+        if _authority_key_id(crl) == _authority_key_id(cert):
+            return crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None
+    return False
+
+
 async def _rotate_intermediate_crl(client) -> None:
     # OpenBao expose la régénération sur un GET authentifié (POST → 405).
     response = await bao_step(lambda: client.read(f"{_INT_MOUNT}/crl/rotate"))
@@ -1452,20 +1493,33 @@ async def revoke_cert(serial_number: str) -> dict:
         rev_time = revoke_resp.get("data", {}).get("revocation_time", 0) if revoke_resp else 0
 
         await _rotate_intermediate_crl(client)
+        try:
+            published = await _revocation_is_published(client, serial_number.strip())
+        except Exception as e:  # la révocation, elle, a eu lieu : ne pas la dire échouée
+            logger.warning("Contrôle de la CRL publiée impossible : %s", type(e).__name__)
+            published = False
 
         from ..s3_sync import upload_to_s3
         sync_ok = await upload_to_s3()
         if not sync_ok:
             logger.error(f"❌ Sync S3 échouée après révocation {serial_number} — CRL peut être obsolète en S3")
 
-        logger.info(f"✅ Cert révoqué et CRL mise à jour : {serial_number}")
-        return {
+        result = {
             "status": "ok",
             "serial_number": serial_number,
             "revocation_time": rev_time,
-            "crl_updated": True,
+            "crl_updated": published,
             "s3_sync_ok": sync_ok,
         }
+        if published:
+            logger.info(f"✅ Cert révoqué et CRL mise à jour : {serial_number}")
+        else:
+            logger.error(f"❌ Cert révoqué mais absent de la CRL publiée : {serial_number}")
+            result["message"] = (
+                "Certificat révoqué, mais sa présence dans la liste publiée n'est pas confirmée : "
+                "les services peuvent l'accepter jusqu'à son expiration. Cause probable : son "
+                "autorité a été supprimée par une rotation antérieure à la v0.31.0.")
+        return result
     except Exception as e:
         logger.error(f"❌ Erreur révocation cert {serial_number} : {type(e).__name__}")
         return {"status": "error", "message": "Erreur backend OpenBao"}
@@ -1478,7 +1532,8 @@ async def rotate_intermediate(keep_old_issuer: bool = True,
     Rotation sans coupure de la CA intermédiaire.
 
     Nouveau CSR → signature racine → contrôle de durée → import → set default issuer.
-    L'ancien issuer reste actif si keep_old_issuer=True (certs existants valides).
+    L'ancien issuer reste actif si keep_old_issuer=True. Sinon il n'émet plus, mais
+    n'est pas supprimé : lui seul peut signer la révocation des certificats qu'il a émis.
     `int_ttl` explicite (issue #206) : durée du nouvel intermédiaire, et plafond
     du mount intermédiaire réglé APRÈS l'import réussi. Omis : durée = plafond
     actuel du mount intermédiaire (comportement inchangé). Le plafond racine
@@ -1515,12 +1570,15 @@ async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl:
         if int_ttl is not None:
             await run_blocking(_tune_max_ttl, client, _INT_MOUNT, int_ttl_eff)
 
-        if not keep_old_issuer and old_default_id:
+        retire = not keep_old_issuer and bool(old_default_id)
+        if retire:
             try:
-                await bao_step(lambda: client.delete(f"{_INT_MOUNT}/issuer/{old_default_id}"))
-                logger.info(f"🗑️ Ancien issuer supprimé : {old_default_id}")
+                await bao_step(lambda: client.write(
+                    f"{_INT_MOUNT}/issuer/{old_default_id}", usage="read-only,crl-signing"))
+                logger.info(f"✅ Ancien issuer retiré de l'émission : {old_default_id}")
             except Exception as e:
-                logger.warning(f"⚠️ Impossible de supprimer l'ancien issuer {old_default_id} : {type(e).__name__}")
+                keep_old_issuer = True
+                logger.warning(f"⚠️ Impossible de retirer l'ancien issuer {old_default_id} : {type(e).__name__}")
 
         from ..s3_sync import upload_to_s3
         sync_ok = await upload_to_s3()
@@ -1533,7 +1591,7 @@ async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl:
         except Exception:
             new_expires = "inconnu"
 
-        return {
+        result = {
             "status": "ok",
             "old_issuer_id": old_default_id,
             "new_issuer_id": new_issuer_id,
@@ -1543,6 +1601,9 @@ async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl:
             "int_ttl": int_ttl_eff,
             "s3_sync_ok": sync_ok,
         }
+        if retire and keep_old_issuer:
+            result["message"] = "Rotation faite, mais l'ancienne autorité peut encore émettre : retrait refusé par OpenBao."
+        return result
     except PkiTtlError as e:
         logger.error("❌ Rotation intermédiaire refusée (%s) : %s", e.error_type, e)
         return {"status": "error", "error_type": e.error_type, "message": str(e)}

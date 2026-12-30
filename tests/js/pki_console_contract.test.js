@@ -101,7 +101,7 @@ function scenario({ acme = true, eab = 'new-account-required', total = 2, urls =
         '/pki/ca/rotate': { status: 'ok', new_issuer_id: 'nouvel-emetteur' },
         '/pki/sign-csr': { status: 'ok', dns_name: 'pg-01.dbaas.example.test', serial_number: '56:78',
             certificate: 'CERT-PEM-CANARI', ca_chain: 'CHAINE-PEM-CANARI', not_after: FUTUR },
-        [`/pki/certs/${encodeURIComponent(serial)}/revoke`]: { status: 'ok' },
+        [`/pki/certs/${encodeURIComponent(serial)}/revoke`]: { status: 'ok', message: 'absente de la liste' },
     };
 }
 const sent = (endpoint) => calls.filter(c => c.endpoint === endpoint);
@@ -293,6 +293,7 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     assert.strictEqual(clipboard, piege, 'le bouton copie la valeur exacte');
     await pki.pkiRevokeAt(0);
     assert.strictEqual(sent(`/pki/certs/${encodeURIComponent('</code><img src=x onerror=alert(1)>')}/revoke`).length, 1);
+    assert.deepStrictEqual(alerts, ['absente de la liste'], 'une révocation non publiée est annoncée');
 
     console.log('pki_console_contract : OK');
 })().catch((e) => { console.error(e); process.exit(1); });

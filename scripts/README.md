@@ -148,6 +148,8 @@ VAULT_WRAP_TOKEN=hvs.CAES... VAULT_MISSION_TOKEN=eyJ... \
 ```bash
 # Configurer un rôle SSH CA
 python scripts/mcp_cli.py ssh setup mon-vault sre-role --users deploy,admin --ttl 15m
+# Autoriser jusqu'à 8 h sur demande (sans --max-ttl, --ttl est aussi le maximum)
+python scripts/mcp_cli.py ssh setup mon-vault sre-role --users deploy --ttl 30m --max-ttl 8h
 
 # Signer une clé publique
 python scripts/mcp_cli.py ssh sign mon-vault sre-role -k ~/.ssh/id_ed25519.pub
@@ -215,6 +217,7 @@ python scripts/mcp_cli.py pki revoke 12:34:ab:cd:ef:12:34:56
 
 # Rotation de la CA intermédiaire sans coupure
 python scripts/mcp_cli.py pki rotate
+# L'ancienne autorité n'émet plus, mais publie toujours ses révocations
 python scripts/mcp_cli.py pki rotate --no-keep-old
 ```
 

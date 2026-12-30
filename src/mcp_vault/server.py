@@ -1388,7 +1388,8 @@ async def policy_delete(policy_id: str, confirm: bool = False) -> dict:
 @audited_call
 @request_target(ssh=True, creating=False)
 async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
-                       default_user: str = "ubuntu", ttl: str = "30m") -> dict:
+                       default_user: str = "ubuntu", ttl: str = "30m",
+                       max_ttl: str = "") -> dict:
     """
     Configure un rôle SSH CA dans un vault.
 
@@ -1398,6 +1399,7 @@ async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
         allowed_users: Utilisateurs autorisés (virgules, * = tous)
         default_user: Utilisateur par défaut
         ttl: Durée de validité des certificats (ex: "30m", "1h")
+        max_ttl: Durée maximale qu'une signature peut demander (défaut : égale à ttl)
     """
     from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.ssh_ca import setup_ssh_ca_generic
@@ -1415,14 +1417,14 @@ async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
     if vault_err:
         return vault_err
 
-    return _r("ssh_ca_setup", await setup_ssh_ca_generic(vault_id, role_name, allowed_users, default_user, ttl), vault_id, role_name)
+    return _r("ssh_ca_setup", await setup_ssh_ca_generic(vault_id, role_name, allowed_users, default_user, ttl, max_ttl), vault_id, role_name)
 
 
 @mcp.tool()
 @audited_call
 @request_target(ssh=True, creating=False)
 async def ssh_sign_key(vault_id: str, role_name: str, public_key: str,
-                       ttl: str = "30m") -> dict:
+                       ttl: str = "") -> dict:
     """
     Signe une clé publique SSH avec la CA du vault.
 
@@ -1430,7 +1432,7 @@ async def ssh_sign_key(vault_id: str, role_name: str, public_key: str,
         vault_id: Vault cible
         role_name: Rôle SSH à utiliser
         public_key: Contenu de la clé publique SSH
-        ttl: Durée de validité du certificat
+        ttl: Durée de validité, dans la limite du rôle (défaut : 30m, ou moins si le rôle l'impose)
     """
     from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.ssh_ca import sign_ssh_key_generic
@@ -1802,10 +1804,10 @@ async def pki_ca_rotate_intermediate(keep_old_issuer: bool = True,
     Rotation sans coupure de la CA intermédiaire.
 
     Génère un nouveau CSR, signe avec la CA racine, importe comme nouvel issuer.
-    L'ancien issuer reste valide si keep_old_issuer=True (certs existants honorés).
 
     Args:
-        keep_old_issuer: Conserver l'ancien issuer pour valider les certs existants.
+        keep_old_issuer: False = l'ancien issuer n'émet plus. Dans les deux cas il est
+            conservé pour publier la révocation des certificats qu'il a émis.
         overlap_ttl: Durée de chevauchement documentée (non appliquée automatiquement).
         int_ttl: Durée du nouvel intermédiaire (ex: 8760h = 1 an) ; règle aussi
             le plafond du mount intermédiaire. Omis : plafond actuel conservé.
