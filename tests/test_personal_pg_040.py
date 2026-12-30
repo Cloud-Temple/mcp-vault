@@ -8,7 +8,8 @@ import uuid
 
 import pytest
 
-from tests.personal_pg import Client, Device, ROLES, admin, b64, bundle, record, require_pg, revision, write
+from tests.personal_pg import (Client, Device, admin, b64, bundle, create_roles, create_world, login, record, require_pg, revision,
+                               snapshot, write)
 
 require_pg()
 
@@ -32,10 +33,7 @@ def bao(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def roles():
-    with admin() as conn:
-        for role, login in (("owner", "NOLOGIN"), ("app", "LOGIN PASSWORD 'banc'"), ("provisioner", "LOGIN PASSWORD 'banc'")):
-            conn.execute(f"CREATE ROLE {ROLES[role]} {login} NOSUPERUSER NOCREATEDB NOCREATEROLE")
-        conn.execute(f"GRANT {ROLES['owner']} TO {ROLES['provisioner']} WITH INHERIT FALSE, SET TRUE")
+    create_roles()
 
 
 @pytest.fixture
@@ -44,32 +42,11 @@ def banc(roles, bao, monkeypatch):
     from mcp_vault.config import get_settings
     from mcp_vault.openbao import manager
     from mcp_vault.storage import postgres
-    db = "p" + uuid.uuid4().hex[:12]
-    with admin() as conn:
-        conn.execute(f"CREATE DATABASE {db} OWNER {ROLES['owner']}")
-        conn.execute(f"REVOKE ALL ON DATABASE {db} FROM PUBLIC")
-        conn.execute(f"GRANT CONNECT ON DATABASE {db} TO {ROLES['app']},{ROLES['provisioner']}")
-    with admin(db) as conn:
-        conn.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
-    import os
-    for key, value in {"METADATA_BACKEND": "postgres", "METADATA_INSTANCE_ID": "banc", "METADATA_PG_VAULT_ID": db,
-                       "METADATA_PG_SECRET_PATH": "app/connection", "METADATA_PG_PROVISIONER_SECRET_PATH": "prov/connection",
-                       "METADATA_PG_DATABASE": db, "METADATA_PG_OWNER_ROLE": ROLES["owner"], "METADATA_PG_APP_ROLE": ROLES["app"],
-                       "METADATA_PG_PROVISIONER_ROLE": ROLES["provisioner"], "METADATA_PG_CA_FILE": os.environ["MCP_VAULT_TEST_PG_CA"],
-                       "ADMIN_BOOTSTRAP_KEY": "a" * 64, "PERSONAL_VAULTS_ENABLED": "true"}.items():
+    db, environment = create_world(bao)
+    for key, value in environment.items():
         monkeypatch.setenv(key, value)
     get_settings.cache_clear()
-    monkeypatch.setattr(postgres, "credentials", lambda provisioner=False, **_: {
-        "host": os.environ["MCP_VAULT_TEST_PG_HOST"], "port": "5432", "dbname": db, "password": "banc",
-        "user": ROLES["provisioner" if provisioner else "app"]})
-    bao.sys.enable_secrets_engine("kv", path=db, options={"version": "2"})
-    import time
-    for _ in range(50):
-        try:
-            bao.secrets.kv.v2.create_or_update_secret(path="pret", mount_point=db, secret={"x": "1"})
-            break
-        except Exception:
-            time.sleep(0.1)
+    monkeypatch.setattr(postgres, "credentials", login)
     monkeypatch.setattr(manager, "_client", bao)
     monkeypatch.setattr(store, "_slots", None)
     journal.reset_for_tests()
@@ -434,28 +411,12 @@ async def test_recuperation_exige_deux_approbateurs_distincts(banc, person, devi
 
 # ── Restauration ─────────────────────────────────────────────────────────────
 
-def _photo(banc):
-    """Restaure « à l'ancienne » : recopie la base telle qu'elle était."""
-    copy = banc.db + "_photo"
-    with admin() as conn:
-        conn.execute(f"CREATE DATABASE {copy} TEMPLATE {banc.db}")
-
-    def restore():
-        with admin() as conn:
-            conn.execute(f"DROP DATABASE {banc.db} WITH (FORCE)")
-            conn.execute(f"ALTER DATABASE {copy} RENAME TO {banc.db}")
-            conn.execute(f"REVOKE ALL ON DATABASE {banc.db} FROM PUBLIC")
-            conn.execute(f"GRANT CONNECT ON DATABASE {banc.db} TO {ROLES['app']},{ROLES['provisioner']}")
-        journal.reset_for_tests()
-    return restore
-
-
 async def test_restauration_ancienne_ferme_puis_rejoue_les_retraits(banc, person, device):
     stolen, item = await second(banc, device), str(uuid.uuid4())
     base = revision((await device.put(item, write())).json)
     await device.put(item, write(base, state="trash"))
     pending = store.invite(ALICE, person)["code"]
-    restore = _photo(banc)
+    restore = snapshot(banc.db)
     assert (await device("DELETE", API + "devices/" + stolen.device_id)).json["confirmed"]
     sql(banc, "UPDATE vault_personal.items SET trashed_at=clock_timestamp()-interval '31 days'")
     store.maintain()
@@ -476,7 +437,7 @@ async def test_restauration_ancienne_ferme_puis_rejoue_les_retraits(banc, person
 
 async def test_journal_troue_ne_rouvre_pas(banc, person, device):
     posts = [await second(banc, device) for _ in range(3)]
-    restore = _photo(banc)
+    restore = snapshot(banc.db)
     for poste in posts:
         await device("DELETE", API + "devices/" + poste.device_id)
     restore()
@@ -502,7 +463,7 @@ async def test_journal_disparu_ferme_le_service(banc, device):
 async def test_base_divergente_non_rouverte_avec_preuve(banc, person, device):
     """Restaurée, puis modifiée avant le contrôle : plus longue que le journal, mais fausse."""
     posts = [await second(banc, device) for _ in range(3)]
-    restore = _photo(banc)
+    restore = snapshot(banc.db)
     await device("DELETE", API + "devices/" + posts[0].device_id)
     restore()
     store.revoke_device(ALICE, person, posts[1].device_id)

@@ -1,0 +1,743 @@
+//! Client réel contre serveur réel (PostgreSQL, OpenBao). Lancer : tests/bench/personal_client.sh
+//!
+//! `Line` est la liaison d'un poste : elle peut être coupée, perdre une réponse APRÈS que le
+//! serveur a écrit, ou falsifier ce que le serveur dit.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use mcp_vault_core::crypto::{ItemContext, KdfParameters, SealedItem, VaultKey, decode, encode, fingerprint, public_key, random};
+use mcp_vault_core::enroll::{Account, Enrollment, Invitation};
+use mcp_vault_core::error::{Error, Result};
+use mcp_vault_core::model::{Field, Item};
+use mcp_vault_core::remote::{Answer, Http, Remote};
+use mcp_vault_core::shares;
+use mcp_vault_core::vault::{DeviceSecrets, KeyStore, Status, Vault};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const MASTER: &str = "phrase de passe d'essai";
+
+type Hook = Box<dyn FnMut(&str, &str, Result<Answer>) -> Result<Answer> + Send>;
+
+#[derive(Clone, Default)]
+struct Line {
+    cut: Arc<Mutex<bool>>,
+    hook: Arc<Mutex<Option<Hook>>>,
+}
+
+impl Line {
+    fn cut(&self, cut: bool) {
+        *self.cut.lock().unwrap() = cut;
+    }
+
+    fn on(&self, hook: impl FnMut(&str, &str, Result<Answer>) -> Result<Answer> + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn off(&self) {
+        *self.hook.lock().unwrap() = None;
+    }
+
+    /// Perd les `count` prochaines réponses à une demande `method` contenant `part`.
+    fn lose(&self, method: &'static str, part: &'static str, mut count: usize) {
+        self.on(move |m, path, answer| {
+            if m == method && path.contains(part) && count > 0 {
+                count -= 1;
+                assert_eq!(answer.expect("la demande doit avoir atteint le serveur").status, 200);
+                return Err(Error::Offline("réponse perdue".into()));
+            }
+            answer
+        });
+    }
+}
+
+struct Wire {
+    http: Http,
+    line: Line,
+}
+
+impl Remote for Wire {
+    fn send(&self, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Result<Answer> {
+        if *self.line.cut.lock().unwrap() {
+            return Err(Error::Offline("câble débranché".into()));
+        }
+        let answer = self.http.send(method, path, token, body);
+        match self.line.hook.lock().unwrap().as_mut() {
+            Some(hook) => hook(method, path, answer),
+            None => answer,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Keychain(Arc<Mutex<Option<DeviceSecrets>>>);
+
+impl KeyStore for Keychain {
+    fn load(&self) -> Result<Option<DeviceSecrets>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn save(&self, secrets: &DeviceSecrets) -> Result<()> {
+        *self.0.lock().unwrap() = Some(secrets.clone());
+        Ok(())
+    }
+    fn clear(&self) -> Result<()> {
+        *self.0.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+fn server() -> String {
+    std::env::var("MCP_VAULT_TEST_SERVER").expect("lancer par tests/bench/personal_client.sh")
+}
+
+fn banc(action: &str, body: Value) -> Value {
+    let answer = Http::new(&server()).unwrap().send("POST", &format!("/banc/{action}"), None, Some(&body.to_string())).unwrap();
+    assert_eq!(answer.status, 200, "{action} : {}", answer.body);
+    answer.body
+}
+
+fn sql(query: &str) -> Value {
+    banc("sql", json!({ "query": query }))["rows"].take()
+}
+
+fn cheap() -> KdfParameters {
+    KdfParameters::with_cost(65_536, 2, 1).unwrap()
+}
+
+struct World {
+    escrow: [u8; 32],
+    principal: String,
+    invitation: Invitation,
+}
+
+fn world() -> World {
+    banc("new_world", json!({}));
+    let escrow: [u8; 32] = random().unwrap();
+    let public = public_key(&escrow).unwrap();
+    let person = banc("person", json!({"escrow_public": encode(&public)}));
+    let code = person["code"].as_str().unwrap().into();
+    World {
+        escrow,
+        principal: person["principal_id"].as_str().unwrap().into(),
+        invitation: Invitation { server: server(), code, escrow: Some(fingerprint(&public)) },
+    }
+}
+
+struct Post {
+    vault: Vault,
+    line: Line,
+    path: PathBuf,
+    keychain: Keychain,
+    account: Account,
+}
+
+impl std::ops::Deref for Post {
+    type Target = Vault;
+    fn deref(&self) -> &Vault {
+        &self.vault
+    }
+}
+
+fn wire(line: &Line) -> Box<Wire> {
+    Box::new(Wire { http: Http::new(&server()).unwrap(), line: line.clone() })
+}
+
+fn install(line: Line, token: &str, done: (Account, mcp_vault_core::enroll::Keys, mcp_vault_core::crypto::AccountKey)) -> Post {
+    let path = std::env::temp_dir().join(format!("mcpv-essai-{}.db", Uuid::new_v4()));
+    let keychain = Keychain::default();
+    Vault::install(&path, &done.0, &done.1, &done.2, token, &keychain).unwrap();
+    let vault = Vault::load(&path, wire(&line), Box::new(keychain.clone())).unwrap();
+    vault.unlock(MASTER).unwrap();
+    vault.sync().unwrap();
+    Post { vault, line, path, keychain, account: done.0 }
+}
+
+fn first(world: &World) -> Post {
+    let line = Line::default();
+    let mut enrollment = Enrollment::new(world.invitation.clone(), "poste 1").unwrap();
+    assert!(!enrollment.send(&*wire(&line)).unwrap().1);
+    let done = enrollment.create(&*wire(&line), MASTER, cheap()).unwrap();
+    let token = enrollment.token().to_owned();
+    install(line, &token, done)
+}
+
+fn other(from: &Post) -> Post {
+    let line = Line::default();
+    let mut enrollment = Enrollment::new(Invitation::parse(&from.invite_device().unwrap().0).unwrap(), "poste 2").unwrap();
+    assert!(enrollment.send(&*wire(&line)).unwrap().1);
+    let done = enrollment.join(MASTER, &from.account_key().unwrap()).unwrap();
+    let token = enrollment.token().to_owned();
+    install(line, &token, done)
+}
+
+impl Post {
+    /// Ferme et rouvre l'application : rien ne doit dépendre de la mémoire.
+    fn restart(mut self) -> Self {
+        self.vault = Vault::load(&self.path, wire(&self.line), Box::new(self.keychain.clone())).unwrap();
+        self.vault.unlock(MASTER).unwrap();
+        self
+    }
+
+    fn passwords(&self) -> Vec<String> {
+        self.list("").unwrap().iter().filter(|s| !s.trashed).map(|s| password(&self.get(s.id).unwrap().item)).collect()
+    }
+
+    fn edit(&self, id: Uuid, password: &str) {
+        let opened = self.get(id).unwrap();
+        self.save(id, &opened, login(&opened.item.title, password)).unwrap();
+    }
+
+    fn clean(&self) -> Status {
+        let status = self.sync().unwrap();
+        assert_eq!((status.pending, status.blocked), (0, 0), "{status:?}");
+        status
+    }
+}
+
+fn login(title: &str, password: &str) -> Item {
+    Item {
+        kind: "login".into(),
+        title: title.into(),
+        fields: vec![Field::new("username", "text", "dominique"), Field::new("password", "secret", password)],
+        ..Default::default()
+    }
+}
+
+fn password(item: &Item) -> String {
+    item.field("password").unwrap_or_default().to_owned()
+}
+
+fn versions(post: &Post, id: Uuid) -> Vec<String> {
+    let mut out: Vec<String> = post.branches(id).unwrap().iter().map(|b| password(b.item.as_ref().unwrap())).collect();
+    out.sort();
+    out
+}
+
+// ── Enrôlement ───────────────────────────────────────────────────────────────
+
+#[test]
+fn enrolement_dont_chaque_reponse_se_perd() {
+    let world = world();
+    let line = Line::default();
+    let mut enrollment = Enrollment::new(world.invitation.clone(), "poste").unwrap();
+    line.lose("POST", "enroll", 1);
+    assert_eq!(enrollment.send(&*wire(&line)).unwrap_err().code(), "offline");
+    enrollment.send(&*wire(&line)).unwrap();
+    line.lose("PUT", "keys", 1);
+    assert_eq!(enrollment.create(&*wire(&line), MASTER, cheap()).unwrap_err().code(), "offline");
+    let done = enrollment.create(&*wire(&line), MASTER, cheap()).unwrap();
+    let token = enrollment.token().to_owned();
+    let post = install(line, &token, done);
+    post.add(login("Essai", "un")).unwrap();
+    post.clean();
+    assert_eq!(sql("SELECT count(*) FROM vault_personal.devices"), json!([["1"]]));
+}
+
+#[test]
+fn sequestre_substitue_a_l_enrolement() {
+    let world = world();
+    let line = Line::default();
+    let attacker = encode(&public_key(&random().unwrap()).unwrap());
+    line.on(move |_, _, answer| {
+        answer.map(|mut a| {
+            a.body["org"]["escrow_public"] = json!(attacker);
+            a
+        })
+    });
+    let mut enrollment = Enrollment::new(world.invitation.clone(), "poste").unwrap();
+    assert_eq!(enrollment.send(&*wire(&line)).unwrap_err().code(), "alert");
+    // Poste suivant, invitation sans empreinte : la signature du premier poste protège encore.
+    line.off();
+    let code = banc("invite", json!({"principal_id": world.principal}))["code"].as_str().unwrap().into();
+    let post = first(&World { invitation: Invitation { code, ..world.invitation.clone() }, ..world });
+    let mut link = Invitation::parse(&post.invite_device().unwrap().0).unwrap();
+    link.escrow = None;
+    let attacker = encode(&public_key(&random().unwrap()).unwrap());
+    line.on(move |_, _, answer| {
+        answer.map(|mut a| {
+            a.body["org"]["escrow_public"] = json!(attacker);
+            a
+        })
+    });
+    let mut enrollment = Enrollment::new(link, "poste 2").unwrap();
+    enrollment.send(&*wire(&line)).unwrap();
+    assert_eq!(enrollment.join(MASTER, &post.account_key().unwrap()).unwrap_err().code(), "alert");
+}
+
+#[test]
+fn second_poste_refuse_un_mauvais_mot_de_passe() {
+    let world = world();
+    let post = first(&world);
+    let mut enrollment = Enrollment::new(Invitation::parse(&post.invite_device().unwrap().0).unwrap(), "poste 2").unwrap();
+    enrollment.send(&*wire(&Line::default())).unwrap();
+    let key = post.account_key().unwrap();
+    assert_eq!(enrollment.join("faux", &key).unwrap_err().code(), "wrong_password");
+    assert!(enrollment.join(MASTER, &key).is_ok());
+}
+
+// ── Synchronisation ──────────────────────────────────────────────────────────
+
+#[test]
+fn deux_postes_voient_la_meme_chose() {
+    let a = first(&world());
+    let ids: Vec<Uuid> = (0..5).map(|i| a.add(login(&format!("Fiche {i}"), &format!("p{i}"))).unwrap()).collect();
+    a.clean();
+    let b = other(&a);
+    assert_eq!(b.passwords(), a.passwords());
+    b.edit(ids[2], "nouveau");
+    b.set_trashed(ids[0], true).unwrap();
+    b.clean();
+    a.clean();
+    assert_eq!(a.passwords(), ["p1", "nouveau", "p3", "p4"]);
+    let history = a.get(ids[2]).unwrap().item.history;
+    assert_eq!(history.iter().map(|h| h.value.as_str()).collect::<Vec<_>>(), ["p2"]);
+    a.set_trashed(ids[0], false).unwrap();
+    a.clean();
+    b.clean();
+    assert_eq!(b.passwords().len(), 5);
+}
+
+#[test]
+fn rien_de_lisible_sur_le_serveur_ni_sur_le_disque() {
+    let world = world();
+    let a = first(&world);
+    let secret = "MotDePasseTemoin-7391";
+    a.add(login("TitreTemoin", secret)).unwrap();
+    a.clean();
+    a.line.cut(true);
+    a.add(login("TitreTemoin2", secret)).unwrap();
+    let dump = sql("SELECT content||wrapped_key FROM vault_personal.versions")[0][0].as_str().unwrap().to_owned();
+    let base = String::from_utf8_lossy(&decode(&dump[..dump.len() - 80]).unwrap()).into_owned();
+    let mut local = std::fs::read(&a.path).unwrap();
+    local.extend(std::fs::read(a.path.with_extension("db-wal")).unwrap_or_default());
+    let local = String::from_utf8_lossy(&local).into_owned();
+    let secrets = a.keychain.load().unwrap().unwrap();
+    for text in [secret, "TitreTemoin", MASTER, secrets.account_key.as_str(), secrets.token.as_str()] {
+        assert!(!base.contains(text) && !local.contains(text), "{text} lisible");
+    }
+}
+
+#[test]
+fn hors_ligne_puis_redemarrage_rien_ne_se_perd() {
+    let a = first(&world());
+    let kept = a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    a.line.cut(true);
+    a.edit(kept, "deux");
+    a.edit(kept, "trois");
+    a.add(login("Impôts", "x")).unwrap();
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    let a = a.restart();
+    assert_eq!(a.passwords(), ["trois", "x"]);
+    assert_eq!(a.status().unwrap().pending, 2, "deux modifications de la même fiche partent en une fois");
+    a.line.cut(false);
+    a.clean();
+    assert_eq!(a.passwords(), ["trois", "x"]);
+    assert_eq!(versions(&a, kept), ["trois"], "aucun conflit avec soi-même");
+}
+
+#[test]
+fn ecriture_reussie_dont_la_reponse_se_perd() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    a.edit(id, "deux");
+    a.line.lose("PUT", "items/", 1);
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    // Une autre modification arrive avant que le poste sache que la première est passée.
+    a.edit(id, "trois");
+    let a = a.restart();
+    a.clean();
+    assert_eq!(versions(&a, id), ["trois"], "ni doublon, ni conflit avec soi-même");
+    assert_eq!(a.get(id).unwrap().item.history.len(), 2);
+}
+
+#[test]
+fn accuse_recu_mais_relecture_coupee() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    a.edit(id, "deux");
+    let mut reads = 0;
+    a.line.on(move |method, path, answer| {
+        reads += usize::from(method == "GET" && path.contains("sync"));
+        if reads == 2 { Err(Error::Offline("coupé".into())) } else { answer }
+    });
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    let a = a.restart();
+    assert_eq!(a.passwords(), ["deux"], "la fiche ne doit pas revenir à l'ancienne valeur");
+    a.line.off();
+    a.edit(id, "trois");
+    a.clean();
+    assert_eq!(versions(&a, id), ["trois"]);
+}
+
+#[test]
+fn deux_postes_hors_ligne_gardent_les_deux_versions() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    b.edit(id, "de B");
+    a.clean();
+    b.clean();
+    a.clean();
+    for post in [&a, &b] {
+        assert_eq!(versions(post, id), ["de A", "de B"]);
+        assert_eq!(post.status().unwrap().conflicts, 1);
+    }
+    let seen: Vec<Uuid> = b.branches(id).unwrap().iter().map(|v| v.tag).collect();
+    b.resolve(id, login("Banque", "choisi"), false, &seen).unwrap();
+    b.clean();
+    a.clean();
+    assert_eq!((versions(&a, id), a.status().unwrap().conflicts), (vec!["choisi".to_owned()], 0));
+}
+
+#[test]
+fn resolution_pendant_qu_une_troisieme_version_arrive() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let (b, c) = (other(&a), other(&a));
+    a.edit(id, "de A");
+    b.edit(id, "de B");
+    c.edit(id, "de C");
+    a.clean();
+    b.clean();
+    let seen: Vec<Uuid> = b.branches(id).unwrap().iter().map(|v| v.tag).collect();
+    b.resolve(id, login("Banque", "choisi"), false, &seen).unwrap();
+    c.clean();
+    b.clean();
+    assert_eq!(versions(&b, id), ["choisi", "de C"], "la version non vue survit à la résolution");
+}
+
+#[test]
+fn deux_postes_tranchent_le_meme_conflit() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    b.edit(id, "de B");
+    a.clean();
+    b.clean();
+    a.clean();
+    for (post, choice) in [(&a, "choix de A"), (&b, "choix de B")] {
+        let seen: Vec<Uuid> = post.branches(id).unwrap().iter().map(|v| v.tag).collect();
+        post.resolve(id, login("Banque", choice), false, &seen).unwrap();
+    }
+    a.clean();
+    b.clean();
+    a.clean();
+    for post in [&a, &b] {
+        assert_eq!(versions(post, id), ["choix de A", "choix de B"], "aucun des deux choix n'est perdu");
+    }
+}
+
+#[test]
+fn fiche_ouverte_pendant_qu_elle_change_ailleurs() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    let opened = a.get(id).unwrap(); // formulaire ouvert sur A
+    b.edit(id, "de B");
+    b.clean();
+    a.clean(); // la synchronisation automatique passe pendant la saisie
+    a.save(id, &opened, login("Banque", "de A")).unwrap();
+    a.clean();
+    assert_eq!(versions(&a, id), ["de A", "de B"], "la version de B ne doit pas être écrasée en silence");
+}
+
+#[test]
+fn modification_contre_suppression() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.set_trashed(id, true).unwrap();
+    a.clean();
+    b.edit(id, "utile");
+    b.clean();
+    a.clean();
+    assert_eq!(a.passwords(), ["utile"], "la modification l'emporte");
+    assert_eq!(a.status().unwrap().conflicts, 1);
+}
+
+#[test]
+fn modification_recue_apres_la_purge() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    b.edit(id, "travail hors ligne");
+    a.set_trashed(id, true).unwrap();
+    a.clean();
+    sql("UPDATE vault_personal.items SET trashed_at=trashed_at-interval '31 days'");
+    assert_eq!(banc("maintain", json!({}))["purged"], 1);
+    let status = b.clean();
+    assert_eq!((b.passwords().len(), status.proposals >= 1), (0, true), "ne revient pas seule, n'est pas perdue");
+    let proposals = b.proposals().unwrap();
+    let wanted = proposals.iter().find(|p| password(p.item.as_ref().unwrap()) == "travail hors ligne").unwrap();
+    let back = b.accept_proposal(wanted.id).unwrap();
+    assert_ne!(back, id);
+    b.clean();
+    a.clean();
+    assert_eq!(a.passwords(), ["travail hors ligne"]);
+}
+
+#[test]
+fn poste_absent_plus_de_180_jours() {
+    let a = first(&world());
+    let (gone, stays) = (a.add(login("Ancienne", "x")).unwrap(), a.add(login("Reste", "y")).unwrap());
+    a.clean();
+    let b = other(&a);
+    b.edit(gone, "modifiée pendant l'absence");
+    a.set_trashed(gone, true).unwrap();
+    a.clean();
+    sql("UPDATE vault_personal.items SET trashed_at=trashed_at-interval '31 days'");
+    banc("maintain", json!({}));
+    sql("UPDATE vault_personal.items SET purged_at=purged_at-interval '181 days'");
+    banc("maintain", json!({}));
+    a.edit(stays, "z");
+    a.clean();
+    let status = b.clean();
+    assert_eq!(b.passwords(), ["z"]);
+    assert!(status.proposals >= 1);
+    b.clean();
+    a.clean();
+    assert_eq!(a.passwords(), ["z"], "une fiche purgée ne revient jamais d'elle-même");
+}
+
+#[test]
+fn gros_coffre_sur_plusieurs_pages() {
+    let a = first(&world());
+    for i in 0..450 {
+        a.add(login(&format!("Fiche {i:03}"), &format!("p{i}"))).unwrap();
+    }
+    a.clean();
+    let b = other(&a);
+    assert_eq!((b.passwords().len(), b.passwords()), (450, a.passwords()));
+}
+
+// ── Clés ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn poste_revoque_et_cle_changee() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let (b, c) = (other(&a), other(&a));
+    c.edit(id, "de C, hors ligne");
+    assert!(a.revoke_device(b.account.device_id).unwrap());
+    assert_eq!(b.sync().unwrap_err().code(), "revoked");
+    a.clean();
+    assert_eq!(sql("SELECT key_generation,rekey_wanted FROM vault_personal.principals"), json!([["2", "False"]]));
+    // C a préparé sa modification avec l'ancienne clé : elle passe quand même.
+    c.clean();
+    a.clean();
+    assert_eq!(a.passwords(), ["de C, hors ligne"]);
+    assert_eq!(b.passwords(), ["un"], "la copie locale reste lisible, comme annoncé");
+    let a = a.restart();
+    assert_eq!(a.passwords(), ["de C, hors ligne"]);
+}
+
+#[test]
+fn changement_de_cle_dont_la_reponse_se_perd() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.revoke_device(b.account.device_id).unwrap();
+    a.line.lose("POST", "rekey", 1);
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    let a = a.restart();
+    a.clean();
+    a.add(login("Suite", "deux")).unwrap();
+    a.clean();
+    assert_eq!(a.passwords(), ["un", "deux"]);
+    assert_eq!(sql("SELECT key_generation FROM vault_personal.principals"), json!([["2"]]));
+}
+
+#[test]
+fn mot_de_passe_change_sur_un_autre_poste() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let b = other(&a);
+    assert_eq!(a.change_password("faux", "nouveau maître", cheap()).unwrap_err().code(), "wrong_password");
+    a.line.lose("PUT", "keys", 1);
+    a.change_password(MASTER, "nouveau maître", cheap()).unwrap();
+    a.lock();
+    assert_eq!(a.unlock(MASTER).unwrap_err().code(), "wrong_password");
+    a.unlock("nouveau maître").unwrap();
+    // B l'apprend ; l'ancien ouvre encore sa copie jusqu'à la première ouverture avec le nouveau.
+    assert!(b.sync().unwrap().password_changed_elsewhere);
+    b.lock();
+    b.unlock(MASTER).unwrap();
+    b.lock();
+    b.unlock("nouveau maître").unwrap();
+    assert!(!b.status().unwrap().password_changed_elsewhere);
+    b.lock();
+    assert_eq!(b.unlock(MASTER).unwrap_err().code(), "wrong_password");
+}
+
+// ── Restauration du serveur ──────────────────────────────────────────────────
+
+#[test]
+fn restauration_ancienne_aucune_perte_silencieuse() {
+    let a = first(&world());
+    let edited = a.add(login("Modifiée", "v1")).unwrap();
+    a.add(login("Intacte", "i")).unwrap();
+    a.clean();
+    banc("snapshot", json!({}));
+    a.edit(edited, "v2");
+    a.add(login("Créée après", "c")).unwrap();
+    a.clean();
+    banc("restore", json!({}));
+    a.edit(edited, "v3, hors ligne");
+    let status = a.clean();
+    assert!(status.notices.iter().any(|n| n.kind == "server_restored"), "toujours affiché");
+    let mut kept: Vec<String> = a.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect();
+    kept.sort();
+    assert!(kept.contains(&"c".into()) && kept.contains(&"v2".into()), "{kept:?}");
+    assert!(versions(&a, edited).contains(&"v3, hors ligne".into()));
+    for proposal in a.proposals().unwrap() {
+        a.accept_proposal(proposal.id).unwrap();
+    }
+    a.clean();
+    assert!(a.passwords().contains(&"c".into()) && a.passwords().contains(&"i".into()));
+}
+
+#[test]
+fn restauration_d_avant_un_changement_de_mot_de_passe() {
+    let a = first(&world());
+    banc("snapshot", json!({}));
+    a.change_password(MASTER, "nouveau maître", cheap()).unwrap();
+    a.clean();
+    banc("restore", json!({}));
+    a.clean();
+    a.lock();
+    a.unlock("nouveau maître").expect("la personne ne doit pas être enfermée dehors");
+    a.lock();
+    assert_eq!(a.unlock(MASTER).unwrap_err().code(), "wrong_password", "l'ancien mot de passe ne revient pas");
+}
+
+// ── Serveur malveillant ──────────────────────────────────────────────────────
+
+fn tampered(post: &Post, change: impl Fn(&mut Value) + Send + 'static) -> Error {
+    sql("UPDATE vault_personal.items SET change_seq=change_seq+1000");
+    sql("UPDATE vault_personal.principals SET seq=seq+1000");
+    post.line.on(move |method, path, answer| {
+        answer.map(|mut a| {
+            if method == "GET" && path.contains("sync") {
+                change(&mut a.body);
+            }
+            a
+        })
+    });
+    let error = post.sync().map(|s| panic!("accepté : {s:?}")).unwrap_err();
+    post.line.off();
+    error
+}
+
+#[test]
+fn retour_en_arriere_non_annonce_detecte() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    a.clean();
+    a.edit(id, "v2");
+    a.clean();
+    let error = tampered(&a, |body| body["items"][0]["revision"] = json!(1));
+    assert_eq!(error.code(), "alert");
+    assert_eq!(a.passwords(), ["v2"], "rien n'est appliqué");
+    a.clean();
+}
+
+#[test]
+fn cle_de_coffre_imposee_par_le_serveur_refusee() {
+    let world = world();
+    let a = first(&world);
+    a.add(login("Banque", "v1")).unwrap();
+    a.clean();
+    let account = a.account.clone();
+    let rogue = mcp_vault_core::crypto::Identity::generate().unwrap();
+    let escrow = account.escrow().unwrap();
+    let error = tampered(&a, move |body| {
+        let record = VaultKey::generate(2).unwrap().publish(&rogue, &account.owner(), &escrow).unwrap();
+        body["key_generation"] = json!(2);
+        body["key_record"] = serde_json::to_value(record).unwrap();
+    });
+    assert_eq!(error.code(), "alert");
+    // La clé fausse ne doit pas rester en mémoire et servir à l'envoi suivant.
+    a.add(login("Suite", "v2")).unwrap();
+    a.clean();
+    assert_eq!(a.restart().passwords(), ["v1", "v2"]);
+}
+
+#[test]
+fn fiche_alteree_l_ancienne_est_gardee() {
+    let a = first(&world());
+    let (x, y) = (a.add(login("X", "de X")).unwrap(), a.add(login("Y", "de Y")).unwrap());
+    a.clean();
+    // Le serveur échange le contenu chiffré de deux fiches.
+    sql(&format!(
+        "UPDATE vault_personal.versions v SET content=o.content,wrapped_key=o.wrapped_key FROM vault_personal.versions o \
+         WHERE (v.item_id='{x}' AND o.item_id='{y}') OR (v.item_id='{y}' AND o.item_id='{x}')"
+    ));
+    sql("UPDATE vault_personal.items SET change_seq=change_seq+1000");
+    sql("UPDATE vault_personal.principals SET seq=seq+1000");
+    let status = a.clean();
+    assert_eq!(status.proposals, 2);
+    let kept: Vec<String> = a.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect();
+    assert!(kept.contains(&"de X".into()) && kept.contains(&"de Y".into()));
+    assert!(a.list("").unwrap().iter().all(|s| s.kind == "unreadable"), "jamais le contenu d'une autre fiche");
+}
+
+#[test]
+fn serveur_qui_fait_tourner_sans_fin() {
+    let a = first(&world());
+    let error = tampered(&a, |body| {
+        body["more"] = json!(true);
+        body["cursor"] = json!(0);
+        body["reset"] = json!(false);
+    });
+    assert_eq!(error.code(), "alert");
+}
+
+// ── Séquestre ────────────────────────────────────────────────────────────────
+
+#[test]
+fn recuperation_par_les_porteurs_puis_nouvelle_cle() {
+    let world = world();
+    let a = first(&world);
+    let id = a.add(login("Compte de service", "à récupérer")).unwrap();
+    a.clean();
+    let export = banc("recovery", json!({"principal_id": world.principal}))["export"].take();
+    let public = public_key(&world.escrow).unwrap();
+    let parts = shares::split(&world.escrow, 3, 5).unwrap();
+    let private = shares::combine(&parts[1..4], &public).unwrap();
+    let key = VaultKey::open_with_escrow(&serde_json::from_value(export["key_record"].clone()).unwrap(), &private, &a.account.owner()).unwrap();
+    let read = |export: &Value| {
+        let v = &export["versions"][0];
+        let parse = |x: &Value| Uuid::parse_str(x.as_str().unwrap()).unwrap();
+        let parent = v["parent_epoch"].as_str().map(|e| (Uuid::parse_str(e).unwrap(), v["parent_revision"].as_u64().unwrap()));
+        let at = ItemContext { vault: a.account.vault_id, item: parse(&v["item_id"]), mutation: parse(&v["mutation_id"]), parent, trashed: v["state"] != "live" };
+        let sealed = SealedItem {
+            generation: v["generation"].as_u64().unwrap() as u32,
+            wrapped_key: v["wrapped_key"].as_str().unwrap().into(),
+            content: v["content"].as_str().unwrap().into(),
+        };
+        key.open_item(&at, &sealed).map(|plain| password(&serde_json::from_slice(&plain).unwrap()))
+    };
+    assert_eq!(read(&export).unwrap(), "à récupérer");
+    // La personne est avertie, et la clé que les porteurs ont vue ne sert plus.
+    let status = a.clean();
+    assert!(status.notices.iter().any(|n| n.kind == "recovered"));
+    a.edit(id, "après");
+    a.clean();
+    let later = banc("recovery", json!({"principal_id": world.principal}))["export"].take();
+    assert!(read(&later).is_err());
+}

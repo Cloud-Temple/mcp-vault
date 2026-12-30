@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import secrets
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -28,6 +29,64 @@ def admin(dbname="postgres"):
     import psycopg
     return psycopg.connect(host=HOST, user="postgres", password=os.environ["MCP_VAULT_TEST_PG_PASSWORD"], dbname=dbname,
                            sslmode="verify-full", sslrootcert=os.environ["MCP_VAULT_TEST_PG_CA"], autocommit=True)
+
+
+def create_roles():
+    with admin() as conn:
+        for role, login in (("owner", "NOLOGIN"), ("app", "LOGIN PASSWORD 'banc'"), ("provisioner", "LOGIN PASSWORD 'banc'")):
+            conn.execute(f"CREATE ROLE {ROLES[role]} {login} NOSUPERUSER NOCREATEDB NOCREATEROLE")
+        conn.execute(f"GRANT {ROLES['owner']} TO {ROLES['provisioner']} WITH INHERIT FALSE, SET TRUE")
+
+
+def grant_connect(db):
+    with admin() as conn:
+        conn.execute(f"REVOKE ALL ON DATABASE {db} FROM PUBLIC")
+        conn.execute(f"GRANT CONNECT ON DATABASE {db} TO {ROLES['app']},{ROLES['provisioner']}")
+
+
+def create_world(bao):
+    """Base et montage OpenBao neufs ; rend (nom, variables d'environnement)."""
+    db = "p" + uuid.uuid4().hex[:12]
+    with admin() as conn:
+        conn.execute(f"CREATE DATABASE {db} OWNER {ROLES['owner']}")
+    grant_connect(db)
+    with admin(db) as conn:
+        conn.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+    bao.sys.enable_secrets_engine("kv", path=db, options={"version": "2"})
+    for _ in range(50):
+        try:
+            bao.secrets.kv.v2.create_or_update_secret(path="pret", mount_point=db, secret={"x": "1"})
+            break
+        except Exception:
+            time.sleep(0.1)
+    return db, {"METADATA_BACKEND": "postgres", "METADATA_INSTANCE_ID": "banc", "METADATA_PG_VAULT_ID": db,
+                "METADATA_PG_SECRET_PATH": "app/connection", "METADATA_PG_PROVISIONER_SECRET_PATH": "prov/connection",
+                "METADATA_PG_DATABASE": db, "METADATA_PG_OWNER_ROLE": ROLES["owner"], "METADATA_PG_APP_ROLE": ROLES["app"],
+                "METADATA_PG_PROVISIONER_ROLE": ROLES["provisioner"], "METADATA_PG_CA_FILE": os.environ["MCP_VAULT_TEST_PG_CA"],
+                "ADMIN_BOOTSTRAP_KEY": "a" * 64, "PERSONAL_VAULTS_ENABLED": "true"}
+
+
+def login(provisioner=False, **_):
+    """Remplace la seule lecture du login dans OpenBao."""
+    return {"host": HOST, "port": "5432", "dbname": os.environ["METADATA_PG_DATABASE"], "password": "banc",
+            "user": ROLES["provisioner" if provisioner else "app"]}
+
+
+def snapshot(db):
+    """Photo de la base ; la fonction rendue la restaure, comme le ferait une sauvegarde ancienne."""
+    copy = f"{db}_{uuid.uuid4().hex[:6]}"
+    with admin() as conn:
+        conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=%s", (db,))
+        conn.execute(f"CREATE DATABASE {copy} TEMPLATE {db}")
+
+    def restore():
+        from mcp_vault.personal import journal
+        with admin() as conn:
+            conn.execute(f"DROP DATABASE {db} WITH (FORCE)")
+            conn.execute(f"ALTER DATABASE {copy} RENAME TO {db}")
+        grant_connect(db)
+        journal.reset_for_tests()
+    return restore
 
 
 def b64(size):
