@@ -81,7 +81,9 @@ async def test_stockage_lent_et_actif_est_sauvegarde(depot, monkeypatch):
     """
     for i in range(100):
         (depot.donnees / f"s{i:03}").write_bytes(b"x")
-    # Placés aux deux bouts de l'ordre trié : lus à des instants éloignés.
+    # Lus en premier et en dernier (ordre imposé ici) : à des instants éloignés.
+    parcourir = s3_sync._scan
+    monkeypatch.setattr(s3_sync, "_scan", lambda d: dict(sorted(parcourir(d).items())))
     index, donnee = depot.donnees / "a_index", depot.donnees / "z_donnee"
     index.write_text("0"), donnee.write_text("0")
 
@@ -188,7 +190,7 @@ disable_mlock = true
     return processus, client, cle
 
 
-async def test_sauvegarde_d_un_openbao_en_activite_restaurable(depot, tmp_path):
+async def test_sauvegarde_d_un_openbao_en_activite_restaurable(depot, tmp_path, monkeypatch):
     shutil.rmtree(depot.donnees)
     depot.donnees.mkdir()
     processus, client, cle = _ouvrir(depot.donnees, tmp_path)
@@ -208,14 +210,25 @@ async def test_sauvegarde_d_un_openbao_en_activite_restaurable(depot, tmp_path):
             while not stop.is_set():
                 ecrire(len(ecrits))
                 time.sleep(0.25)
+        lire, passages = s3_sync._read_changed, []
+
+        def lecture(*args):
+            lire(*args)
+            passages.append(1)
+            if len(passages) == 1:
+                # La deuxième écriture constatée a forcément commencé après cette lecture.
+                vise, limite = len(ecrits) + 2, time.monotonic() + 20
+                while len(ecrits) < vise and time.monotonic() < limite:
+                    time.sleep(0.01)
+        monkeypatch.setattr(s3_sync, "_read_changed", lecture)
         fil = threading.Thread(target=activite)
         fil.start()
-        time.sleep(0.5)
         garantis = len(ecrits)
         assert await s3_sync.upload_to_s3() is True
         stop.set()
         fil.join()
-        assert len(ecrits) > garantis, "aucune écriture pendant la sauvegarde : test sans objet"
+        assert len(ecrits) >= garantis + 2, "aucune écriture pendant la sauvegarde : test sans objet"
+        assert len(passages) >= 2, "un état modifié pendant la lecture a été accepté"
     finally:
         stop.set()
         processus.kill()
