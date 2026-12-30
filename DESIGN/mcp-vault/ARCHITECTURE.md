@@ -1,6 +1,6 @@
 # Architecture — MCP Vault
 
-> **Version** : 0.30.0 | **Date** : 2026-12-08 | **Auteur** : Cloud Temple
+> **Version** : 0.31.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
 > **Projet** : mcp-vault | **Licence** : Apache 2.0  
 > **Statut** : ✅ Implémenté — Production-ready (PKI interne v0.5.x + C18 v0.6.x)
 
@@ -1336,7 +1336,13 @@ Le système d'audit trace **toutes** les opérations MCP — et, depuis v0.7.0 (
 
 **Statuts possibles** : `ok`, `created`, `deleted`, `updated`, `error`, `denied`.
 
-**Filtres combinables** dans `audit_log` : limit, client, vault_id, tool (wildcards), category, status, since (ISO 8601).
+**Filtres combinables** dans `audit_log` : limit, client, vault_id, tool (wildcards), category, status, since (ISO 8601, comparée comme une date ; refusée si elle est invalide).
+
+**Depuis v0.31.0 :**
+- **API REST** : chaque action laisse une trace et une seule, réussie, refusée ou en erreur (#225). Si le traitement n'en écrit pas, le routeur en écrit une avec l'outil, le coffre et le code HTTP, jamais le contenu.
+- **Refus sans identité** : une ligne par motif et par minute, puis le nombre de refus omis. Un appelant anonyme ne peut plus chasser l'historique ni remplir le disque.
+- **Rotation** : `audit-mcp.jsonl` passe en `.1` à 50 Mio, et `.1` à `.5` sont conservés. Au-delà, les plus anciens sont supprimés : exporter le journal si une durée de conservation est exigée.
+- **Panne d'écriture** (profil S3) : l'opération n'est pas refusée ; l'échec est compté (`write_errors`) et écrit sur stderr. Le profil PostgreSQL, lui, refuse l'opération si l'audit est indisponible.
 
 **Intégration** :
 - Le helper `_r(tool, result)` dans `server.py` appelle `log_audit()` après chaque opération MCP et retourne le résultat inchangé — audit systématique sans modifier la logique métier.

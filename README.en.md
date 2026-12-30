@@ -8,7 +8,7 @@ Standalone PostgreSQL: [installation, four deployment paths and safe return](doc
 
 MCP Vault centralizes the secrets, access policies, and temporary credentials required by AI agents. It embeds [OpenBao](https://openbao.org/) for encryption and storage, adds an authenticated and policy-controlled MCP API, and provides an administration console and CLI.
 
-**Version**: 0.30.0 · **License**: [Apache-2.0](LICENSE)
+**Version**: 0.31.0 · **License**: [Apache-2.0](LICENSE)
 
 The image includes OpenBao 2.6.6 on Linux amd64 and arm64. Entity and group
 aliases are case-sensitive by default on newly created authentication mounts.
@@ -137,7 +137,8 @@ The current version exposes **41 MCP tools**. The [canonical catalog](src/mcp_va
 
 - **Single-instance deployment**: OpenBao is embedded and S3 synchronization is last-write-wins. MCP Vault is not an active-active cluster and must not be horizontally replicated as-is.
 - **Asynchronous durability**: the local volume is the active copy; S3 provides restoration and synchronization. An abrupt shutdown can leave the latest remote copy behind.
-- **Local audit**: the JSONL log lives on a local volume. It is not synchronized to S3, immutable, or WORM. Export it to your logging system when those properties are required.
+- **Local audit**: the JSONL log lives on a local volume. It is not synchronized to S3, immutable, or WORM, and rotation keeps only about 300 MiB. Export it to your logging system when those properties or a retention period are required.
+- **One S3 bucket per instance**: unseal keys have a fixed path there. A new instance refuses to start on another instance's bucket.
 - **S3 trust boundary**: grant write access to metadata objects only to operator identities authorized to administer the vault.
 - **PKI**: on initial setup, OpenBao generates and stores the root in the vault, including in production mode.
 - **Wrapping**: the TTL limits the delivery envelope, not the lifetime of the external credential it contains.

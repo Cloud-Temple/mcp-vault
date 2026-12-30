@@ -890,10 +890,10 @@ async def get_pki_role_info(role_name: str) -> dict:
 async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
     """Inventaire paginé des certificats émis (serials, SANs, expiration, révocation).
 
-    `limit` est ramené dans [1, 200] et `offset` à 0 au moins : une lecture OpenBao par
-    certificat, dans la boucle (v0.31.0).
+    `limit` est ramené dans [1, 1000], la borne de l'API admin, et `offset` à 0 au moins.
+    Une lecture OpenBao par certificat : la boucle est rendue toutes les 25 (v0.31.0).
     """
-    limit, offset = min(max(limit, 1), 200), max(offset, 0)
+    limit, offset = min(max(limit, 1), 1000), max(offset, 0)
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
 
@@ -908,7 +908,9 @@ async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
         page_serials = all_serials[offset:offset + limit]
 
         certs = []
-        for serial in page_serials:
+        for position, serial in enumerate(page_serials):
+            if position % 25 == 24:
+                await asyncio.sleep(0)
             try:
                 cert_resp = await bao_step(lambda: client.read(f"{_INT_MOUNT}/cert/{serial}"))
                 cert_data = cert_resp.get("data", {}) if cert_resp else {}

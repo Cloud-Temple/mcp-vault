@@ -157,9 +157,20 @@ async def test_inventaire_pki_borne():
     client.read.return_value = {"data": {}}
     with patch.object(pki_ca, "_get_hvac_client", return_value=client), \
             patch.object(pki_ca, "is_pki_initialized", return_value=True):
+        lues = []
+
+        async def temoin():
+            while True:
+                lues.append(client.read.call_count)
+                await asyncio.sleep(0)
+
+        tache = asyncio.create_task(temoin())
         resultat = await pki_ca.list_issued_certs(limit=10**9, offset=-5)
-        assert len(resultat["certs"]) <= 200 and resultat["total"] == 3000
-        assert client.read.call_count <= 200
+        tache.cancel()
+        assert len(resultat["certs"]) == 1000 and resultat["total"] == 3000
+        assert client.read.call_count == 1000
+        # Les autres requêtes passent pendant l'inventaire : jamais plus de 25 lectures d'affilée.
+        assert max(b - a for a, b in zip(lues, lues[1:])) <= 25
         assert (await pki_ca.list_issued_certs(limit=2, offset=1))["certs"][0]["serial"] == "1"
 
 

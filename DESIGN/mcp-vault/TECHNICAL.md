@@ -1,6 +1,6 @@
 # Documentation Technique — MCP Vault
 
-> **Version** : 0.30.0 | **Date** : 2026-12-08 | **Auteur** : Cloud Temple
+> **Version** : 0.31.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
 > **Licence** : Apache 2.0 | **Statut** : ✅ Production-ready (audit V2.1 complété + PKI interne v0.5.1)
 
 ---
@@ -87,7 +87,7 @@ Les requêtes traversent 6 couches middleware dans cet ordre :
 | 4   | `LoggingMiddleware`     | Log stderr + ring buffer mémoire      | Toutes les requêtes HTTP        |
 | 5   | `MCPServer`             | Outils MCP via Streamable HTTP        | `/mcp`                          |
 
-`PkiMiddleware` (v0.5.0) est la couche la plus externe — intercepte avant l'auth. Les endpoints `/acme/*` et `/pki/ca/*.pem` sont délibérément non-authentifiés (standard PKI/ACME). Sécurité : anti-traversal path, validation query string, `follow_redirects=False`.
+`PkiMiddleware` (v0.5.0) est la couche la plus externe — intercepte avant l'auth. Les endpoints `/acme/*` et `/pki/ca/*.pem` sont délibérément non-authentifiés (standard PKI/ACME). Sécurité : anti-traversal path (`%` refusé), validation query string, `follow_redirects=False`, corps ≤ 64 Kio, GET/HEAD/POST seuls (GET/HEAD pour `/pki/ca/*`).
 
 Le transport MCP v0.21.0 repose sur `mcp==2.2.0`, sert le protocole moderne
 `2026-07-28` et les clients legacy jusqu'à `2025-11-25`, avec
@@ -325,8 +325,8 @@ Utilise les `contextvars` Python pour injecter les infos du token sans dépendre
 - `admin` → accès à **tous** les vaults
 - La comparaison est **case-sensitive** et **exacte** (pas de wildcard)
 - `admin` implique `read` et `write`
-- Si le vault n'existe pas encore (création) → accès autorisé
-- Si le vault n'a pas de `_vault_meta` (legacy) → accès autorisé
+- Si le vault n'existe pas → accès refusé, sauf pour `vault_create` (`creating=True`, v0.31.0)
+- Si le vault n'a pas de `_vault_meta` (legacy) → accès refusé hors administrateur
 
 **Owner-based isolation** :
 Quand `allowed_resources` est vide (par défaut), `check_access()` vérifie la propriété
@@ -336,7 +336,7 @@ d'autres tokens. La sémantique est désormais "vide = mes vaults".
 
 **Durcissement canonicalisation `vault_id` (2026-07-23)** : un `vault_id` non canonique
 (ex. slash final) faisait traiter `check_vault_owner()` comme "vault inexistant" → accès
-autorisé (règle "si le vault n'existe pas encore → accès autorisé" ci-dessus, détournée),
+autorisé (règle d'alors : "si le vault n'existe pas encore → accès autorisé", supprimée en v0.31.0),
 alors qu'OpenBao/hvac normalisent ce même `vault_id` vers le même mount réel — contournement
 complet de l'isolation owner-based. `check_access(resource_id)` valide désormais
 `is_valid_vault_id()` (`vault_ids.py`, module feuille sans dépendance, `fullmatch`) avant
@@ -816,6 +816,7 @@ le fichier JSONL local ; le ring buffer mémoire n'est qu'un cache de lecture
 │  │ • Perdu au restart           │  │ • Persistant (volume)  │  │
 │  │ • Chargé depuis JSONL        │  │ • Append-only          │  │
 │  │   au startup                 │  │ • Local, PAS sur S3    │  │
+│  │                              │  │ • Rotation 50 Mio × 5  │  │
 │  └──────────────────────────────┘  └────────────────────────┘  │
 └────────────────────────────────────────────────────────────────┘
 ```
@@ -823,6 +824,7 @@ le fichier JSONL local ; le ring buffer mémoire n'est qu'un cache de lecture
 **Singleton** :
 - `init_audit_store()` → Appelé au startup (dans `lifecycle.py`, après PolicyStore)
 - `get_audit_store()` → Getter singleton
+- `log_anonymous_refusal(tool, reason)` → Refus sans identité, regroupés par motif et par minute (v0.31.0)
 - `log_audit(tool, status, vault_id, detail, duration_ms, client_name)` → Helper global
 
 **Chaque entrée d'audit contient** :

@@ -8,7 +8,7 @@ Profil PostgreSQL standalone : [installation, quatre parcours et retour contrôl
 
 MCP Vault centralise les secrets, les politiques d’accès et les accès temporaires dont ont besoin des agents IA. Il embarque [OpenBao](https://openbao.org/) pour le chiffrement et le stockage, ajoute une API MCP protégée par authentification et politiques, puis fournit une console d’administration et une CLI.
 
-**Version** : 0.30.0 · **Licence** : [Apache-2.0](LICENSE)
+**Version** : 0.31.0 · **Licence** : [Apache-2.0](LICENSE)
 
 L’image embarque OpenBao 2.6.6 sur Linux amd64 et arm64. Pour tout nouveau
 montage d’authentification, les alias d’entités et de groupes sont sensibles à
@@ -138,7 +138,8 @@ La version actuelle expose **41 outils MCP**. Le [catalogue canonique](src/mcp_v
 
 - **Déploiement mono-instance** : OpenBao est embarqué et la synchronisation S3 est de type *last-write-wins*. MCP Vault n’est pas un cluster active-active et ne doit pas être répliqué horizontalement tel quel.
 - **Durabilité asynchrone** : le volume local est la copie active ; S3 sert à la restauration et à la synchronisation. Un arrêt brutal peut laisser la dernière copie distante en retard.
-- **Audit local** : le journal JSONL vit sur un volume local. Il n’est ni synchronisé vers S3, ni immuable, ni WORM. Exportez-le vers votre système de journalisation si ces propriétés sont requises.
+- **Audit local** : le journal JSONL vit sur un volume local. Il n’est ni synchronisé vers S3, ni immuable, ni WORM, et sa rotation ne garde que 300 Mio environ. Exportez-le vers votre système de journalisation si ces propriétés ou une durée de conservation sont requises.
+- **Un bucket S3 par instance** : les clés d’ouverture y ont un chemin fixe. Une nouvelle instance refuse de démarrer sur le bucket d’une autre.
 - **Confiance S3** : limitez l’écriture des objets de métadonnées aux identités d’exploitation autorisées à administrer le coffre.
 - **PKI** : lors de l’initialisation, OpenBao génère et conserve la racine dans le coffre, y compris en mode production.
 - **Wrapping** : le TTL borne l’enveloppe de livraison, pas la durée de vie du credential externe qu’elle contient.

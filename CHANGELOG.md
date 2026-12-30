@@ -2,6 +2,71 @@
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-30
+
+### Console d’administration
+
+- Nouvelle interface, alignée sur les services managés Cloud Temple.
+- Plus aucun code en ligne : la politique de sécurité du navigateur (CSP)
+  interdit l’exécution d’un script injecté.
+- Le jeton n’est plus conservé après fermeture de l’onglet ou inactivité.
+- Une panne ou un refus n’est plus affiché comme une liste vide. Remplacer un
+  secret existant demande une confirmation.
+
+### Ne jamais perdre un coffre
+
+- Un premier démarrage est refusé si des clés existent déjà sur le stockage ou
+  si leur présence est incertaine. Il les écrasait.
+- Si les clés n’ont pas pu être sauvegardées, le coffre ne s’ouvre pas. Il
+  acceptait des secrets perdus au premier redémarrage.
+- Un « 404 » d’un intermédiaire réseau n’est plus pris pour une absence de
+  sauvegarde.
+- La sauvegarde distante n’est jamais remplacée par un état lu pendant une
+  modification. Son âge figure dans `system_health` (`backup`).
+
+### Isolation des coffres
+
+- Un coffre absent n’est plus accessible à tous. Un tiers pouvait préparer
+  l’autorité SSH d’un nom libre, dont le futur propriétaire héritait.
+- `vault_update` pendant une panne n’attribue plus le coffre à son auteur.
+- `vault_delete` ne peut plus atteindre l’autorité PKI racine.
+- Un rôle PKI contenant `../` ne permet plus de savoir si un secret existe.
+- Un coffre utilisé par une opération en cours ne peut pas être supprimé puis
+  recréé par un autre.
+
+### Entrées et audit
+
+- Un en-tête `Authorization` non ASCII donne un 401, plus une erreur 500.
+- API admin : corps illisible ou champ du mauvais type en 400, corps trop gros
+  en 413. Un JSON tronqué lançait une rotation de l’autorité PKI.
+- Chaque action REST est journalisée (#225). `pki_sign_csr` journalise le
+  numéro de série et le refus de policy (#231).
+- Les refus anonymes sont regroupés par motif et par minute.
+- Façade ACME publique : corps limité à 64 Kio, méthodes fermées.
+
+### Performance
+
+- Les générations de clés SSH et PKI ne bloquent plus les autres requêtes.
+- Un OpenBao figé bloque une requête 10 s au plus, contre 30.
+- L’inventaire des certificats est borné à 1000 lignes par page, aussi par MCP,
+  et ne bloque plus les autres requêtes.
+- La sauvegarde ne relit rien si rien n’a changé.
+
+### À vérifier avant la mise à jour
+
+- **Un bucket S3 par instance.** Une nouvelle instance refuse de démarrer sur le
+  bucket d’une autre. `.env.example` conseillait l’inverse.
+- Nouvelle variable `S3_CONDITIONAL_WRITES` (`true` par défaut), utile au seul
+  premier démarrage. `false` si le stockage ne prend pas en charge
+  `If-None-Match`.
+- `ssh_ca_setup` exige que le coffre existe. Les noms de coffre commençant par
+  `ssh-ca-` sont refusés à la création ; ceux qui existent restent utilisables.
+- `vault_create` et `vault_delete` peuvent rendre une erreur là où ils
+  annonçaient un succès partiel (`vault_busy`, `orphan_ssh_ca`,
+  `backend_unavailable`).
+- Le journal d’audit local tourne : 50 Mio par fichier, cinq archives. Exportez-le
+  si une durée de conservation est exigée.
+
 ## [0.30.0] — 2026-12-08
 
 ### PKI : certificats client et pair pour le TLS mutuel (#229)
