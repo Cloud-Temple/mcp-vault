@@ -1,0 +1,346 @@
+//! L'application sans fenêtre, contre le vrai serveur. Lancer : tests/bench/personal_client.sh
+//! Ces essais passent par `invoke`, seule porte de l'interface.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use mcp_vault_core::crypto::{KdfParameters, encode, fingerprint, public_key, random};
+use mcp_vault_core::enroll::Invitation;
+use mcp_vault_core::error::Result;
+use mcp_vault_core::remote::{Http, Remote};
+use mcp_vault_desk::{Clipboard, Desk, Keychain};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+const MASTER: &str = "girafe-violon-39-tempête";
+const SECRET: &str = "S3cret!Tr3s-Reconnaissable";
+
+#[derive(Default)]
+struct Memory(Mutex<HashMap<String, String>>);
+
+impl Keychain for Memory {
+    fn get(&self, name: &str) -> Result<Option<Zeroizing<String>>> {
+        Ok(self.0.lock().unwrap().get(name).cloned().map(Zeroizing::new))
+    }
+    fn set(&self, name: &str, value: &str) -> Result<()> {
+        self.0.lock().unwrap().insert(name.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, name: &str) -> Result<()> {
+        self.0.lock().unwrap().remove(name);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Board(Mutex<String>);
+
+impl Board {
+    fn now(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Clipboard for Board {
+    fn copy(&self, text: &str) -> Result<()> {
+        *self.0.lock().unwrap() = text.into();
+        Ok(())
+    }
+    fn clear_if(&self, text: &str) {
+        let mut now = self.0.lock().unwrap();
+        if *now == text {
+            now.clear();
+        }
+    }
+}
+
+struct Post {
+    desk: Desk,
+    board: Arc<Board>,
+    keychain: Arc<Memory>,
+    folder: PathBuf,
+}
+
+impl Drop for Post {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn open_desk(folder: &PathBuf, keychain: &Arc<Memory>, board: &Arc<Board>) -> Desk {
+    Desk::new(folder.clone(), keychain.clone(), board.clone()).unwrap().with_kdf(|| KdfParameters::with_cost(65_536, 2, 1))
+}
+
+impl Post {
+    fn new() -> Self {
+        let folder = std::env::temp_dir().join(format!("mcpv-bureau-{}", uuid::Uuid::new_v4()));
+        let (keychain, board) = (Arc::default(), Arc::default());
+        Self { desk: open_desk(&folder, &keychain, &board), board, keychain, folder }
+    }
+
+    fn ok(&self, command: &str, args: Value) -> Value {
+        self.desk.invoke(command, &args).unwrap_or_else(|e| panic!("{command} : {e}"))
+    }
+
+    fn code(&self, command: &str, args: Value) -> String {
+        match self.desk.invoke(command, &args) {
+            Ok(value) => panic!("{command} aurait dû être refusé : {value}"),
+            Err(error) => error["code"].as_str().unwrap().into(),
+        }
+    }
+
+    fn restart(&mut self) {
+        self.desk = open_desk(&self.folder, &self.keychain, &self.board);
+    }
+
+    fn stage(&self) -> String {
+        self.ok("state", json!({}))["stage"].as_str().unwrap().into()
+    }
+
+    /// Tout ce que l'application a écrit sur le disque.
+    fn disk(&self) -> Vec<u8> {
+        std::fs::read_dir(&self.folder).unwrap().flat_map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect()
+    }
+}
+
+fn server() -> String {
+    std::env::var("MCP_VAULT_TEST_SERVER").expect("lancer par tests/bench/personal_client.sh")
+}
+
+fn banc(action: &str, body: Value) -> Value {
+    let answer = Http::new(&server()).unwrap().send("POST", &format!("/banc/{action}"), None, Some(&body.to_string())).unwrap();
+    assert_eq!(answer.status, 200, "{action} : {}", answer.body);
+    answer.body
+}
+
+fn invitation() -> String {
+    banc("new_world", json!({}));
+    let public = public_key(&random().unwrap()).unwrap();
+    let person = banc("person", json!({"escrow_public": encode(&public)}));
+    Invitation { server: server(), code: person["code"].as_str().unwrap().into(), escrow: Some(fingerprint(&public)) }.link()
+}
+
+fn enrolled() -> Post {
+    let post = Post::new();
+    let found = post.ok("enroll", json!({"link": invitation(), "server": "", "device_name": "poste 1"}));
+    assert_eq!((&found["exists"], &found["escrow_checked"]), (&json!(false), &json!(true)));
+    post.ok("enroll_create", json!({ "master": MASTER }));
+    post
+}
+
+fn login(title: &str) -> Value {
+    json!({"kind": "login", "title": title, "favorite": false, "tags": [], "notes": "", "history": [], "updated_at": "", "fields": [
+        {"name": "username", "label": "", "kind": "text", "value": "dominique"},
+        {"name": "password", "label": "", "kind": "secret", "value": SECRET},
+        {"name": "url", "label": "", "kind": "url", "value": "mabanque-essai.net/compte"},
+        {"name": "", "label": "Question", "kind": "inconnu", "value": "Rép0nse-Cachée"}]})
+}
+
+fn add(post: &Post, title: &str) -> String {
+    post.ok("add", json!({ "item": login(title) }))["id"].as_str().unwrap().into()
+}
+
+#[test]
+fn rien_de_secret_ne_part_vers_l_interface_ni_en_clair_sur_le_disque() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    post.ok("sync", json!({}));
+    let shown = ["state", "list", "open", "branches", "proposals", "health", "devices"]
+        .map(|c| post.ok(c, json!({"id": id, "query": ""})).to_string())
+        .join("\n");
+    assert!(shown.contains("dominique") && shown.contains("Banque"), "l'essai ne regarde pas la bonne fiche");
+    // Un genre de champ inconnu, venu d'une version future, est masqué lui aussi.
+    for secret in [SECRET, "Rép0nse-Cachée", MASTER] {
+        assert!(!shown.contains(secret), "« {secret} » visible sans l'avoir demandé");
+    }
+    assert_eq!(post.ok("reveal", json!({"id": id, "index": 1})), SECRET);
+    let disk = post.disk();
+    assert!(disk.len() > 10_000);
+    for clear in [SECRET, "dominique", "Banque", "mabanque-essai", MASTER] {
+        assert!(!disk.windows(clear.len()).any(|w| w == clear.as_bytes()), "« {clear} » en clair sur le disque");
+    }
+}
+
+#[test]
+fn second_poste_et_mot_de_passe_maitre() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    post.ok("sync", json!({}));
+    let link = post.ok("device_invite", json!({}))["link"].clone();
+    let key = post.ok("account_key", json!({}));
+    let other = Post::new();
+    let found = other.ok("enroll", json!({"link": link, "server": "", "device_name": "poste 2"}));
+    assert_eq!(found["exists"], true);
+    // Une erreur de saisie ne consomme pas l'invitation, valable une seule fois.
+    assert_eq!(other.code("enroll_join", json!({"master": "autre chose entièrement", "account_key": key})), "wrong_password");
+    other.ok("enroll_join", json!({"master": MASTER, "account_key": key}));
+    other.ok("sync", json!({}));
+    assert_eq!(other.ok("reveal", json!({"id": id, "name": "password"})), SECRET);
+    // Le changement fait sur un poste vaut sur l'autre, qui le demande à l'ouverture suivante.
+    let new = "horloge-carafe-72-moulin";
+    assert_eq!(post.code("change_password", json!({"old": MASTER, "new": "motdepasse123"})), "invalid");
+    assert_eq!(post.code("change_password", json!({"old": "faux", "new": new})), "wrong_password");
+    post.ok("change_password", json!({"old": MASTER, "new": new}));
+    assert_eq!(other.ok("sync", json!({}))["status"]["password_changed_elsewhere"], true);
+    // L'ancien ouvre encore, jusqu'à la première ouverture avec le nouveau : un serveur hostile
+    // qui annoncerait un faux changement ne peut enfermer personne dehors.
+    for (master, opens) in [(MASTER, true), (new, true), (MASTER, false)] {
+        other.ok("lock", json!({}));
+        assert_eq!(other.desk.invoke("unlock", &json!({ "master": master })).is_ok(), opens);
+    }
+}
+
+#[test]
+fn mot_de_passe_maitre_faible_refuse_sans_perdre_l_invitation() {
+    let post = Post::new();
+    let link = invitation();
+    post.ok("enroll", json!({"link": link, "server": "", "device_name": "p"}));
+    for weak in ["court", "Xk9$vQ2!mZ", "azertyuiopqs", "Cloud Temple Vault", "Dominique Exemple"] {
+        assert_eq!(post.code("enroll_create", json!({ "master": weak })), "invalid", "{weak}");
+    }
+    assert_eq!(post.stage(), "welcome");
+    // Retour à la première page avec le même lien : la même demande est rejouée.
+    post.ok("enroll", json!({"link": link, "server": "", "device_name": "p"}));
+    post.ok("enroll_create", json!({ "master": MASTER }));
+    assert_eq!(post.stage(), "unlocked");
+    assert_eq!(post.code("enroll", json!({"link": link, "server": "", "device_name": "p"})), "invalid");
+}
+
+#[test]
+fn verrouillage_par_inactivite_et_apres_une_veille() {
+    let post = enrolled();
+    add(&post, "Banque");
+    let minutes = |m: u64| Duration::from_secs(60 * m);
+    // Battements réguliers : l'horloge murale avance avec l'autre.
+    let (start, wall) = (Instant::now(), SystemTime::now());
+    let beat = |after: Duration| post.desk.tick_at(start + after, wall + after);
+    for s in (5..540).step_by(5) {
+        beat(Duration::from_secs(s));
+        if s % 60 == 0 {
+            // Ce que l'interface lit toute seule ne prouve pas qu'une personne est là.
+            post.ok("state", json!({}));
+            post.ok("list", json!({ "query": "" }));
+        }
+    }
+    assert_eq!(post.stage(), "unlocked");
+    for s in (540..=605).step_by(5) {
+        beat(Duration::from_secs(s));
+    }
+    assert_eq!(post.stage(), "locked");
+    for command in ["list", "health", "proposals", "account_key", "service_vaults"] {
+        assert_eq!(post.code(command, json!({ "query": "" })), "locked", "{command}");
+    }
+    // Veille : l'horloge murale saute, pas l'autre.
+    post.ok("unlock", json!({ "master": MASTER }));
+    assert!(post.desk.tick_at(Instant::now(), SystemTime::now()));
+    assert_eq!(post.stage(), "unlocked");
+    post.desk.tick_at(Instant::now(), SystemTime::now() + minutes(3));
+    assert_eq!(post.stage(), "locked");
+}
+
+#[test]
+fn copie_effacee_sauf_si_autre_chose_a_ete_copie() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    post.ok("settings", json!({"settings": {"lock_minutes": 10, "clipboard_seconds": 5, "theme": "dark"}}));
+    assert_eq!(post.ok("copy", json!({"id": id, "name": "password"})), json!({ "seconds": 5 }));
+    assert_eq!(post.board.now(), SECRET);
+    std::thread::sleep(Duration::from_millis(5600));
+    assert_eq!(post.board.now(), "");
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    post.board.copy("texte de la personne").unwrap();
+    std::thread::sleep(Duration::from_millis(5600));
+    assert_eq!(post.board.now(), "texte de la personne");
+}
+
+#[test]
+fn reglages_gardes_et_bornes() {
+    let mut post = enrolled();
+    let good = json!({"lock_minutes": 5, "clipboard_seconds": 60, "theme": "dark"});
+    post.ok("settings", json!({ "settings": good }));
+    for (name, value) in [("lock_minutes", json!(0)), ("lock_minutes", json!(100_000)), ("clipboard_seconds", json!(0)), ("theme", json!("<b>")), ("inconnu", json!(1))] {
+        let mut bad = good.clone();
+        bad[name] = value;
+        assert_eq!(post.code("settings", json!({ "settings": bad })), "invalid", "{name}");
+    }
+    post.restart();
+    assert_eq!(post.ok("state", json!({}))["settings"], good);
+    // Fichier abîmé à la main pour supprimer le verrouillage : les valeurs sûres reviennent.
+    std::fs::write(post.folder.join("reglages.json"), r#"{"lock_minutes": 999999}"#).unwrap();
+    post.restart();
+    assert_eq!(post.ok("state", json!({}))["settings"]["lock_minutes"], 10);
+}
+
+#[test]
+fn adresses_ouvertes_seulement_si_elles_sont_web() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    assert_eq!(post.desk.url_of(&json!({"id": id, "index": 2})).unwrap(), "https://mabanque-essai.net/compte");
+    for bad in ["file:///etc/passwd", "javascript:alert(1)", "ssh://hote", "https://banque.test@pirate.test/", "smb://hote/x", "vbscript://x"] {
+        let mut item = login("Piège");
+        item["fields"][2]["value"] = json!(bad);
+        let id = post.ok("add", json!({ "item": item }))["id"].clone();
+        assert!(post.desk.url_of(&json!({"id": id, "index": 2})).is_err(), "{bad}");
+    }
+    // Un secret ne part jamais dans un navigateur, même si l'interface se trompe de champ.
+    assert!(post.desk.url_of(&json!({"id": id, "index": 1})).is_err());
+}
+
+#[test]
+fn import_rejoue_sans_doublon() {
+    let post = enrolled();
+    add(&post, "Déjà là");
+    let csv = "name,url,username,password,note\nForum,https://forum.test,alex,Abc-123-xyz,\nForum,https://forum.test,alex,Abc-123-xyz,\nForum,https://forum.test,alex,autre-mot,\n";
+    let read = || post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }));
+    let found = read();
+    assert_eq!((&found["count"], &found["duplicates"]), (&json!(2), &json!(1)));
+    assert_eq!(post.ok("list", json!({ "query": "" })).as_array().unwrap().len(), 1, "rien n'est ajouté avant l'accord");
+    assert_eq!(post.ok("import_run", json!({})), json!({"added": 2, "refused": []}));
+    assert_eq!(read()["count"], 0);
+    assert_eq!(post.ok("import_run", json!({}))["added"], 0);
+    // Un fichier lu puis un verrouillage : les mots de passe lus ne restent pas en attente.
+    let csv = "name,url,username,password,note\nAutre,https://a.test,b,c,\n";
+    post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }));
+    post.ok("lock", json!({}));
+    post.ok("unlock", json!({ "master": MASTER }));
+    assert_eq!(post.ok("import_run", json!({}))["added"], 0);
+}
+
+#[test]
+fn oublier_ce_poste_efface_tout() {
+    let mut post = enrolled();
+    add(&post, "Banque");
+    assert_eq!(post.code("forget", json!({ "confirm": "oui" })), "invalid");
+    assert_eq!(post.stage(), "unlocked");
+    post.ok("forget", json!({ "confirm": "oublier ce poste" }));
+    assert_eq!(post.stage(), "welcome");
+    assert!(post.keychain.0.lock().unwrap().is_empty());
+    let left: Vec<_> = std::fs::read_dir(&post.folder).unwrap().map(|f| f.unwrap().file_name()).collect();
+    assert!(left.iter().all(|f| f == "reglages.json"), "{left:?}");
+    post.restart();
+    assert_eq!(post.stage(), "welcome");
+}
+
+#[test]
+fn retrait_d_un_poste_change_la_cle_aussitot() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    post.ok("sync", json!({}));
+    let other = Post::new();
+    other.ok("enroll", json!({"link": post.ok("device_invite", json!({}))["link"], "server": "", "device_name": "perdu"}));
+    other.ok("enroll_join", json!({"master": MASTER, "account_key": post.ok("account_key", json!({}))}));
+    other.ok("sync", json!({}));
+    let devices = post.ok("devices", json!({}));
+    let lost = devices.as_array().unwrap().iter().find(|d| d["name"] == "perdu").unwrap()["device_id"].clone();
+    let generation = || banc("sql", json!({"query": "SELECT max(key_generation) FROM vault_personal.principals"}))["rows"][0][0].clone();
+    let before = generation();
+    assert_eq!(post.ok("device_revoke", json!({ "id": lost }))["confirmed"], true);
+    assert_ne!(generation(), before);
+    assert_eq!(other.ok("sync", json!({}))["problem"]["code"], "revoked");
+    // Son travail reste lisible chez lui, et l'autre poste continue avec la nouvelle clé.
+    assert_eq!(other.ok("reveal", json!({"id": id, "name": "password"})), SECRET);
+    add(&post, "Après");
+    assert_eq!(post.ok("sync", json!({}))["status"]["pending"], 0);
+}

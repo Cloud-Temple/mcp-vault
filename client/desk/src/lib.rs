@@ -1,0 +1,623 @@
+//! Logique de l'application de bureau, sans fenêtre : une fonction, `Desk::invoke`.
+//!
+//! L'interface n'a pas d'autre accès. Elle reçoit les fiches avec leurs valeurs masquées et
+//! demande chaque secret quand la personne veut le voir ; une copie ne passe pas par elle.
+//! Seule exception : `edit`, qui rend une fiche entière pour la modifier.
+
+mod platform;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use mcp_vault_core::crypto::KdfParameters;
+use mcp_vault_core::enroll::{Account, Enrollment, Invitation};
+use mcp_vault_core::error::{Error, Result};
+use mcp_vault_core::generator::{self, Recipe};
+use mcp_vault_core::import;
+use mcp_vault_core::model::Item;
+use mcp_vault_core::remote::{Http, Remote, normalize_server};
+use mcp_vault_core::service::Service;
+use mcp_vault_core::totp::Totp;
+use mcp_vault_core::vault::{Opened, Vault};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub use platform::{Clipboard, Keychain, SystemClipboard, SystemKeychain};
+
+const SERVICE_TOKEN: &str = "coffres-de-service";
+/// Au-delà de cet écart entre deux battements, le poste a dormi.
+const SLEEP: Duration = Duration::from_secs(45);
+const SYNC_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub lock_minutes: u32,
+    pub clipboard_seconds: u32,
+    /// `system`, `light` ou `dark`
+    pub theme: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { lock_minutes: 10, clipboard_seconds: 30, theme: "system".into() }
+    }
+}
+
+impl Settings {
+    fn check(&self) -> Result<()> {
+        let sound = (1..=240).contains(&self.lock_minutes)
+            && (5..=300).contains(&self.clipboard_seconds)
+            && ["system", "light", "dark"].contains(&self.theme.as_str());
+        if sound { Ok(()) } else { Err(Error::invalid("Réglage hors limites")) }
+    }
+}
+
+pub struct Desk {
+    folder: PathBuf,
+    keychain: Arc<dyn Keychain>,
+    clipboard: Arc<dyn Clipboard>,
+    kdf: fn() -> mcp_vault_core::crypto::Result<KdfParameters>,
+    vault: Mutex<Option<Arc<Vault>>>,
+    enrollment: Mutex<Option<Enrollment>>,
+    imported: Mutex<Vec<Item>>,
+    settings: Mutex<Settings>,
+    clock: Mutex<Clock>,
+    problem: Mutex<Option<Value>>,
+}
+
+struct Clock {
+    active: Instant,
+    beat: SystemTime,
+    synced: Option<Instant>,
+}
+
+/// Un verrou empoisonné par une panique garde des données cohérentes : on continue.
+fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn failure(error: &Error) -> Value {
+    json!({"code": error.code(), "message": error.to_string()})
+}
+
+fn arg<T: for<'a> Deserialize<'a>>(args: &Value, name: &str) -> Result<T> {
+    T::deserialize(&args[name]).map_err(|_| Error::invalid(format!("Paramètre « {name} » invalide")))
+}
+
+fn secret(args: &Value, name: &str) -> Result<Zeroizing<String>> {
+    arg::<String>(args, name).map(Zeroizing::new)
+}
+
+fn value(item: impl Serialize) -> Value {
+    serde_json::to_value(item).expect("types internes toujours représentables en JSON")
+}
+
+/// Fiche pour l'affichage : les valeurs masquées sont remplacées par leur seule présence.
+fn masked(item: &Item) -> Value {
+    let fields: Vec<Value> = item
+        .fields
+        .iter()
+        .map(|f| {
+            let hidden = f.is_secret();
+            json!({"name": f.name, "label": f.label, "kind": f.kind, "secret": hidden,
+                   "value": if hidden { "" } else { f.value.as_str() },
+                   "strength": (f.name == "password").then(|| generator::strength(&f.value, &[&item.title]))})
+        })
+        .collect();
+    json!({"kind": item.kind, "title": item.title, "favorite": item.favorite, "tags": item.tags, "fields": fields,
+           "notes": item.notes.as_str(), "updated_at": item.updated_at,
+           "history": item.history.iter().map(|h| h.until.as_str()).collect::<Vec<_>>()})
+}
+
+/// Mots attendus dans un mauvais choix : claviers français et noms de la maison.
+const OBVIOUS: [&str; 9] = ["mcp", "vault", "coffre", "cloud", "temple", "motdepasse", "azertyuiop", "qsdfghjklm", "wxcvbn"];
+
+impl Desk {
+    pub fn new(folder: PathBuf, keychain: Arc<dyn Keychain>, clipboard: Arc<dyn Clipboard>) -> Result<Self> {
+        std::fs::create_dir_all(&folder).map_err(|e| Error::Storage(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).map_err(|e| Error::Storage(e.to_string()))?;
+        }
+        let settings = std::fs::read(folder.join("reglages.json"))
+            .ok()
+            .and_then(|t| serde_json::from_slice::<Settings>(&t).ok())
+            .filter(|s| s.check().is_ok())
+            .unwrap_or_default();
+        let desk = Self {
+            folder,
+            keychain,
+            clipboard,
+            kdf: KdfParameters::generate,
+            vault: Mutex::new(None),
+            enrollment: Mutex::new(None),
+            imported: Mutex::new(Vec::new()),
+            settings: Mutex::new(settings),
+            clock: Mutex::new(Clock { active: Instant::now(), beat: SystemTime::now(), synced: None }),
+            problem: Mutex::new(None),
+        };
+        desk.load()?;
+        Ok(desk)
+    }
+
+    /// Dérivation rapide, pour les essais seulement.
+    #[doc(hidden)]
+    pub fn with_kdf(mut self, kdf: fn() -> mcp_vault_core::crypto::Result<KdfParameters>) -> Self {
+        self.kdf = kdf;
+        self
+    }
+
+    /// Force d'un mot de passe maître, sachant à qui il appartient. La jauge et le refus la partagent.
+    fn master_strength(&self, master: &str, account: Option<&Account>) -> u8 {
+        let known = account.map(|a| format!("{} {} {}", a.org_name, a.display_name, a.email.replace(['@', '.'], " "))).unwrap_or_default();
+        let words: Vec<&str> = OBVIOUS.into_iter().chain(known.split_whitespace()).collect();
+        let score = generator::strength(master, &words);
+        // Une suite de mots attendus compte comme longue pour l'estimation, pas pour qui connaît la personne.
+        let mut rest = master.to_lowercase();
+        for word in &words {
+            rest = rest.replace(&word.to_lowercase(), "");
+        }
+        let own = rest.chars().filter(|c| c.is_alphanumeric()).count();
+        if master.chars().count() < 12 || own < 6 { score.min(2) } else { score }
+    }
+
+    fn check_master(&self, master: &str, account: Option<&Account>) -> Result<()> {
+        if self.master_strength(master, account) < 3 {
+            return Err(Error::invalid("Mot de passe maître trop facile à deviner : douze caractères au moins, par exemple quatre mots sans rapport"));
+        }
+        Ok(())
+    }
+
+    fn path(&self) -> PathBuf {
+        self.folder.join("coffre.db")
+    }
+
+    fn load(&self) -> Result<()> {
+        if let Some(account) = Vault::account_at(&self.path())? {
+            let store = platform::AccountStore(self.keychain.clone());
+            *hold(&self.vault) = Some(Arc::new(Vault::load(&self.path(), Box::new(Http::new(&account.server)?), Box::new(store))?));
+        }
+        Ok(())
+    }
+
+    fn vault(&self) -> Result<Arc<Vault>> {
+        hold(&self.vault).clone().ok_or_else(|| Error::invalid("Aucun compte sur ce poste"))
+    }
+
+    /// À appeler toutes les quelques secondes. Vrai : l'affichage doit être relu.
+    pub fn tick(&self) -> bool {
+        self.tick_at(Instant::now(), SystemTime::now())
+    }
+
+    #[doc(hidden)]
+    pub fn tick_at(&self, now: Instant, wall: SystemTime) -> bool {
+        let Ok(vault) = self.vault() else { return false };
+        if !vault.is_unlocked() {
+            hold(&self.clock).beat = wall;
+            return false;
+        }
+        let limit = Duration::from_secs(60 * u64::from(hold(&self.settings).lock_minutes));
+        let (idle, slept, due) = {
+            let mut clock = hold(&self.clock);
+            // Horloge murale : elle avance pendant la veille, contrairement à `Instant`.
+            let gap = wall.duration_since(clock.beat).unwrap_or_default();
+            clock.beat = wall;
+            let since = |t: Instant| now.saturating_duration_since(t);
+            (since(clock.active) >= limit, gap > SLEEP, clock.synced.is_none_or(|t| since(t) >= SYNC_EVERY))
+        };
+        if idle || slept {
+            self.lock_vault(&vault);
+            return true;
+        }
+        due && { self.sync(&vault); true }
+    }
+
+    fn lock_vault(&self, vault: &Vault) {
+        vault.lock();
+        hold(&self.imported).clear();
+    }
+
+    /// Une panne de réseau n'est pas une erreur pour la personne : son travail est déjà gardé.
+    fn sync(&self, vault: &Vault) {
+        hold(&self.clock).synced = Some(Instant::now());
+        let result = vault.sync();
+        *hold(&self.problem) = match result {
+            Ok(_) | Err(Error::Locked) => None,
+            Err(error) => Some(failure(&error)),
+        };
+    }
+
+    /// Point d'entrée unique de l'interface.
+    pub fn invoke(&self, command: &str, args: &Value) -> std::result::Result<Value, Value> {
+        // Lectures que l'interface fait d'elle-même : elles ne prouvent pas une présence.
+        if !matches!(command, "state" | "list" | "open" | "totp" | "branches" | "service_vaults") {
+            hold(&self.clock).active = Instant::now();
+        }
+        self.run(command, args).map_err(|e| failure(&e))
+    }
+
+    fn run(&self, command: &str, args: &Value) -> Result<Value> {
+        let id = || arg::<Uuid>(args, "id");
+        Ok(match command {
+            "state" => return self.state(),
+            "active" => Value::Null,
+            "settings" => {
+                let settings: Settings = arg(args, "settings")?;
+                settings.check()?;
+                let text = serde_json::to_vec_pretty(&settings).expect("réglages simples");
+                std::fs::write(self.folder.join("reglages.json"), text).map_err(|e| Error::Storage(e.to_string()))?;
+                *hold(&self.settings) = settings;
+                Value::Null
+            }
+
+            "enroll" => return self.enroll(args),
+            "enroll_create" => return self.enroll_create(&secret(args, "master")?),
+            "enroll_join" => return self.enroll_join(&secret(args, "master")?, &secret(args, "account_key")?),
+            "enroll_cancel" => {
+                *hold(&self.enrollment) = None;
+                Value::Null
+            }
+
+            "unlock" => {
+                let vault = self.vault()?;
+                vault.unlock(&secret(args, "master")?)?;
+                *hold(&self.clock) = Clock { active: Instant::now(), beat: SystemTime::now(), synced: None };
+                Value::Null
+            }
+            "lock" => {
+                self.lock_vault(&*self.vault()?);
+                Value::Null
+            }
+            "sync" => {
+                self.sync(&*self.vault()?);
+                return self.state();
+            }
+            "forget" => return self.forget(&arg::<String>(args, "confirm")?),
+
+            "list" => value(self.vault()?.list(&arg::<String>(args, "query")?)?),
+            "open" => {
+                let (vault, id) = (self.vault()?, id()?);
+                let opened = vault.get(id)?;
+                let mut out = masked(&opened.item);
+                out["trashed"] = json!(vault.list("")?.iter().any(|s| s.id == id && s.trashed));
+                out
+            }
+            "edit" => value(self.vault()?.get(id()?)?),
+            "add" => json!({ "id": self.vault()?.add(arg(args, "item")?)? }),
+            "save" => {
+                self.vault()?.save(id()?, &arg::<Opened>(args, "opened")?, arg(args, "item")?)?;
+                Value::Null
+            }
+            "favorite" => {
+                let (vault, id) = (self.vault()?, id()?);
+                let opened = vault.get(id)?;
+                let mut item = opened.item.clone();
+                item.favorite = arg(args, "favorite")?;
+                vault.save(id, &opened, item)?;
+                Value::Null
+            }
+            "trash" => {
+                self.vault()?.set_trashed(id()?, arg(args, "trashed")?)?;
+                Value::Null
+            }
+
+            "reveal" => value(self.secret_of(args)?.as_str()),
+            "copy" => self.copy(self.secret_of(args)?)?,
+            "copy_text" => self.copy(secret(args, "text")?)?,
+            "totp" => {
+                let text = self.secret_of(args)?;
+                let code = Totp::parse(&text).ok_or_else(|| Error::invalid("Code à usage unique illisible"))?;
+                let (code, left) = code.at(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+                if args["copy"] == true { self.copy(Zeroizing::new(code))? } else { json!({"code": code, "left": left}) }
+            }
+
+            "branches" => {
+                let found = self.vault()?.branches(id()?)?;
+                found
+                    .iter()
+                    .map(|b| json!({"tag": b.tag, "trashed": b.trashed, "created_at": b.created_at, "this_device": b.this_device,
+                                    "item": b.item.as_ref().map(masked), "differs": differences(found[0].item.as_ref(), b.item.as_ref())}))
+                    .collect()
+            }
+            "resolve" => {
+                let (vault, id, tag) = (self.vault()?, id()?, arg::<Uuid>(args, "tag")?);
+                let chosen = vault.branches(id)?.into_iter().find(|b| b.tag == tag).ok_or_else(|| Error::invalid("Cette fiche vient de changer : relire les versions"))?;
+                let item = chosen.item.ok_or_else(|| Error::invalid("Version illisible"))?;
+                vault.resolve(id, item, chosen.trashed, &arg::<Vec<Uuid>>(args, "seen")?)?;
+                Value::Null
+            }
+            "proposals" => self
+                .vault()?
+                .proposals()?
+                .iter()
+                .map(|p| json!({"id": p.id, "reason": p.reason, "created_at": p.created_at, "item": p.item.as_ref().map(masked)}))
+                .collect(),
+            "proposal_accept" => json!({ "id": self.vault()?.accept_proposal(arg(args, "proposal")?)? }),
+            "proposal_dismiss" => {
+                self.vault()?.dismiss_proposal(arg(args, "proposal")?)?;
+                Value::Null
+            }
+            "notice_dismiss" => {
+                self.vault()?.dismiss_notice(&arg::<String>(args, "notice")?)?;
+                Value::Null
+            }
+
+            "health" => value(self.vault()?.health()?),
+            "generate" => value(generator::generate(&arg::<Recipe>(args, "recipe")?).map_err(|_| Error::invalid("Longueur hors limites"))?.as_str()),
+            "strength" => json!(generator::strength(&secret(args, "password")?, &[])),
+            "master_strength" => {
+                let known = match &*hold(&self.vault) {
+                    Some(vault) => Some(vault.account()?),
+                    None => hold(&self.enrollment).as_ref().and_then(|e| e.account().cloned()),
+                };
+                json!(self.master_strength(&secret(args, "password")?, known.as_ref()))
+            }
+
+            "devices" => self.vault()?.devices()?,
+            "device_invite" => {
+                let (link, expires_at) = self.vault()?.invite_device()?;
+                json!({"link": link, "expires_at": expires_at})
+            }
+            "device_revoke" => {
+                let vault = self.vault()?;
+                let confirmed = vault.revoke_device(id()?)?;
+                // La clé du coffre est changée tout de suite, sans attendre le prochain passage.
+                self.sync(&vault);
+                json!({ "confirmed": confirmed })
+            }
+            "account_key" => value(self.vault()?.account_key()?.as_str()),
+            "change_password" => {
+                let new = secret(args, "new")?;
+                self.check_master(&new, Some(&self.vault()?.account()?))?;
+                self.vault()?.change_password(&secret(args, "old")?, &new, (self.kdf)()?)?;
+                Value::Null
+            }
+
+            "import_read" => return self.import_read(&secret(args, "data")?),
+            "import_run" => return self.import_run(),
+
+            command if command.starts_with("service_") => return self.service(command, args),
+            _ => return Err(Error::invalid("Commande inconnue")),
+        })
+    }
+
+    fn state(&self) -> Result<Value> {
+        let vault = hold(&self.vault).clone();
+        let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "settings": *hold(&self.settings), "stage": "welcome"});
+        let Some(vault) = vault else { return Ok(out) };
+        let account = vault.account()?;
+        out["stage"] = json!(if vault.is_unlocked() { "unlocked" } else { "locked" });
+        out["account"] = present(&account)?;
+        out["status"] = value(vault.status()?);
+        out["stamp"] = json!(vault.stamp());
+        out["problem"] = hold(&self.problem).clone().unwrap_or_default();
+        Ok(out)
+    }
+
+    // ── Compte ───────────────────────────────────────────────────────────────
+
+    fn enroll(&self, args: &Value) -> Result<Value> {
+        if hold(&self.vault).is_some() {
+            return Err(Error::invalid("Un compte est déjà enregistré sur ce poste"));
+        }
+        let link: String = arg(args, "link")?;
+        let invitation = if link.trim().to_lowercase().starts_with("mcpvault:") {
+            Invitation::parse(&link)?
+        } else {
+            Invitation { server: normalize_server(&arg::<String>(args, "server")?)?, code: link.trim().into(), escrow: None }
+        };
+        let remote = Http::new(&invitation.server)?;
+        let mut slot = hold(&self.enrollment);
+        // Même invitation rappelée après une panne : même poste, la réponse perdue est rendue.
+        if slot.as_ref().is_none_or(|e| *e.invitation() != invitation) {
+            *slot = Some(Enrollment::new(invitation, &arg::<String>(args, "device_name")?)?);
+        }
+        let enrollment = slot.as_mut().expect("créé ci-dessus");
+        let checked = enrollment.escrow_was_checked();
+        let (account, exists) = enrollment.send(&remote)?;
+        Ok(json!({"account": present(account)?, "exists": exists, "escrow_checked": checked}))
+    }
+
+    fn enroll_create(&self, master: &str) -> Result<Value> {
+        let mut slot = hold(&self.enrollment);
+        let enrollment = slot.as_mut().ok_or_else(|| Error::invalid("Enrôlement non commencé"))?;
+        self.check_master(master, enrollment.account())?;
+        let remote = Http::new(&enrollment.invitation().server)?;
+        let done = enrollment.create(&remote, master, (self.kdf)()?)?;
+        let key = done.2.to_text();
+        self.install(enrollment.token(), done, master)?;
+        *slot = None;
+        Ok(json!({ "account_key": key.as_str() }))
+    }
+
+    fn enroll_join(&self, master: &str, account_key: &str) -> Result<Value> {
+        let mut slot = hold(&self.enrollment);
+        let enrollment = slot.as_ref().ok_or_else(|| Error::invalid("Enrôlement non commencé"))?;
+        let done = enrollment.join(master, account_key)?;
+        self.install(enrollment.token(), done, master)?;
+        *slot = None;
+        Ok(Value::Null)
+    }
+
+    fn install(&self, token: &str, done: (Account, mcp_vault_core::enroll::Keys, mcp_vault_core::crypto::AccountKey), master: &str) -> Result<()> {
+        Vault::install(&self.path(), &done.0, &done.1, &done.2, token, &platform::AccountStore(self.keychain.clone()))?;
+        self.load()?;
+        self.vault()?.unlock(master)
+    }
+
+    fn forget(&self, confirm: &str) -> Result<Value> {
+        if confirm != "oublier ce poste" {
+            return Err(Error::invalid("Confirmation attendue"));
+        }
+        let vault = hold(&self.vault).take().ok_or_else(|| Error::invalid("Aucun compte sur ce poste"))?;
+        match Arc::try_unwrap(vault) {
+            Ok(vault) => {
+                vault.forget(&self.path())?;
+                self.keychain.delete(SERVICE_TOKEN)?;
+                Ok(Value::Null)
+            }
+            Err(busy) => {
+                *hold(&self.vault) = Some(busy);
+                Err(Error::invalid("Une synchronisation est en cours : réessayer"))
+            }
+        }
+    }
+
+    // ── Secrets ──────────────────────────────────────────────────────────────
+
+    /// Valeur désignée par `id` et `index`, ou `history` pour un ancien mot de passe.
+    fn secret_of(&self, args: &Value) -> Result<Zeroizing<String>> {
+        let item = self.vault()?.get(arg(args, "id")?)?.item;
+        let missing = || Error::invalid("Champ inconnu");
+        if let Some(index) = args["history"].as_u64() {
+            return Ok(item.history.get(index as usize).ok_or_else(missing)?.value.clone());
+        }
+        if let Some(name) = args["name"].as_str() {
+            return item.field(name).map(|v| Zeroizing::new(v.to_owned())).ok_or_else(missing);
+        }
+        Ok(item.fields.get(arg::<usize>(args, "index")?).ok_or_else(missing)?.value.clone())
+    }
+
+    /// Adresse d'un champ « site », prête à ouvrir. Une fiche importée ou écrite ailleurs ne peut
+    /// pas faire lancer autre chose qu'une page web (`file:`, `javascript:`, autre application).
+    pub fn url_of(&self, args: &Value) -> std::result::Result<String, Value> {
+        let check = || {
+            let item = self.vault()?.get(arg(args, "id")?)?.item;
+            let field = item.fields.get(arg::<usize>(args, "index")?).filter(|f| f.kind == "url");
+            let text = field.ok_or_else(|| Error::invalid("Ce champ n'est pas une adresse"))?.value.trim().to_owned();
+            let text = if text.contains("://") { text } else { format!("https://{text}") };
+            let url = url::Url::parse(&text).map_err(|_| Error::invalid("Adresse illisible"))?;
+            let plain = url.username().is_empty() && url.password().is_none();
+            if !["http", "https"].contains(&url.scheme()) || url.host_str().is_none() || !plain {
+                return Err(Error::invalid("Seule une adresse web simple peut être ouverte"));
+            }
+            Ok(url.to_string())
+        };
+        check().map_err(|e| failure(&e))
+    }
+
+    fn copy(&self, text: Zeroizing<String>) -> Result<Value> {
+        let seconds = hold(&self.settings).clipboard_seconds;
+        self.clipboard.copy(&text)?;
+        platform::clear_later(self.clipboard.clone(), text, Duration::from_secs(seconds.into()));
+        Ok(json!({ "seconds": seconds }))
+    }
+
+    // ── Import ───────────────────────────────────────────────────────────────
+
+    fn import_read(&self, data: &str) -> Result<Value> {
+        let vault = self.vault()?;
+        let bytes = Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| Error::invalid("Fichier illisible"))?);
+        let mut found = import::read(&bytes)?;
+        let print = |item: &Item| {
+            let mut fields: Vec<(&str, &str)> = item.fields.iter().map(|f| (f.name.as_str(), f.value.as_str())).collect();
+            fields.sort_unstable();
+            value((&item.title, fields, &item.notes)).to_string()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for summary in vault.list("")?.iter().filter(|s| !s.trashed) {
+            seen.insert(print(&vault.get(summary.id)?.item));
+        }
+        let total = found.items.len();
+        found.items.retain(|item| seen.insert(print(item)));
+        let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+        for item in &found.items {
+            *kinds.entry(&item.kind).or_default() += 1;
+        }
+        let out = json!({"count": found.items.len(), "duplicates": total - found.items.len(), "kinds": kinds,
+                         "skipped": found.skipped, "attachments": found.attachments});
+        *hold(&self.imported) = found.items;
+        Ok(out)
+    }
+
+    fn import_run(&self) -> Result<Value> {
+        let vault = self.vault()?;
+        let items = std::mem::take(&mut *hold(&self.imported));
+        let (mut added, mut refused) = (0, Vec::new());
+        for item in items {
+            let title = item.title.clone();
+            match vault.add(item) {
+                Ok(_) => added += 1,
+                Err(Error::Invalid(reason)) => refused.push(format!("{title} : {reason}")),
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(json!({"added": added, "refused": refused}))
+    }
+
+    // ── Coffres de service ───────────────────────────────────────────────────
+
+    fn service(&self, command: &str, args: &Value) -> Result<Value> {
+        let vault = self.vault()?;
+        // Le jeton est dans le trousseau, mais seul un coffre ouvert permet de s'en servir.
+        if !vault.is_unlocked() {
+            return Err(Error::Locked);
+        }
+        if command == "service_disconnect" {
+            self.keychain.delete(SERVICE_TOKEN)?;
+            return Ok(Value::Null);
+        }
+        let connecting = command == "service_connect";
+        let token = if connecting { Some(Zeroizing::new(secret(args, "token")?.trim().to_owned())) } else { self.keychain.get(SERVICE_TOKEN)? };
+        let Some(token) = token else { return Err(Error::Refused { status: 0, reason: "service_absent".into(), message: "Aucun jeton de service".into() }) };
+        let remote: Box<dyn Remote> = Box::new(Http::new(&vault.account()?.server)?);
+        let service = Service { remote: &*remote, token: &token };
+        let place = || Ok::<_, Error>((arg::<String>(args, "vault")?, arg::<String>(args, "path")?));
+        Ok(match command {
+            "service_connect" => {
+                let found = service.vaults()?;
+                self.keychain.set(SERVICE_TOKEN, &token)?;
+                value(found)
+            }
+            "service_vaults" => value(service.vaults()?),
+            "service_keys" => {
+                let (vault, prefix) = place()?;
+                value(service.keys(&vault, &prefix)?)
+            }
+            "service_read" => {
+                let (vault, path) = place()?;
+                value(service.read(&vault, &path)?)
+            }
+            "service_copy_item" => {
+                let (target, path) = place()?;
+                service.copy(&target, &path, &vault.get(arg(args, "id")?)?.item)?;
+                Value::Null
+            }
+            _ => return Err(Error::invalid("Commande inconnue")),
+        })
+    }
+}
+
+fn present(account: &Account) -> Result<Value> {
+    Ok(json!({"server": account.server, "org_name": account.org_name, "display_name": account.display_name, "email": account.email,
+              "device_id": account.device_id, "device_name": account.device_name, "escrow_fingerprint": account.escrow_fingerprint()?,
+              "escrow_threshold": account.escrow_threshold, "escrow_shares": account.escrow_shares}))
+}
+
+/// Noms des champs qui diffèrent, pour choisir sans afficher les secrets.
+fn differences(a: Option<&Item>, b: Option<&Item>) -> Vec<String> {
+    let (Some(a), Some(b)) = (a, b) else { return Vec::new() };
+    let mut out = Vec::new();
+    if a.title != b.title {
+        out.push("title".to_owned());
+    }
+    if a.notes != b.notes {
+        out.push("notes".to_owned());
+    }
+    for (x, y) in [(a, b), (b, a)] {
+        for field in &x.fields {
+            let name = if field.name.is_empty() { &field.label } else { &field.name };
+            let same = y.fields.iter().any(|f| (&f.name, &f.label, &f.value) == (&field.name, &field.label, &field.value));
+            if !same && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}

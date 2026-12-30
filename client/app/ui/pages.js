@@ -1,0 +1,210 @@
+// Pages sans liste : santé, à vérifier, coffres de service, générateur, réglages.
+import { button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
+import { KINDS, LABELS, S, attempt, copy, invoke, when } from "./state.js";
+import { applyTheme, boot, go, refresh, select } from "./app.js";
+import { generator, tile } from "./item.js";
+
+const page = (title, lead, ...content) => h("div.page", h("h1.title", title), lead && h("p.lead", lead), ...content);
+
+const pickItem = (id, note) => {
+  const item = S.items.find((i) => i.id === id);
+  return item && h("button.pick", { type: "button", onclick: async () => { await go("all"); select(id); } }, tile(item), h("div", h("b", item.title), h("span.soft.small", note || item.subtitle)), icon("next"));
+};
+
+export async function health() {
+  const found = await attempt(() => invoke("health"));
+  if (!found) return page("Santé des mots de passe");
+  const reused = found.reused.flat();
+  const troubled = new Set([...found.weak, ...reused]);
+  const total = S.items.filter((i) => !i.trashed && i.kind === "login").length;
+  const share = total ? Math.max(0, 1 - troubled.size / total) : 1;
+  const block = (title, text, rows) => rows.length > 0 && h("div.card", h("h2", title), h("p.body.soft.small", text), rows);
+  return page("Santé des mots de passe", "Calculée sur ce poste. Rien n'est envoyé, ni au serveur, ni ailleurs.",
+    h("div.card.score", ring(share, share < 0.5), h("div", h("strong", troubled.size ? `${troubled.size} à changer sur ${total}` : total ? "Tout est en ordre" : "Aucun mot de passe pour l'instant"),
+      h("p.soft", troubled.size ? "Commencez par les mots de passe utilisés à plusieurs endroits : une seule fuite les ouvre tous." : "Aucun mot de passe faible ni réutilisé."))),
+    block("Utilisés à plusieurs endroits", "Donnez à chacun son propre mot de passe.", found.reused.map((ids) => h("div.group", ids.map((id) => pickItem(id, `Partagé par ${ids.length} fiches`))))),
+    block("Trop faibles", "Faciles à deviner ou à essayer.", found.weak.map((id) => pickItem(id))),
+    block("Sites sans chiffrement", "L'adresse commence par http:// : le mot de passe circule en clair.", found.insecure_url.map((id) => pickItem(id))));
+}
+
+const REASONS = {
+  server_restored: "Le serveur a été restauré et présente une version plus ancienne",
+  missing: "Cette fiche n'est plus sur le serveur",
+  deleted_elsewhere: "Supprimée définitivement ailleurs, alors que ce poste en avait une version",
+  unreadable: "La version du serveur est illisible",
+};
+
+export async function review() {
+  const list = (await attempt(() => invoke("proposals"))) || [];
+  const act = (command, proposal, text) => async () => { await attempt(() => invoke(command, { proposal }), text); await refresh(true); };
+  return page("À vérifier", "Versions que ce poste avait et que le serveur ne présente plus. Rien n'est remis ni effacé sans vous.",
+    list.length === 0 && h("div.card", h("div.empty", icon("shield"), h("h2", "Rien à vérifier"))),
+    list.map((p) => h("div.card", h("div.pick", p.item ? tile(p.item) : icon("clash"),
+      h("div", h("b", p.item?.title || "Fiche illisible"), h("span.soft.small", REASONS[p.reason] || p.reason), h("br"), h("span.soft.small", when(p.created_at))),
+      p.item && button("Remettre", act("proposal_accept", p.id, "Fiche remise"), "main"),
+      button("Écarter", () => confirmDialog("Écarter cette version ?", "Elle sera effacée de ce poste.", "Écarter", act("proposal_dismiss", p.id, "Version écartée"), "bad"))))));
+}
+
+export function generatorPage() {
+  return page("Générateur", "Un mot de passe différent pour chaque compte.", h("div.card", h("div.body", generator())));
+}
+
+// ── Coffres de service ───────────────────────────────────────────────────────
+
+export async function service() {
+  const intro = "Coffres des agents et des applications, ouverts selon vos droits. Le serveur peut lire leur contenu et trace chaque accès.";
+  let vaults;
+  try {
+    vaults = await invoke("service_vaults");
+  } catch (error) {
+    const token = h("input.input.mono", { type: "password", placeholder: "Jeton MCP Vault", autocomplete: "off", "aria-label": "Jeton MCP Vault" });
+    if (error.code === "offline") return page("Coffres de service", intro, h("div.note.warn", icon("cloud"), h("div", error.message)));
+    return page("Coffres de service", intro, h("div.card", h("form.body", { onsubmit: async (e) => {
+      e.preventDefault();
+      const found = await attempt(() => invoke("service_connect", { token: token.value }), "Coffres de service reliés");
+      if (found) { S.app.service = found; go("service"); }
+    } }, h("p", h("b", error.code === "service_absent" ? "Relier ce poste" : error.message)),
+      h("label.field", h("span", "Jeton remis par votre administrateur, gardé dans le trousseau de ce poste"), token), h("button.btn.main", { type: "submit" }, "Relier"))));
+  }
+  S.app.service = vaults;
+  const at = S.service;
+  if (!at.vault) {
+    return page("Coffres de service", intro,
+      vaults.length ? h("div.card", vaults.map((v) => h("button.pick", { type: "button", onclick: () => { S.service = { vault: v.id, prefix: "" }; go("service"); } }, h("span.tile.t5", icon("server")), h("div", h("b", v.id), h("span.soft.small", v.description)), icon("next"))))
+        : h("div.card", h("div.empty", icon("server"), h("h2", "Aucun coffre accessible"), h("p", "Ce jeton n'ouvre aucun coffre de service."))),
+      button("Retirer le jeton de ce poste", async () => { await attempt(() => invoke("service_disconnect"), "Jeton retiré"); S.app.service = null; go("service"); }));
+  }
+  const open = (prefix) => { S.service.prefix = prefix; go("service"); };
+  const parts = at.prefix.split("/").filter(Boolean);
+  const keys = (await attempt(() => invoke("service_keys", { vault: at.vault, path: at.prefix }))) || [];
+  return page(at.vault, null,
+    h("div.crumbs", h("button.link", { type: "button", onclick: () => { S.service = { vault: null, prefix: "" }; go("service"); } }, "Coffres de service"), icon("next"),
+      h("button.link", { type: "button", onclick: () => open("") }, at.vault),
+      parts.map((p, i) => [icon("next"), h("button.link", { type: "button", onclick: () => open(parts.slice(0, i + 1).join("/") + "/") }, p)])),
+    keys.length ? h("div.card", keys.map((k) => k.endsWith("/")
+      ? h("button.pick", { type: "button", onclick: () => open(at.prefix + k) }, h("span.tile.t5", icon("folder")), h("div", h("b", k.slice(0, -1))), icon("next"))
+      : h("button.pick", { type: "button", onclick: () => showSecret(at.vault, at.prefix + k) }, h("span.tile.t1", icon("key")), h("div", h("b", k)), icon("next"))))
+      : h("div.card", h("div.empty", icon("folder"), h("h2", "Aucun secret ici"))));
+}
+
+async function showSecret(vault, path) {
+  const data = await attempt(() => invoke("service_read", { vault, path }));
+  if (!data) return;
+  const plain = ["username", "url", "host", "port", "endpoint", "database", "title"];
+  const names = { ...LABELS, content: "Contenu", host: "Hôte", port: "Port", database: "Base", secret: "Secret", endpoint: "Adresse", description: "Description" };
+  dialog(path.split("/").pop(), `${vault} / ${path}`, h("div.card", Object.entries(data).filter(([k, v]) => !k.startsWith("_") && v !== "").map(([k, v]) => {
+    const text = typeof v === "string" ? v : JSON.stringify(v);
+    const value = h("div.value.mono", plain.includes(k) ? text : "••••••••••••");
+    return h("div.line", h("div", h("span.label", names[k] || k), value),
+      !plain.includes(k) && iconButton("eye", "Afficher", (e) => { value.textContent = text; value.classList.add("selectable"); e.target.closest("button").remove(); }),
+      iconButton("copy", "Copier", () => copy("copy_text", { text })));
+  })), [["Fermer"]]);
+}
+
+// ── Réglages ─────────────────────────────────────────────────────────────────
+
+export async function settings() {
+  const { account, settings: current, status, version } = S.app;
+  const save = async (change) => {
+    const next = { ...S.app.settings, ...change };
+    if ((await attempt(() => invoke("settings", { settings: next }))) !== undefined) { S.app.settings = next; applyTheme(); }
+  };
+  const choice = (name, options) => h("select.input", { "aria-label": name, onchange: (e) => save({ [name]: typeof current[name] === "number" ? Number(e.target.value) : e.target.value }) },
+    options.map(([value, text]) => h("option", { value, selected: current[name] === value }, text)));
+  const row = (title, text, ...action) => h("div.set", h("div", h("b", title), text && h("p.soft.small", text)), ...action);
+  const devices = h("div", h("p.body.soft.small", "Chargement…"));
+  invoke("devices").then((list) => devices.replaceChildren(...list.map((d) => row(d.name + (d.this_device ? " (ce poste)" : ""),
+    d.revoked_at ? "Retiré le " + when(d.revoked_at) : "Ajouté le " + when(d.created_at) + (d.last_seen_at ? ", vu le " + when(d.last_seen_at) : ""),
+    !d.revoked_at && !d.this_device && button("Retirer", () => revoke(d), "bad")))),
+  (error) => devices.replaceChildren(h("p.body.soft.small", error.message)));
+
+  return page("Réglages", null,
+    h("div.card", h("h2", "Ce poste"),
+      row("Verrouiller après", "Sans activité. Le coffre se ferme aussi à la mise en veille.", choice("lock_minutes", [[1, "1 minute"], [5, "5 minutes"], [10, "10 minutes"], [30, "30 minutes"], [60, "1 heure"]])),
+      row("Effacer une valeur copiée après", null, choice("clipboard_seconds", [[15, "15 secondes"], [30, "30 secondes"], [60, "1 minute"], [120, "2 minutes"]])),
+      row("Apparence", null, choice("theme", [["system", "Comme le système"], ["light", "Claire"], ["dark", "Sombre"]]))),
+    h("div.card", h("h2", "Vos postes"), devices, h("div.card-foot", button("Ajouter un poste", addDevice, "", "plus"))),
+    h("div.card", h("h2", "Sécurité"),
+      row("Mot de passe maître", "Vos autres postes demanderont le nouveau.", button("Changer", changePassword)),
+      row("Clé de compte", "Nécessaire, avec le mot de passe maître, pour ouvrir votre coffre sur un nouveau poste.", button("Afficher", showKey))),
+    h("div.card", h("h2", "Récupération par l'entreprise"), h("div.body",
+      h("p", `${account.org_name} peut ouvrir ce coffre sans vous : il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis, et vous en êtes averti ici.`),
+      h("p.soft.small", "Empreinte de la clé de récupération : ", h("span.mono.selectable", account.escrow_fingerprint)))),
+    h("div.card", h("h2", "Import"), row("Depuis 1Password, Bitwarden ou un navigateur", "Fichier .1pux, .json ou .csv. Il est lu sur ce poste seulement.", button("Choisir un fichier", importFile, "", "import"))),
+    h("div.card", h("h2", "Compte"),
+      row(account.display_name, `${account.email ? account.email + ", " : ""}${account.server}`),
+      row("Oublier ce poste", "Efface la copie locale. Votre coffre reste sur le serveur et sur vos autres postes.", button("Oublier", () => forget(status), "bad"))),
+    h("p.meta", "MCP Vault " + version));
+}
+
+function revoke(device) {
+  confirmDialog(`Retirer « ${device.name} » ?`, "Il ne recevra plus rien et la clé de votre coffre sera changée. Ce qu'il a déjà lu doit être considéré comme connu : si ce poste est perdu ou volé, changez les mots de passe importants.", "Retirer ce poste", async () => {
+    const done = await attempt(() => invoke("device_revoke", { id: device.device_id }));
+    if (done) toast(done.confirmed ? "Poste retiré, clé du coffre changée" : "Poste retiré. Copie de sécurité du retrait en attente sur le serveur");
+    go("settings");
+  }, "bad");
+}
+
+async function addDevice() {
+  const invitation = await attempt(() => invoke("device_invite"));
+  const key = invitation && (await attempt(() => invoke("account_key")));
+  if (!key) return;
+  dialog("Ajouter un poste", "Installez MCP Vault sur l'autre poste, puis donnez-lui ces deux valeurs et votre mot de passe maître.", h("div",
+    h("p.soft.small", "1. Lien d'ajout, valable dix minutes et une seule fois"), h("div.key.mono.small", invitation.link), h("p", button("Copier le lien", () => copy("copy_text", { text: invitation.link }), "", "copy")),
+    h("p.soft.small", "2. Clé de compte, à ne jamais envoyer par courriel ou messagerie"), h("div.key.mono", key)), [["Terminé", null, "main"]]);
+}
+
+async function showKey() {
+  const key = await attempt(() => invoke("account_key"));
+  if (key) keyDialog(key);
+}
+
+function keyDialog(key) {
+  dialog("Votre clé de compte", "Notez-la et gardez-la loin de vos postes, comme un double de clé. Ni le serveur ni l'administrateur ne la connaissent.", h("div.key.mono", key),
+    [["Copier", async () => { await copy("copy_text", { text: key }); return false; }], ["Fermer", null, "main"]]);
+}
+
+function changePassword() {
+  const fields = ["Mot de passe maître actuel", "Nouveau mot de passe maître", "Encore une fois"].map((text) => [text, h("input.input", { type: "password", autocomplete: "off", "aria-label": text })]);
+  const [old, next, again] = fields.map(([, input]) => input);
+  dialog("Changer le mot de passe maître", null, h("div", fields.map(([text, input]) => h("label.field", h("span", text), input))), [["Annuler"], ["Changer", async () => {
+    if (next.value !== again.value) { toast("Les deux saisies diffèrent", true); return false; }
+    return (await attempt(() => invoke("change_password", { old: old.value, new: next.value }), "Mot de passe maître changé")) !== undefined;
+  }, "main"]]);
+}
+
+function importFile() {
+  const input = h("input", { type: "file", accept: ".1pux,.json,.csv" });
+  input.addEventListener("change", () => {
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const found = await attempt(() => invoke("import_read", { data: reader.result.split(",")[1] || "" }));
+      if (!found) return;
+      const kinds = Object.entries(found.kinds).map(([k, n]) => `${n} ${(n > 1 ? KINDS[k]?.many : KINDS[k]?.one)?.toLowerCase() || k}`).join(", ");
+      dialog(found.count ? `${found.count} fiches à importer` : "Rien de nouveau", kinds, h("div",
+        found.duplicates > 0 && h("p", `${found.duplicates} déjà présentes, ignorées.`),
+        found.attachments > 0 && h("div.note.warn", icon("info"), h("div", `${found.attachments} pièces jointes ne sont pas reprises. Gardez-les ailleurs avant d'effacer l'ancien coffre.`)),
+        found.skipped.length > 0 && h("p", `Sans contenu, non reprises : ${found.skipped.slice(0, 8).join(", ")}${found.skipped.length > 8 ? "…" : ""}`),
+        h("p.soft.small", "Après l'import, effacez le fichier : il contient vos mots de passe en clair.")),
+      found.count ? [["Annuler"], ["Importer", async () => {
+        const done = await attempt(() => invoke("import_run"));
+        if (done) toast(`${done.added} fiches importées` + (done.refused.length ? `, ${done.refused.length} refusées` : ""), done.refused.length > 0);
+        await go("all");
+        invoke("sync").then(() => refresh()).catch(() => {});
+      }, "main"]] : [["Fermer"]]);
+    };
+    if (input.files[0]) reader.readAsDataURL(input.files[0]);
+  });
+  input.click();
+}
+
+function forget(status) {
+  const input = h("input.input", { "aria-label": "Confirmation", placeholder: "oublier ce poste" });
+  dialog("Oublier ce poste ?", null, h("div",
+    status.pending > 0 && h("div.note.bad", icon("clash"), h("div", h("b", `${status.pending} modifications ne sont pas encore envoyées`), " et seraient perdues.")),
+    h("p", "Pour revenir, il faudra un lien d'ajout ou une invitation, votre mot de passe maître et votre clé de compte."),
+    h("label.field", h("span", "Tapez « oublier ce poste » pour confirmer"), input)), [["Annuler"], ["Oublier", async () => {
+    if ((await attempt(() => invoke("forget", { confirm: input.value.trim() }))) === undefined) return false;
+    boot();
+  }, "bad"]]);
+}

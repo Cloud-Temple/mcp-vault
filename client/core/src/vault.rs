@@ -448,6 +448,11 @@ impl Vault {
         self.lock_inner().open = None;
     }
 
+    /// Change à chaque écriture locale : dit à l'interface s'il faut relire.
+    pub fn stamp(&self) -> u64 {
+        self.lock_inner().db.total_changes()
+    }
+
     pub fn is_unlocked(&self) -> bool {
         self.lock_inner().open.is_some()
     }

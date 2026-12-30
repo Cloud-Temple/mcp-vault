@@ -190,6 +190,15 @@ impl Enrollment {
         }
     }
 
+    /// Connu après `send`.
+    pub fn account(&self) -> Option<&Account> {
+        self.welcome.as_ref().map(|(account, _)| account)
+    }
+
+    pub fn invitation(&self) -> &Invitation {
+        &self.invitation
+    }
+
     /// Jeton de ce poste, à ranger dans le trousseau une fois le coffre ouvert.
     pub fn token(&self) -> &str {
         &self.token

@@ -10,3 +10,7 @@ workspace = true
 
 [dependencies]
 mcp-vault-core = { path = "../core" }
+rpassword = "8.0.0"
+serde_json = "1.0.158"
+uuid = "1.30.0"
+zeroize = "1.9.2"

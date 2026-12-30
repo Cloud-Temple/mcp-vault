@@ -1,0 +1,347 @@
+// Démarrage, ouverture du coffre, cadre et liste.
+import { $, button, h, icon, iconButton, toast } from "./dom.js";
+import { KINDS, S, attempt, copy, invoke, when, whenLocked } from "./state.js";
+import { chooseKind, renderItem, tile } from "./item.js";
+import * as pages from "./pages.js";
+
+const app = $("#app");
+const PAGES = { health: pages.health, review: pages.review, service: pages.service, generator: pages.generatorPage, settings: pages.settings };
+if (/Mac/.test(navigator.platform) && window.__TAURI__) document.body.classList.add("mac");
+document.body.prepend(h("div.drag", { "data-tauri-drag-region": true }));
+
+export function applyTheme() {
+  const theme = S.app?.settings.theme || "system";
+  document.documentElement.dataset.theme = theme === "system" ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : theme;
+}
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+
+// ── Accueil ──────────────────────────────────────────────────────────────────
+
+function gate(...content) {
+  const point = (name, title, text) => h("li", h("span", icon(name)), h("span", h("b", title), h("br"), text));
+  app.replaceChildren(h("div.gate",
+    h("section.gate-side", h("h1", "Vos mots de passe, à vous seul."), h("p", "Un coffre chiffré sur vos postes, synchronisé par MCP Vault."),
+      h("ul", point("lock", "Chiffré avant l'envoi", "Le serveur garde vos fiches sans pouvoir les lire."), point("device", "Disponible hors ligne", "Le coffre s'ouvre sans réseau et se met à jour ensuite."), point("shield", "Récupération encadrée", "En cas de départ, plusieurs porteurs réunis peuvent l'ouvrir. Vous en êtes averti.")),
+      h("footer", "Cloud Temple")),
+    h("main.gate-main", h("div.gate-box", content))));
+  $("input", app)?.focus();
+}
+
+function secretInput(label, props = {}) {
+  const input = h("input.input", { type: "password", autocomplete: "off", "aria-label": label, ...props });
+  return [h("div.with", input, iconButton("eye", "Afficher la saisie", () => (input.type = input.type === "password" ? "text" : "password"))), input];
+}
+
+/** Formulaire avec une seule erreur et un bouton qui attend. */
+function step(title, text, fields, label, action) {
+  const error = h("p.error", { role: "alert" });
+  const submit = h("button.btn.main.wide", { type: "submit" }, label);
+  return h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    submit.disabled = true;
+    error.textContent = "";
+    try { await action(); } catch (problem) { error.textContent = problem.message; }
+    submit.disabled = false;
+  } }, h("h2", title), h("p.soft", text), h("br"), fields, error, submit);
+}
+
+function welcome() {
+  const link = h("textarea.input.mono", { rows: 3, placeholder: "mcpvault://rejoindre?…", "aria-label": "Lien d'invitation", spellcheck: "false" });
+  const server = h("input.input", { placeholder: "vault.exemple.fr", "aria-label": "Adresse du serveur" });
+  const name = h("input.input", { value: (/Mac/.test(navigator.platform) ? "Mac" : /Win/.test(navigator.platform) ? "PC Windows" : "Poste Linux"), "aria-label": "Nom de ce poste", maxlength: 80 });
+  const more = h("label.field", { hidden: true }, h("span", "Adresse du serveur"), server);
+  link.addEventListener("input", () => (more.hidden = !link.value.trim() || /^\s*mcpvault:/i.test(link.value)));
+  gate(step("Bienvenue", "Collez le lien reçu de votre administrateur, ou celui affiché sur un autre de vos postes.",
+    [h("label.field", h("span", "Lien ou code d'invitation"), link), more, h("label.field", h("span", "Nom de ce poste"), name)], "Continuer", async () => {
+      const found = await invoke("enroll", { link: link.value, server: server.value, device_name: name.value.trim() || "Poste" });
+      (found.exists ? join : create)(found);
+    }));
+}
+
+/** Sans empreinte dans l'invitation, un serveur malveillant pourrait présenter sa propre clé de récupération. */
+function escrowNotice(found) {
+  const { account } = found;
+  const agree = h("input", { type: "checkbox" });
+  const node = h("div", h("div.note" + (found.escrow_checked ? "" : ".warn"), icon(found.escrow_checked ? "shield" : "clash"), h("div",
+    h("b", `${account.org_name} pourra récupérer ce coffre`),
+    h("p.small", `Il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis. Vous serez averti. N'y mettez pas de secrets strictement personnels.`),
+    h("p.small", found.escrow_checked ? "Clé de récupération vérifiée : " : "À comparer avec l'empreinte donnée par votre administrateur : ", h("span.mono.selectable", account.escrow_fingerprint)))),
+    !found.escrow_checked && h("label.check", agree, h("span", "J'ai comparé l'empreinte, elle est identique")), h("br"));
+  return [node, () => { if (!found.escrow_checked && !agree.checked) throw { message: "Comparez d'abord l'empreinte de la clé de récupération" }; }];
+}
+
+function create(found) {
+  const [first, master] = secretInput("Mot de passe maître");
+  const [second, again] = secretInput("Encore une fois");
+  const meter = h("div.meter", h("i"), h("i"), h("i"), h("i"));
+  const [notice, check] = escrowNotice(found);
+  let timer;
+  master.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(async () => (meter.dataset.score = master.value ? await invoke("master_strength", { password: master.value }).catch(() => 0) : ""), 120); });
+  gate(step(`Bonjour ${found.account.display_name}`, "Choisissez votre mot de passe maître. Lui seul ouvre votre coffre : personne ne peut vous le rendre.",
+    [notice, h("label.field", h("span", "Mot de passe maître, douze caractères au moins"), first, meter), h("label.field", h("span", "Encore une fois"), second)], "Créer mon coffre", async () => {
+      check();
+      if (master.value !== again.value) throw { message: "Les deux saisies diffèrent" };
+      const { account_key } = await invoke("enroll_create", { master: master.value });
+      kit(account_key);
+    }));
+}
+
+function kit(key) {
+  const agree = h("input", { type: "checkbox" });
+  gate(step("Notez votre clé de compte", "Avec le mot de passe maître, elle ouvre votre coffre sur un nouveau poste. Si vous perdez tous vos postes et cette clé, seul le dispositif de récupération de l'entreprise pourra vous aider.",
+    [h("div.key.mono", key), h("p", button("Copier", () => copy("copy_text", { text: key }), "", "copy")), h("label.check", agree, h("span", "Je l'ai notée en lieu sûr, hors de ce poste")), h("br")], "Ouvrir mon coffre", async () => {
+      if (!agree.checked) throw { message: "Notez la clé, puis cochez la case" };
+      await boot();
+    }));
+}
+
+function join(found) {
+  const [first, master] = secretInput("Mot de passe maître");
+  const key = h("input.input.mono", { placeholder: "MV1-…", "aria-label": "Clé de compte", autocomplete: "off", spellcheck: "false" });
+  const [notice, check] = escrowNotice(found);
+  gate(step(`Bonjour ${found.account.display_name}`, "Votre coffre existe déjà. Ouvrez-le avec votre mot de passe maître et la clé affichée sur votre autre poste (Réglages, Clé de compte).",
+    [notice, h("label.field", h("span", "Clé de compte"), key), h("label.field", h("span", "Mot de passe maître"), first)], "Ouvrir mon coffre", async () => {
+      check();
+      await invoke("enroll_join", { master: master.value, account_key: key.value });
+      await boot();
+      sync();
+    }));
+}
+
+function unlock() {
+  const [field, master] = secretInput("Mot de passe maître", { placeholder: "Mot de passe maître" });
+  const error = h("p.error", { role: "alert" });
+  const form = h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    if (form.classList.contains("busy")) return;
+    form.classList.add("busy");
+    error.textContent = "";
+    try {
+      await invoke("unlock", { master: master.value });
+      await boot();
+      sync();
+    } catch (problem) {
+      error.textContent = problem.message;
+      master.select();
+      field.classList.remove("shake");
+      void field.offsetWidth;
+      field.classList.add("shake");
+    }
+    form.classList.remove("busy");
+  } }, h("div.dial", icon("lock")), h("h1", S.app.account.display_name), h("p", S.app.account.org_name), field, error, h("button.btn.main.wide", { type: "submit" }, "Ouvrir"));
+  app.replaceChildren(h("div.unlock", form));
+  master.focus();
+}
+
+// ── Cadre ────────────────────────────────────────────────────────────────────
+
+const VIEWS = [["all", "Toutes les fiches", "all"], ["star", "Favoris", "star"], ...Object.entries(KINDS).map(([k, v]) => [k, v.many, v.icon])];
+
+const shown = () => S.items.filter((i) =>
+  S.view === "trash" ? i.trashed : !i.trashed && (S.view === "all" || (S.view === "star" ? i.favorite : S.view === "tag" ? i.tags.includes(S.tag) : i.kind === S.view)));
+
+function nav() {
+  const { account, status, problem } = S.app;
+  const all = S.catalog.filter((i) => !i.trashed);
+  const count = (key) => (key === "all" ? all.length : key === "star" ? all.filter((i) => i.favorite).length : all.filter((i) => i.kind === key).length);
+  const entry = (key, text, name, number, tag = null, alert = false) => h("button.nav-item", { type: "button", "aria-current": String(S.view === key && S.tag === tag), onclick: () => go(key, tag) }, icon(name), h("span", text), number ? h(alert ? "small.alert" : "small", String(number)) : null);
+  const tags = [...new Set(all.flatMap((i) => i.tags))].sort((a, b) => a.localeCompare(b, "fr"));
+  const [dot, text] = problem ? (problem.code === "offline" ? ["off", status.pending ? `Hors ligne, ${status.pending} à envoyer` : "Hors ligne"] : ["bad", "Synchronisation arrêtée"]) : status.pending ? ["off", `${status.pending} à envoyer`] : ["", "À jour"];
+  return h("nav.nav", { "aria-label": "Coffre" },
+    h("div.who", h("div.face", [...account.display_name][0]?.toUpperCase()), h("div", h("b", account.display_name), h("small", account.org_name))),
+    h("div.nav-scroll", VIEWS.map(([key, text, name]) => entry(key, text, name, count(key))),
+      tags.length > 0 && [h("h3", "Étiquettes"), tags.map((t) => entry("tag", t, "tag", all.filter((i) => i.tags.includes(t)).length, t))],
+      h("h3", "Outils"), status.proposals > 0 && entry("review", "À vérifier", "clash", status.proposals, null, true),
+      entry("health", "Santé", "shield"), entry("generator", "Générateur", "dice"), entry("service", "Coffres de service", "server"),
+      entry("trash", "Corbeille", "trash", S.catalog.length - all.length)),
+    h("div.sync", h("i.dot" + (dot ? "." + dot : "")), h("span", { title: status.last_sync ? "Dernière synchronisation : " + when(status.last_sync) : "" }, text),
+      iconButton("sync", "Synchroniser", sync), iconButton("gear", "Réglages", () => go("settings")), iconButton("lock", "Verrouiller", lock)));
+}
+
+const ROW = 62;
+function list() {
+  const items = shown();
+  const search = h("input.input", { value: S.query, placeholder: "Rechercher", type: "search", "aria-label": "Rechercher", oninput: async (e) => { S.query = e.target.value; await load(); draw(); } });
+  const rows = h("div.rows", { role: "listbox", "aria-label": "Fiches", tabindex: 0 });
+  const canvas = h("div");
+  rows.append(canvas);
+  // Seules les lignes visibles existent : un coffre de 20 000 fiches reste fluide.
+  const paint = () => {
+    const items = rows.items;
+    const first = Math.max(0, Math.floor(rows.scrollTop / ROW) - 5);
+    const last = Math.min(items.length, first + Math.ceil((rows.clientHeight || 900) / ROW) + 10);
+    canvas.replaceChildren(...items.slice(first, last).map((item, i) => {
+      const row = h("div.row", { role: "option", id: "f-" + item.id, "aria-selected": String(item.id === S.selected), onclick: () => select(item.id), ondblclick: () => item.kind === "login" && copy("copy", { id: item.id, name: "password" }) },
+        tile(item), h("div", h("b", item.title), h("small", item.subtitle || KINDS[item.kind]?.one || "")),
+        h("span.marks", item.error || item.conflict ? icon("clash", "clash") : item.pending ? icon("clock") : null, item.favorite && icon("star", "star")));
+      row.style.top = (first + i) * ROW + "px";
+      return row;
+    }));
+  };
+  const draw = () => {
+    rows.items = shown();
+    canvas.style.height = rows.items.length * ROW + "px";
+    rows.querySelector(".empty")?.remove();
+    if (!rows.items.length) rows.append(empty());
+    paint();
+  };
+  rows.addEventListener("scroll", paint);
+  rows.items = items;
+  rows.draw = draw;
+  const node = h("section.list", h("header", h("div.search", icon("search"), search), S.view !== "trash" && h("button.btn.main", { type: "button", title: "Nouvelle fiche", "aria-label": "Nouvelle fiche", onclick: chooseKind }, icon("plus"))), rows);
+  requestAnimationFrame(draw);
+  return node;
+}
+
+function empty() {
+  if (S.query) return h("div.empty", icon("search"), h("h2", "Aucun résultat"), h("p", "La recherche porte sur les titres, identifiants, sites et étiquettes."));
+  if (S.view === "trash") return h("div.empty", icon("trash"), h("h2", "Corbeille vide"), h("p", "Une fiche y reste 30 jours."));
+  return h("div.empty", icon("login"), h("h2", "Rien ici pour l'instant"), h("p", "Ajoutez une fiche, ou importez celles de votre ancien gestionnaire depuis les réglages."), button("Nouvelle fiche", chooseKind, "main", "plus"));
+}
+
+const NOTICES = {
+  server_restored: ["warn", "Le serveur a été restauré", "Il a pu revenir en arrière. Vos versions plus récentes sont gardées et proposées dans « À vérifier ». Si votre administrateur ne l'a pas annoncé, prévenez-le."],
+  recovered: ["bad", "Votre coffre a été récupéré par l'entreprise", "Une copie en a été remise aux porteurs. La clé de votre coffre a été changée depuis."],
+};
+
+function notices() {
+  const { status, problem } = S.app;
+  const out = status.notices.map((n) => {
+    const [kind, title, text] = NOTICES[n.kind] || ["warn", n.kind, ""];
+    return h("div.note." + kind, icon("info"), h("div", h("b", title), h("p", `${when(n.at)}. ${text}`), button("J'ai compris", async () => { await attempt(() => invoke("notice_dismiss", { notice: n.id })); await refresh(true); })));
+  });
+  if (status.password_changed_elsewhere) out.push(h("div.note", icon("info"), h("div", h("b", "Mot de passe maître changé sur un autre poste"), h("p", "L'ancien ouvre encore ce poste jusqu'à la première ouverture avec le nouveau."))));
+  if (problem && problem.code !== "offline") {
+    out.push(h("div.note.bad", icon("clash"), h("div", h("b", problem.code === "revoked" ? "Ce poste a été retiré" : "Synchronisation arrêtée"),
+      h("p", problem.code === "revoked" ? "Il ne reçoit plus rien. Vos fiches restent lisibles ici. Pour le relier de nouveau, oubliez ce poste dans les réglages puis demandez une invitation." : problem.message))));
+  }
+  return out;
+}
+
+export function renderDetail() {
+  const host = $(".detail");
+  if (!host || S.editing) return;
+  if (S.selected) return renderItem(host, S.selected);
+  const notes = notices();
+  host.replaceChildren(notes.length ? h("div.page", notes) : h("div.empty", icon("shield"), h("h2", "Choisissez une fiche"), h("p", "Double-cliquez sur un identifiant pour copier son mot de passe.")));
+}
+
+let turn = 0;
+async function render() {
+  const mine = ++turn;
+  const make = PAGES[S.view];
+  const content = make ? await make() : null;
+  if (mine !== turn) return;
+  if (make) app.replaceChildren(h("div.frame.solo", nav(), h("main.detail", content)));
+  else {
+    app.replaceChildren(h("div.frame", nav(), list(), h("main.detail")));
+    renderDetail();
+  }
+}
+
+export async function go(view, tag = null) {
+  S.editing = false;
+  Object.assign(S, { view, tag, selected: null });
+  await load();
+  await render();
+}
+
+export async function select(id) {
+  S.editing = false;
+  S.selected = id;
+  const rows = $(".rows");
+  if (rows) {
+    const index = rows.items.findIndex((i) => i.id === id);
+    if (index >= 0) {
+      const top = index * ROW;
+      if (top < rows.scrollTop) rows.scrollTop = top;
+      else if (top + ROW > rows.scrollTop + rows.clientHeight) rows.scrollTop = top + ROW - rows.clientHeight;
+    }
+    rows.draw();
+  }
+  await renderDetail();
+}
+
+async function load() {
+  S.catalog = await invoke("list", { query: "" });
+  S.items = S.query && !PAGES[S.view] ? await invoke("list", { query: S.query }) : S.catalog;
+}
+
+/** Relit tout. Une fiche en cours de modification n'est jamais redessinée. */
+export async function refresh(page = false) {
+  const service = S.app?.service;
+  S.app = { ...(await invoke("state")), service };
+  if (S.app.stage !== "unlocked") return boot();
+  await load();
+  $(".nav")?.replaceWith(nav());
+  $(".rows")?.draw();
+  if (page && PAGES[S.view]) return render();
+  if (S.selected && !S.catalog.some((i) => i.id === S.selected)) S.selected = null;
+  if (!PAGES[S.view]) await renderDetail();
+}
+
+async function sync() {
+  $(".sync .dot")?.classList.add("off");
+  if ((await attempt(() => invoke("sync"))) !== undefined) await refresh(true);
+}
+
+async function lock() {
+  await attempt(() => invoke("lock"));
+  await boot();
+}
+
+export async function boot() {
+  const service = S.app?.service;
+  S.app = { ...(await invoke("state")), service };
+  applyTheme();
+  $("#layer").replaceChildren();
+  if (S.app.stage === "welcome") return welcome();
+  if (S.app.stage === "locked") {
+    Object.assign(S, { view: "all", tag: null, query: "", items: [], catalog: [], selected: null, editing: false });
+    S.app.service = null;
+    return unlock();
+  }
+  invoke("service_vaults").then((v) => (S.app.service = v)).catch(() => {});
+  await go("all");
+}
+
+whenLocked(() => S.app?.stage === "unlocked" && boot());
+
+// ── Rythme et clavier ────────────────────────────────────────────────────────
+
+let active = 0;
+for (const name of ["pointerdown", "keydown", "wheel"]) {
+  addEventListener(name, () => {
+    if (S.app?.stage !== "unlocked" || Date.now() - active < 10000) return;
+    active = Date.now();
+    invoke("active").catch(() => {});
+  }, { passive: true });
+}
+
+setInterval(async () => {
+  if (S.app?.stage !== "unlocked") return;
+  try {
+    const next = await invoke("state");
+    if (next.stage !== "unlocked") return boot();
+    if (next.stamp !== S.app.stamp || JSON.stringify(next.problem) !== JSON.stringify(S.app.problem)) await refresh();
+  } catch { /* nouvelle tentative au prochain passage */ }
+}, 3000);
+
+addEventListener("keydown", (e) => {
+  if (S.app?.stage !== "unlocked" || $("#layer").firstChild) return;
+  const command = e.metaKey || e.ctrlKey;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
+  if (command && e.key === "f") { e.preventDefault(); if (PAGES[S.view]) go("all").then(() => $(".search input").focus()); else $(".search input").focus(); }
+  else if (command && e.key === "n" && !S.editing) { e.preventDefault(); chooseKind(); }
+  else if (command && e.key === "l") { e.preventDefault(); lock(); }
+  else if (command && e.key === ",") { e.preventDefault(); go("settings"); }
+  else if (command && e.key === "c" && S.selected && !typing && !String(getSelection())) { e.preventDefault(); copy("copy", { id: S.selected, name: "password" }); }
+  else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && $(".rows") && !S.editing && (!typing || document.activeElement.type === "search")) {
+    const items = $(".rows").items;
+    const at = items.findIndex((i) => i.id === S.selected);
+    const next = items[Math.min(items.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))];
+    if (next) { e.preventDefault(); select(next.id); }
+  }
+});
+
+boot().catch((error) => { app.replaceChildren(h("div.empty", icon("clash"), h("h2", "MCP Vault ne peut pas démarrer"), h("p", error.message))); toast(error.message, true); });
