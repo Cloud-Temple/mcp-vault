@@ -354,6 +354,22 @@ process.exitCode = 1;
         w.world.run(() => w.world.selectVault('autre'));
         await w.answer('/ssh/roles', { status: 'ok', roles: ['ops'] });
         assert.ok(!w.get('modalSshSign').open, 'signature ouverte pour un coffre quitté');
+
+        // Double clic : la première réponse, tardive, arrive après l'émission du certificat.
+        for (let i = 0; i < 2; i++) w.world.run(() => w.world.promptSshSign('autre'));
+        await w.answer.last('/ssh/roles', { status: 'ok', roles: ['ops'] });
+        w.get('sgRoleName').value = 'ops'; w.get('sgPublicKey').value = 'ssh-ed25519 A';
+        w.world.run(() => w.world.doSshSign());
+        await w.answer('/ssh/sign', { status: 'ok', signed_key: 'CERTIFICAT' });
+        await w.answer('/autre/ssh/roles', { status: 'ok', roles: ['ops'] });
+        assert.ok(w.get('sgResult').innerHTML.includes('CERTIFICAT'), 'certificat émis effacé');
+
+        // Accès JIT demandé depuis la vue d'ensemble, puis changement d'écran.
+        w.world.navigate('dashboard');
+        w.world.run(() => w.world.promptOperatorSshAccess('jit'));
+        w.world.navigate('policies');
+        await w.answer('/ssh/operator-profiles', { status: 'ok', profiles: [{ profile_id: 'jit' }] });
+        assert.ok(!w.get('modalOperatorSshAccess').open, 'accès JIT ouvert sur un autre écran');
     }
 
     /* 9. Un jeton créé n'est jamais perdu, même si l'écran a changé. */

@@ -651,9 +651,21 @@ async function doSshSetup() {
     if (here()) return selectVault(vaultId);
 }
 
+/* Dernière ouverture demandée (signature ou JIT). Une réponse supplantée viderait un
+   formulaire déjà rempli, certificat émis compris. */
+let _sshFormRequest = 0;
+
+function sshFormRequest() {
+    const request = ++_sshFormRequest;
+    const vaultId = _selectedVault;
+    const page = STATE.currentPage;
+    return () => request === _sshFormRequest && vaultId === _selectedVault && page === STATE.currentPage;
+}
+
 async function promptSshSign(vaultId) {
+    const current = sshFormRequest();
     const data = await api(`/vaults/${encodeURIComponent(vaultId)}/ssh/roles`, { anyView: true });
-    if (_selectedVault !== vaultId) return;
+    if (!current()) return;
     document.getElementById('sgVaultId').value = vaultId;
     document.getElementById('sgPublicKey').value = '';
     document.getElementById('sgTtl').value = '30m';
@@ -684,9 +696,9 @@ async function doSshSign() {
 
 /* ─── Accès SSH JIT opérateur ─── */
 async function promptOperatorSshAccess(profileId) {
-    const vaultId = _selectedVault;
+    const current = sshFormRequest();
     const data = await api('/ssh/operator-profiles', { anyView: true });
-    if (_selectedVault !== vaultId) return;
+    if (!current()) return;
     const profile = data && data.status === 'ok'
         ? (data.profiles || []).find((item) => item.profile_id === profileId)
         : null;
