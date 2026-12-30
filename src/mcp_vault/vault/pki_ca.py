@@ -382,8 +382,18 @@ async def read_published_crls() -> list[str]:
         signing.sort(key=lambda ref: not issuers[ref]["is_default"])
         if not signing:
             raise ValueError("Aucune autorité intermédiaire ne peut signer de CRL")
-        return list(await asyncio.gather(
-            *(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem", http_client) for ref in signing)))
+        # Un échec annule et attend les autres lectures : aucune ne survit à la demande.
+        async with asyncio.TaskGroup() as group:
+            reads = [group.create_task(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem", http_client))
+                     for ref in signing]
+        return [read.result() for read in reads]
+
+
+def _authority_key_id(signed) -> Optional[bytes]:
+    try:
+        return signed.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value.key_identifier
+    except x509.ExtensionNotFound:
+        return None
 
 
 def _is_issued_by(cert, authority) -> bool:
@@ -397,7 +407,7 @@ def _is_issued_by(cert, authority) -> bool:
 async def _revocation_is_published(client, serial_number: str) -> bool:
     """Le certificat figure-t-il dans la liste signée par SA propre autorité ?
 
-    Contrôle d'un client : signatures vérifiées, pas seulement les noms. Autorité supprimée :
+    Contrôle d'un client : nom, identifiant de clé et signatures. Autorité supprimée :
     OpenBao range la révocation dans la liste d'une autre, qu'aucun client ne rattache à ce
     certificat.
     """
@@ -405,6 +415,7 @@ async def _revocation_is_published(client, serial_number: str) -> bool:
     cert = x509.load_pem_x509_certificate(response["data"]["certificate"].encode())
     crls = [x509.load_pem_x509_crl(pem.encode()) for pem in await read_published_crls()]
     listing = [crl for crl in crls if crl.issuer == cert.issuer
+               and _authority_key_id(crl) == _authority_key_id(cert)
                and crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None]
     issuers = await bao_step(lambda: client.list(f"{_INT_MOUNT}/issuers"))
     for ref in issuers["data"]["keys"]:

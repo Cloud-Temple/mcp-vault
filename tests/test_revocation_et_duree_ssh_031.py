@@ -182,10 +182,11 @@ def _autorite(nom, cle, identifiant):
     return certificat.public_bytes(Encoding.PEM).decode()
 
 
-@pytest.mark.parametrize("meme_nom, meme_cle", [(False, True), (True, False)])
+@pytest.mark.parametrize("meme_nom, meme_cle, meme_id", [
+    (False, True, True), (True, False, True), (True, True, False)])
 @pytest.mark.parametrize("supprimee", [False, True])
-async def test_crl_updated_dit_la_meme_chose_qu_openssl(pki, tmp_path, meme_nom, meme_cle, supprimee):  # noqa: F811
-    """Autorités importées qui se ressemblent : même clé, ou même nom et même identifiant de clé."""
+async def test_crl_updated_dit_la_meme_chose_qu_openssl(pki, tmp_path, meme_nom, meme_cle, meme_id, supprimee):  # noqa: F811
+    """Autorités importées qui ne diffèrent que par leur nom, leur clé ou leur identifiant de clé."""
     client = pki.bao.client
     await _setup()
     await _emettre(client, "a.example.test")  # crée le rôle d'émission
@@ -193,7 +194,7 @@ async def test_crl_updated_dit_la_meme_chose_qu_openssl(pki, tmp_path, meme_nom,
     refs, certificats = [], []
     for i, nom in enumerate(("jumelle", "jumelle" if meme_nom else "autre")):
         cle = cles[0 if meme_cle else i]
-        certificats.append(_autorite(nom, cle, b"identifiant-recopie."))
+        certificats.append(_autorite(nom, cle, b"identifiant-%d" % (0 if meme_id else i)))
         prive = cle.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
         importe = client.write(f"{INT}/issuers/import/bundle", pem_bundle=prive + certificats[i])
         refs += importe["data"]["imported_issuers"]
@@ -210,7 +211,9 @@ async def test_crl_updated_dit_la_meme_chose_qu_openssl(pki, tmp_path, meme_nom,
     listes = [liste + fin for liste in (await _liste_publiee()).text.split(fin) if liste.strip()]
     revoque = ["certificate revoked" in _openssl(tmp_path, emis["certificate"], certificats[0], liste)[1]
                for liste in listes]
-    assert len(listes) == (2 if supprimee else 3) and revoque.count(True) == (0 if supprimee else 1), revoque
+    # Même nom ET même clé : OpenBao ne tient qu'une liste pour les deux, à l'identifiant de l'autre.
+    publiable = not supprimee and not (meme_nom and meme_cle)
+    assert revoque.count(True) == publiable, revoque
     assert resultat["crl_updated"] is any(revoque), resultat
 
 
@@ -327,6 +330,26 @@ async def test_un_client_parti_n_interrompt_pas_les_autres(neuf_autorites):
         assert (await second).text.count("BEGIN X509 CRL") == 9
         assert (await client.get("/pki/ca/crl.pem")).status_code == 200, "la façade doit relire ensuite"
     assert neuf_autorites.requetes == 20
+
+
+async def test_un_echec_n_abandonne_aucune_lecture(neuf_autorites, monkeypatch):
+    """Des lectures survivantes s'ajouteraient à celles de la demande suivante."""
+    lire, en_cours, commencees = pki_ca._read_pem_url, 0, 0
+
+    async def lecture(chemin, http_client=None):
+        nonlocal en_cours, commencees
+        en_cours, commencees = en_cours + 1, commencees + 1
+        try:
+            if commencees == 1:
+                await asyncio.sleep(0.02)
+                raise httpx.ConnectError("panne")
+            return await lire(chemin, http_client)
+        finally:
+            en_cours -= 1
+
+    monkeypatch.setattr(pki_ca, "_read_pem_url", lecture)
+    await _liste_publiee(attendu=502)
+    assert commencees == 9 and en_cours == 0, "lectures encore actives après la réponse"
 
 
 async def test_openbao_lent_mais_dans_les_delais(neuf_autorites, monkeypatch):
