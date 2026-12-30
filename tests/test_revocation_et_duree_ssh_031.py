@@ -102,6 +102,28 @@ async def test_revocation_effective_apres_plusieurs_rotations(pki, tmp_path):  #
         assert code != 0 and "certificate revoked" in detail, (rang, detail)
 
 
+async def test_liste_sans_identifiant_de_cle(pki, tmp_path):  # noqa: F811
+    """L'extension est facultative : absente d'un côté, un client s'en tient au nom et à la signature."""
+    client = pki.bao.client
+    await _setup()
+    await _emettre(client, "a.example.test")  # crée le rôle d'émission
+    cle, maintenant = ec.generate_private_key(ec.SECP256R1()), datetime.now(timezone.utc)
+    autorite = _autorite("sans identifiant", cle, b"identifiant")
+    prive = cle.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+    ref = client.write(f"{INT}/issuers/import/bundle", pem_bundle=prive + autorite)["data"]["imported_issuers"][0]
+    emis = client.write(f"{INT}/issuer/{ref}/issue/manual-servers", common_name="x.example.test",
+                        key_type="rsa", key_bits=2048, ttl="1h")["data"]
+    certificat = x509.load_pem_x509_certificate(emis["certificate"].encode())
+    liste = (x509.CertificateRevocationListBuilder().issuer_name(certificat.issuer).last_update(maintenant)
+             .next_update(maintenant + timedelta(days=1))
+             .add_revoked_certificate(x509.RevokedCertificateBuilder().serial_number(certificat.serial_number)
+                                      .revocation_date(maintenant).build())
+             .sign(cle, hashes.SHA256()).public_bytes(Encoding.PEM).decode())
+    assert "certificate revoked" in _openssl(tmp_path, emis["certificate"], autorite, liste)[1]
+    with patch.object(pki_ca, "read_published_crls", AsyncMock(return_value=[liste])):
+        assert await pki_ca._revocation_is_published(client, emis["serial_number"]) is True
+
+
 async def test_un_lecteur_de_la_premiere_liste_voit_l_autorite_courante(pki):  # noqa: F811
     """Contrat historique : `openssl crl`, entre autres, ne lit que le premier bloc."""
     await _setup()
@@ -211,9 +233,9 @@ async def test_crl_updated_dit_la_meme_chose_qu_openssl(pki, tmp_path, meme_nom,
     listes = [liste + fin for liste in (await _liste_publiee()).text.split(fin) if liste.strip()]
     revoque = ["certificate revoked" in _openssl(tmp_path, emis["certificate"], certificats[0], liste)[1]
                for liste in listes]
-    # Même nom ET même clé : OpenBao ne tient qu'une liste pour les deux, à l'identifiant de l'autre.
-    publiable = not supprimee and not (meme_nom and meme_cle)
-    assert revoque.count(True) == publiable, revoque
+    if supprimee or not (meme_nom and meme_cle):
+        assert revoque.count(True) == (not supprimee), revoque
+    # Sinon OpenBao ne tient qu'une liste pour les deux, à l'identifiant de l'une ou de l'autre.
     assert resultat["crl_updated"] is any(revoque), resultat
 
 
@@ -251,7 +273,7 @@ async def test_ancienne_autorite_expiree_ne_coupe_pas_la_liste(pki):  # noqa: F8
 
 
 @pytest.mark.parametrize("panne", [500, 404, httpx.ConnectError("panne")])
-async def test_liste_incomplete_jamais_publiee(pki, panne):  # noqa: F811
+async def test_liste_incomplete_jamais_publiee(pki, panne, caplog):  # noqa: F811
     """Une ancienne liste illisible, omise en silence, rendrait valides ses certificats révoqués.
 
     404 : autorité disparue entre l'inventaire et la lecture, à ne pas dire « pas de PKI »."""
@@ -272,6 +294,8 @@ async def test_liste_incomplete_jamais_publiee(pki, panne):  # noqa: F811
     with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", transport):
         await _liste_publiee(attendu=502)
     assert len(touchees) == 1
+    cause = f"HTTP {panne}" if isinstance(panne, int) else "ConnectError"
+    assert cause in caplog.text, "la cause doit figurer au journal"
 
 
 @pytest.fixture

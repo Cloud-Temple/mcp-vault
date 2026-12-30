@@ -383,9 +383,12 @@ async def read_published_crls() -> list[str]:
         if not signing:
             raise ValueError("Aucune autorité intermédiaire ne peut signer de CRL")
         # Un échec annule et attend les autres lectures : aucune ne survit à la demande.
-        async with asyncio.TaskGroup() as group:
-            reads = [group.create_task(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem", http_client))
-                     for ref in signing]
+        try:
+            async with asyncio.TaskGroup() as group:
+                reads = [group.create_task(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem", http_client))
+                         for ref in signing]
+        except ExceptionGroup as failures:
+            raise failures.exceptions[0] from None  # la cause, pas le groupe, pour le journal
         return [read.result() for read in reads]
 
 
@@ -413,9 +416,10 @@ async def _revocation_is_published(client, serial_number: str) -> bool:
     """
     response = await bao_step(lambda: client.read(f"{_INT_MOUNT}/cert/{serial_number}"))
     cert = x509.load_pem_x509_certificate(response["data"]["certificate"].encode())
+    key_id = _authority_key_id(cert)  # facultatif : comparé si les deux côtés le portent
     crls = [x509.load_pem_x509_crl(pem.encode()) for pem in await read_published_crls()]
     listing = [crl for crl in crls if crl.issuer == cert.issuer
-               and _authority_key_id(crl) == _authority_key_id(cert)
+               and (_authority_key_id(crl) or key_id) == (key_id or _authority_key_id(crl))
                and crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None]
     issuers = await bao_step(lambda: client.list(f"{_INT_MOUNT}/issuers"))
     for ref in issuers["data"]["keys"]:
