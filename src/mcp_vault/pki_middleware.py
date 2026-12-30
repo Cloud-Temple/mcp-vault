@@ -24,6 +24,7 @@ Routes interceptées :
 import json
 import logging
 import re
+import ssl
 
 import httpx
 
@@ -46,8 +47,9 @@ _ACME_RESPONSE_HEADERS = frozenset({
 })
 
 # Validation anti-injection de path : caractères autorisés dans les segments ACME
-# Pas de ../ ni // ni caractères de contrôle
-_SAFE_ACME_SUFFIX = re.compile(r'^(/[a-zA-Z0-9/_\-\.~%]*)?$')
+# Pas de ../ ni // ni caractères de contrôle, ni `%` : aucun chemin ACME n'en contient, et
+# OpenBao décode `%2e%2e` après notre contrôle
+_SAFE_ACME_SUFFIX = re.compile(r'^(/[a-zA-Z0-9/_\-\.~]*)?$')
 
 # Validation des query strings : caractères URL-safe seulement, pas de traversal
 _SAFE_QUERY_STRING = re.compile(r'^[a-zA-Z0-9=&%+\-_.~!*\'(,):@/?#\[\]]*$')
@@ -61,6 +63,14 @@ _ROLE_ACME_PATH = re.compile(
     r'|challenge/[a-zA-Z0-9_-]+/(?:dns-01|http-01|tls-alpn-01)'
     r'|order/[a-zA-Z0-9_-]+(?:/(?:finalize|cert))?)'
 )
+
+
+# Une requête ACME signée pèse quelques Kio. Au-delà, un anonyme remplirait la mémoire.
+_MAX_BODY_BYTES = 64 * 1024
+
+# Créé une fois : chaque client httpx rechargeait sinon tous les certificats racine du
+# système, dans la boucle, à chaque requête anonyme.
+_TLS_CONTEXT = ssl.create_default_context()
 
 
 class PkiMiddleware:
@@ -80,6 +90,12 @@ class PkiMiddleware:
             return await self.app(scope, receive, send)
 
         path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        ca_file = path in ("/pki/ca/root.pem", "/pki/ca/chain.pem", "/pki/ca/crl.pem")
+        acme = (path == "/acme" or path.startswith("/acme/") or path == f"/v1/{_PKI_INT_MOUNT}/acme"
+                or path.startswith(f"/v1/{_PKI_INT_MOUNT}/acme/") or _ROLE_ACME_PATH.fullmatch(path))
+        if (ca_file and method not in ("GET", "HEAD")) or (acme and method not in ("GET", "HEAD", "POST")):
+            return await self._error(send, 405, "Method not allowed")
 
         if path.startswith("/acme/") or path in ("/acme", "/acme/"):
             return await self._proxy_acme(scope, receive, send, path)
@@ -90,8 +106,6 @@ class PkiMiddleware:
             return await self._proxy_acme_long(scope, receive, send, path, generic=True)
 
         if _ROLE_ACME_PATH.fullmatch(path):
-            if scope.get("method", "GET") not in ("GET", "HEAD", "POST"):
-                return await self._error(send, 405, "Method not allowed")
             # #229 : les rôles de signature de CSR ne sont JAMAIS servis par la
             # façade publique, quelle que soit la configuration d'OpenBao.
             role = path.split("/roles/", 1)[1].split("/", 1)[0]
@@ -100,7 +114,7 @@ class PkiMiddleware:
                 return await self._error(send, 403, "ACME not available for this role")
             return await self._proxy_acme_long(scope, receive, send, path)
 
-        if path in ("/pki/ca/root.pem", "/pki/ca/chain.pem", "/pki/ca/crl.pem"):
+        if ca_file:
             return await self._proxy_pki_ca(scope, receive, send, path)
 
         return await self.app(scope, receive, send)
@@ -179,11 +193,15 @@ class PkiMiddleware:
     async def _proxy_request(self, scope, receive, send, target: str) -> None:
         method = scope.get("method", "GET")
 
-        body = b""
+        body = bytearray()
         more = True
         while more:
             event = await receive()
+            if event.get("type") == "http.disconnect":
+                return None  # requête interrompue : rien n'est transmis à OpenBao
             body += event.get("body", b"")
+            if len(body) > _MAX_BODY_BYTES:
+                return await self._error(send, 413, "Request body too large")
             more = event.get("more_body", False)
 
         req_headers = {}
@@ -193,11 +211,11 @@ class PkiMiddleware:
                 req_headers[name] = value_b.decode()
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as http_client:
+            async with httpx.AsyncClient(timeout=30.0, verify=_TLS_CONTEXT) as http_client:
                 resp = await http_client.request(
                     method=method,
                     url=target,
-                    content=body,
+                    content=bytes(body),
                     headers=req_headers,
                     follow_redirects=False,  # SÉCURITÉ : pas de SSRF via redirections
                 )
