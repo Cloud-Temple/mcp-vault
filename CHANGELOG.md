@@ -2,6 +2,107 @@
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-30
+
+### Console d’administration
+
+- Nouvelle interface, alignée sur les services managés Cloud Temple.
+- Plus aucun code en ligne : la politique de sécurité du navigateur (CSP)
+  interdit l’exécution d’un script injecté.
+- Le jeton n’est plus conservé après fermeture de l’onglet ou inactivité.
+- Une panne ou un refus n’est plus affiché comme une liste vide. Remplacer un
+  secret existant demande une confirmation.
+- Une réponse tardive ne modifie plus l’écran ni le formulaire ouvert depuis.
+- La permission de chemin `delete`, que le serveur refusait, n’est plus proposée.
+
+### Ne jamais perdre un coffre
+
+- Un premier démarrage est refusé si des clés existent déjà sur le stockage ou
+  si leur présence est incertaine. Il les écrasait.
+- Si les clés n’ont pas pu être sauvegardées, le coffre ne s’ouvre pas. Il
+  acceptait des secrets perdus au premier redémarrage.
+- La migration des clés d’une v0.1 ne remplace jamais des clés déjà déposées.
+- Un « 404 » d’un intermédiaire réseau n’est plus pris pour une absence de
+  sauvegarde.
+- La sauvegarde distante n’est jamais remplacée par un état lu pendant une
+  modification. Son âge figure dans `system_health` (`backup`).
+- Un coffre volumineux et actif reste sauvegardé : seuls les fichiers modifiés
+  pendant la lecture sont relus. Mesuré à 3 000 secrets et 4 écritures par
+  seconde. À 20 écritures par seconde, la plupart des essais sont reportés au
+  cycle suivant ; après 15 minutes sans sauvegarde confirmée, une copie
+  incertaine est gardée à part.
+
+### Isolation des coffres
+
+- Un coffre absent n’est plus accessible à tous. Un tiers pouvait préparer
+  l’autorité SSH d’un nom libre, dont le futur propriétaire héritait.
+- Une autorité SSH dont le coffre n’existe pas ne signe plus.
+- `vault_update` pendant une panne n’attribue plus le coffre à son auteur.
+- `vault_delete` ne peut plus atteindre l’autorité PKI racine.
+- Un rôle PKI contenant `../` ne permet plus de savoir si un secret existe.
+- Un coffre utilisé par une opération en cours ne peut pas être supprimé puis
+  recréé par un autre.
+
+### Révocation et durée des accès
+
+- Un certificat émis avant une rotation de l’autorité intermédiaire puis révoqué
+  figure enfin dans `/pki/ca/crl.pem`. Le fichier contient une liste par autorité,
+  la courante d’abord.
+- `crl_updated` est vérifié dans la liste publiée. Il valait toujours `true`.
+- `keep_old_issuer=False` retire l’émission à l’ancienne autorité sans la
+  supprimer : elle seule peut signer la révocation de ses certificats.
+- La durée d’un rôle SSH est une limite. Un rôle de 30 min délivrait un
+  certificat de 29 jours à qui le demandait. Nouveau paramètre `max_ttl` (MCP, API,
+  CLI, console) pour autoriser davantage.
+
+### Entrées et audit
+
+- Un en-tête `Authorization` non ASCII donne un 401, plus une erreur 500.
+- API admin : corps illisible ou champ du mauvais type en 400, corps trop gros
+  en 413. Un JSON tronqué lançait une rotation de l’autorité PKI.
+- API admin : `null` est refusé (400) pour un champ texte, sauf à l’émission PKI.
+  `allowed_users: null` ouvrait le rôle SSH à tous les utilisateurs.
+- Chaque action REST est journalisée (#225), même si le client coupe avant la
+  réponse. `pki_sign_csr` journalise le numéro de série et le refus de policy
+  (#231).
+- Les refus anonymes sont regroupés par motif et par minute.
+- Un chemin d’URL ne peut plus forger de lignes dans le journal d’accès (#80).
+- Façade ACME publique : corps limité à 64 Kio, méthodes fermées.
+
+### Performance
+
+- Les générations de clés SSH et PKI ne bloquent plus les autres requêtes.
+- Un OpenBao figé bloque une requête 10 s au plus, contre 30.
+- L’inventaire des certificats est borné à 1000 lignes par page, aussi par MCP,
+  et ne bloque plus les autres requêtes.
+- La sauvegarde ne relit rien si rien n’a changé.
+- Au démarrage, seule la fin du journal d’audit est lue.
+
+### À vérifier avant la mise à jour
+
+- **Un bucket S3 par instance.** Une nouvelle instance refuse de démarrer sur le
+  bucket d’une autre. `.env.example` conseillait l’inverse.
+- Nouvelle variable `S3_CONDITIONAL_WRITES` (`true` par défaut), utile au seul
+  premier démarrage. `false` si le stockage ne prend pas en charge
+  `If-None-Match`.
+- **Durée SSH** : demander plus que la durée du rôle est refusé
+  (`ttl_exceeds_role_max`), rôles existants compris. Pour l’autoriser, relancer
+  `ssh_ca_setup` avec `max_ttl`. L’ancienne CLI demande toujours 30 min : la mettre
+  à jour pour les rôles plus courts.
+- **Listes de révocation** : un service qui ne lit que le premier bloc de
+  `/pki/ca/crl.pem` doit lire tous les blocs pour voir les anciennes autorités.
+- La révocation d’un certificat dont l’autorité a déjà été supprimée par
+  `pki rotate --no-keep-old` n’est pas publiée (`crl_updated: false`). OpenBao
+  conserve la clé : réimporter le certificat de l’autorité, présent dans la chaîne
+  des certificats émis, puis révoquer de nouveau. Voir `TECHNICAL.md`.
+- `ssh_ca_setup` exige que le coffre existe. Les noms de coffre commençant par
+  `ssh-ca-` sont refusés à la création ; ceux qui existent restent utilisables.
+- `vault_create` et `vault_delete` peuvent rendre une erreur là où ils
+  annonçaient un succès partiel (`vault_busy`, `orphan_ssh_ca`,
+  `backend_unavailable`).
+- Le journal d’audit local tourne : 50 Mio par fichier, cinq archives. Exportez-le
+  si une durée de conservation est exigée.
+
 ## [0.30.0] — 2026-12-08
 
 ### PKI : certificats client et pair pour le TLS mutuel (#229)

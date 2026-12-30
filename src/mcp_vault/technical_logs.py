@@ -76,6 +76,14 @@ class TechnicalLogHandler(logging.Handler):
     def emit(self, record):
         if not record.name.startswith(("mcp_vault.", "mcp-vault")):
             return
+        # Un disque plein ou un segment refusé ne doit pas interrompre l'opération
+        # métier qui journalise (v0.31.0) : erreur signalée sur stderr, comme tout Handler.
+        try:
+            self._write(record)
+        except Exception:
+            self.handleError(record)
+
+    def _write(self, record):
         now = self.clock()
         if now.utcoffset() is None:
             raise ValueError("UTC technical log clock required")

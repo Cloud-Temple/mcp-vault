@@ -16,7 +16,7 @@ from ..vault_ids import is_valid_vault_id
 current_token_info: ContextVar[Optional[dict]] = ContextVar("current_token_info", default=None)
 
 
-def check_access(resource_id: str) -> Optional[dict]:
+def check_access(resource_id: str, *, creating: bool = False) -> Optional[dict]:
     """
     Vérifie que le token courant a accès à la ressource (vault).
 
@@ -30,6 +30,8 @@ def check_access(resource_id: str) -> Optional[dict]:
 
     Args:
         resource_id: ID du vault à vérifier
+        creating: réservé à la création d'un coffre. Seul cas où un coffre ABSENT est
+            accessible à un token sans périmètre explicite.
 
     Returns:
         None si OK, dict {"status": "error", ...} si refusé
@@ -121,7 +123,7 @@ def check_access(resource_id: str) -> Optional[dict]:
             "message": f"Accès refusé à '{resource_id}' (identité incomplète)",
         }
     from ..vault.spaces import check_vault_owner
-    if not check_vault_owner(resource_id, client_name):
+    if not check_vault_owner(resource_id, client_name, creating=creating):
         return {
             "status": "error",
             "error_type": "access_denied",
@@ -326,12 +328,18 @@ def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
     if write_err:
         return write_err
 
+    def refuse():
+        from ..audit import log_audit
+        log_audit(PKI_SIGN_TOOL, "denied", detail=f"usage={usage} : policy ne nommant pas {PKI_SIGN_TOOL}",
+                  client_name=token_info.get("client_name", "?"))
+        return denied
+
     denied = {"status": "error", "error_type": "permission_denied",
               "message": f"`{PKI_SIGN_TOOL}` exige une policy qui le nomme explicitement "
                          "dans allowed_tools (ni liste vide, ni joker)"}
     policy_id = token_info.get("policy_id", "")
     if not isinstance(policy_id, str) or not policy_id:
-        return denied
+        return refuse()
     from .policies import get_policy_store, PolicyStoreUnavailable
     store = get_policy_store()
     if not store:
@@ -346,7 +354,7 @@ def check_pki_sign_permission(usage: str = "server") -> Optional[dict]:
                 "policy_id": policy_id}
     allowed = policy.get("allowed_tools") if isinstance(policy, dict) else None
     if not isinstance(allowed, list) or PKI_SIGN_TOOL not in allowed:
-        return denied
+        return refuse()
     if usage == "server":
         return None
 

@@ -157,7 +157,7 @@ async def system_health() -> dict:
         return wrap_err
 
     from .openbao.lifecycle import get_vault_status
-    from .s3_sync import check_s3_connectivity
+    from .s3_sync import check_s3_connectivity, get_backup_status
 
     openbao_ok, openbao_detail = await get_vault_status()
     s3_ok, s3_detail = await check_s3_connectivity()
@@ -179,6 +179,7 @@ async def system_health() -> dict:
             "openbao": {"status": "ok" if openbao_ok else "error", "detail": openbao_detail},
             "s3": {"status": "ok" if s3_ok else "error", "detail": s3_detail},
         },
+        "backup": get_backup_status(),
         "stores": magasins,
         **({"stores_stale": perimes} if perimes else {}),
     }
@@ -237,7 +238,7 @@ async def vault_create(vault_id: str, description: str = "") -> dict:
     policy_err = check_policy("vault_create")
     if policy_err:
         return policy_err
-    access_err = check_access(vault_id)
+    access_err = check_access(vault_id, creating=True)
     if access_err:
         return access_err
     write_err = check_write_permission()
@@ -1387,7 +1388,8 @@ async def policy_delete(policy_id: str, confirm: bool = False) -> dict:
 @audited_call
 @request_target(ssh=True, creating=False)
 async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
-                       default_user: str = "ubuntu", ttl: str = "30m") -> dict:
+                       default_user: str = "ubuntu", ttl: str = "30m",
+                       max_ttl: str = "") -> dict:
     """
     Configure un rôle SSH CA dans un vault.
 
@@ -1397,6 +1399,7 @@ async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
         allowed_users: Utilisateurs autorisés (virgules, * = tous)
         default_user: Utilisateur par défaut
         ttl: Durée de validité des certificats (ex: "30m", "1h")
+        max_ttl: Durée maximale qu'une signature peut demander (défaut : égale à ttl)
     """
     from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.ssh_ca import setup_ssh_ca_generic
@@ -1414,14 +1417,14 @@ async def ssh_ca_setup(vault_id: str, role_name: str, allowed_users: str = "*",
     if vault_err:
         return vault_err
 
-    return _r("ssh_ca_setup", await setup_ssh_ca_generic(vault_id, role_name, allowed_users, default_user, ttl), vault_id, role_name)
+    return _r("ssh_ca_setup", await setup_ssh_ca_generic(vault_id, role_name, allowed_users, default_user, ttl, max_ttl), vault_id, role_name)
 
 
 @mcp.tool()
 @audited_call
 @request_target(ssh=True, creating=False)
 async def ssh_sign_key(vault_id: str, role_name: str, public_key: str,
-                       ttl: str = "30m") -> dict:
+                       ttl: str = "") -> dict:
     """
     Signe une clé publique SSH avec la CA du vault.
 
@@ -1429,7 +1432,7 @@ async def ssh_sign_key(vault_id: str, role_name: str, public_key: str,
         vault_id: Vault cible
         role_name: Rôle SSH à utiliser
         public_key: Contenu de la clé publique SSH
-        ttl: Durée de validité du certificat
+        ttl: Durée de validité, dans la limite du rôle (défaut : 30m, ou moins si le rôle l'impose)
     """
     from .auth.context import check_access, check_path_policy, check_write_permission, check_policy
     from .vault.ssh_ca import sign_ssh_key_generic
@@ -1787,7 +1790,8 @@ async def pki_sign_csr(csr: str,
     # Audit : ni le certificat ni la chaîne — seulement l'usage, le nom et le serial.
     audit_result = {k: v for k, v in result.items() if k not in ("certificate", "ca_chain")}
     _r("pki_sign_csr", audit_result,
-       detail=f"usage={usage} dns={str(result.get('dns_name', ''))[:64]}")
+       detail=f"usage={usage} dns={str(result.get('dns_name', ''))[:64]} "
+              f"serial={str(result.get('serial_number', ''))[:64]}")
     return result
 
 
@@ -1800,10 +1804,10 @@ async def pki_ca_rotate_intermediate(keep_old_issuer: bool = True,
     Rotation sans coupure de la CA intermédiaire.
 
     Génère un nouveau CSR, signe avec la CA racine, importe comme nouvel issuer.
-    L'ancien issuer reste valide si keep_old_issuer=True (certs existants honorés).
 
     Args:
-        keep_old_issuer: Conserver l'ancien issuer pour valider les certs existants.
+        keep_old_issuer: False = l'ancien issuer n'émet plus. Dans les deux cas il est
+            conservé pour publier la révocation des certificats qu'il a émis.
         overlap_ttl: Durée de chevauchement documentée (non appliquée automatiquement).
         int_ttl: Durée du nouvel intermédiaire (ex: 8760h = 1 an) ; règle aussi
             le plafond du mount intermédiaire. Omis : plafond actuel conservé.
@@ -1958,10 +1962,14 @@ async def audit_log(limit: int = 50, client: str = "", vault_id: str = "",
     if not store:
         return {"status": "error", "message": "Audit Store non initialisé"}
 
-    entries = store.get_entries(
-        limit=limit, client=client, vault_id=vault_id,
-        tool=tool, category=category, status=status, since=since,
-    )
+    try:
+        entries = store.get_entries(
+            limit=limit, client=client, vault_id=vault_id,
+            tool=tool, category=category, status=status, since=since,
+        )
+    except ValueError:
+        return {"status": "error", "error_type": "invalid_input",
+                "message": "`since` doit être une date ISO 8601"}
     stats = store.get_stats()
 
     return {

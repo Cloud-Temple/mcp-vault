@@ -773,6 +773,7 @@ class TestOperatorAccessAuthorization:
         assert result["principal"] == "ctadmin"
         assert result["fingerprint"] == FINGERPRINT
         kwargs = signer.await_args.kwargs
+        assert kwargs["limit_to_role"] is False, "la durée de ce parcours vient du profil, pas du rôle"
         assert kwargs["vault_id"] == "agentic-platform"
         assert kwargs["role_name"] == "bastion-operator"
         assert kwargs["public_key"] == " ".join(PUBLIC_KEY.split()[:2])
@@ -883,6 +884,8 @@ class TestOpenBaoSSHSignParameters:
         from mcp_vault.vault.ssh_ca import sign_ssh_key
 
         client = MagicMock()
+        client.sys.list_mounted_secrets_engines.return_value = {
+            "data": {"agentic-platform/": {"type": "kv"}}}
         client.write.return_value = {
             "data": {"signed_key": "ssh-cert", "serial_number": "42"}
         }
@@ -895,6 +898,7 @@ class TestOpenBaoSSHSignParameters:
                 key_id="operator:identity:profile:nonce",
                 valid_principals="ctadmin",
                 critical_options={"verify-required": ""},
+                limit_to_role=False,
             ))
 
         assert result["status"] == "ok"
@@ -1315,10 +1319,13 @@ class TestSshCaDoesNotLeakBackendDiagnostics:
         from mcp_vault.vault.ssh_ca import sign_ssh_key
 
         client = MagicMock()
+        client.sys.list_mounted_secrets_engines.return_value = {
+            "data": {"agentic-platform/": {"type": "kv"}}}
         client.write.side_effect = RuntimeError("root_token=s.SENSITIVE1234 at 10.0.0.5")
         with patch("mcp_vault.vault.ssh_ca.get_hvac_client", return_value=client):
             result = _run(sign_ssh_key("agentic-platform", "bastion-operator", PUBLIC_KEY, "900s"))
 
+        client.write.assert_called_once()
         assert result["status"] == "error"
         assert result["message"] == "Erreur backend OpenBao"
         assert "SENSITIVE" not in result["message"]
@@ -1327,6 +1334,8 @@ class TestSshCaDoesNotLeakBackendDiagnostics:
         from mcp_vault.vault.ssh_ca import setup_ssh_ca
 
         client = MagicMock()
+        client.sys.list_mounted_secrets_engines.return_value = {
+            "data": {"agentic-platform/": {"type": "kv"}}}
         client.sys.enable_secrets_engine.side_effect = RuntimeError(
             "root_token=s.SENSITIVE1234 at 10.0.0.5"
         )

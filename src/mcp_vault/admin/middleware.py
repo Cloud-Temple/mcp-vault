@@ -7,9 +7,25 @@ AVANT l'auth MCP (l'admin gère sa propre auth Bearer ; l'autorisation dépend
 ensuite de la route : lecture, `write` ou `admin`).
 """
 
+import hashlib
 import json
 import mimetypes
 from pathlib import Path
+
+# Posés par l'application ET par le WAF (waf/Caddyfile, même CSP) : la console
+# reste protégée si l'image est exposée derrière une autre façade. Aucun
+# 'unsafe-inline' : la page ne contient ni code ni style en ligne, contrat
+# vérifié par tests/js/console_socle_contract.test.js.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+_SECURITY_HEADERS = [
+    (b"content-security-policy", CONTENT_SECURITY_POLICY.encode()),
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+]
 
 
 class AdminMiddleware:
@@ -26,7 +42,8 @@ class AdminMiddleware:
     def __init__(self, app, mcp_instance=None):
         self.app = app
         self.mcp = mcp_instance
-        self.static_dir = Path(__file__).parent.parent / "static"
+        self.static_dir = (Path(__file__).parent.parent / "static").resolve()
+        self._files = {}  # chemin → (mtime_ns, taille, contenu, ETag)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -41,7 +58,8 @@ class AdminMiddleware:
 
         # --- SPA HTML ---
         if path in ("/admin", "/admin/"):
-            return await self._serve_file(send, "admin.html", "text/html")
+            return await self._serve_file(scope, send, self.static_dir / "admin.html",
+                                          "text/html; charset=utf-8")
 
         # --- Fichiers statiques (sécurisé contre LFI/path traversal) ---
         if path.startswith("/admin/static/"):
@@ -50,10 +68,13 @@ class AdminMiddleware:
             if ".." in rel or rel.startswith("/") or not rel:
                 return await self._error(send, 403, "Forbidden")
             # Résoudre le chemin et vérifier qu'il reste dans static_dir
-            resolved = (self.static_dir / rel).resolve()
-            if not str(resolved).startswith(str(self.static_dir.resolve())):
+            try:
+                resolved = (self.static_dir / rel).resolve()
+            except (OSError, ValueError):
+                return await self._error(send, 404, "Not found")
+            if not resolved.is_relative_to(self.static_dir):
                 return await self._error(send, 403, "Forbidden")
-            return await self._serve_file(send, rel)
+            return await self._serve_file(scope, send, resolved)
 
         # --- API REST admin ---
         if path.startswith("/admin/api/"):
@@ -63,34 +84,53 @@ class AdminMiddleware:
         # --- Tout le reste → middleware suivant ---
         return await self.app(scope, receive, send)
 
-    async def _serve_file(self, send, filename, content_type=None):
-        """Sert un fichier statique depuis le répertoire static/."""
-        filepath = self.static_dir / filename
-        if not filepath.exists():
-            return await self._error(send, 404, f"Not found: {filename}")
-
-        if content_type is None:
-            content_type = mimetypes.guess_type(str(filepath))[0] or "application/octet-stream"
-
+    def _load(self, filepath):
+        """Contenu et ETag d'un fichier, relus seulement s'il a changé sur disque."""
+        stat = filepath.stat()
+        cached = self._files.get(filepath)
+        if cached and cached[:2] == (stat.st_mtime_ns, stat.st_size):
+            return cached[2:]
         body = filepath.read_bytes()
+        etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'.encode()
+        self._files[filepath] = (stat.st_mtime_ns, stat.st_size, body, etag)
+        return body, etag
+
+    async def _serve_file(self, scope, send, filepath, content_type=None):
+        """Sert un fichier de static/. `no-cache` + ETag : le navigateur revalide
+        à chaque visite et ne retélécharge que ce qui a changé."""
+        try:
+            found = filepath.is_file()
+        except (OSError, ValueError):  # nom trop long, octet nul
+            found = False
+        if not found:
+            return await self._error(send, 404, "Not found")
+        if content_type is None:
+            content_type = mimetypes.guess_type(filepath.name)[0] or "application/octet-stream"
+        body, etag = self._load(filepath)
+        headers = [(b"cache-control", b"no-cache"), (b"etag", etag), *_SECURITY_HEADERS]
+        known = b",".join(v for k, v in scope.get("headers", []) if k == b"if-none-match")
+        # Le WAF compresse : il peut affaiblir l'ETag (W/) sans changer le contenu.
+        if etag in [tag.strip().removeprefix(b"W/") for tag in known.split(b",")]:
+            await send({"type": "http.response.start", "status": 304, "headers": headers})
+            return await send({"type": "http.response.body", "body": b""})
         await send({
             "type": "http.response.start",
             "status": 200,
             "headers": [
                 (b"content-type", content_type.encode()),
                 (b"content-length", str(len(body)).encode()),
-                (b"cache-control", b"no-cache"),
+                *headers,
             ],
         })
         await send({"type": "http.response.body", "body": body})
 
     async def _cors_response(self, send):
-        """Répond aux preflight CORS OPTIONS."""
+        """Répond aux preflight OPTIONS SANS autoriser d'origine tierce : la console
+        est servie par le même hôte (même règle que waf/Caddyfile)."""
         await send({
             "type": "http.response.start",
             "status": 204,
             "headers": [
-                (b"access-control-allow-origin", b"*"),
                 (b"access-control-allow-methods", b"GET, POST, PUT, DELETE, OPTIONS"),
                 (b"access-control-allow-headers", b"Authorization, Content-Type"),
                 (b"access-control-max-age", b"3600"),

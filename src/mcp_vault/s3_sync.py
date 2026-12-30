@@ -19,20 +19,11 @@ Le sync PÉRIODIQUE n'effectue désormais un PUT que si l'état source a changé
 depuis le dernier upload réussi. Points clés de sûreté :
 
 - L'empreinte de l'état est calculée **dans la même passe** que la construction de
-  l'archive (`_snapshot_and_archive`) : pour un fichier régulier, contenu ET
-  métadonnées archivés viennent du MÊME descripteur ouvert (`open()` + `fstat(fd)`
-  + `read()`), jamais d'un second stat par CHEMIN séparé. Ferme la divergence
-  trouvée en revue de diff (round 1) : la version précédente combinait un `lstat()`,
-  un `tar.gettarinfo(chemin)` et un `read_bytes()` — trois observations séparées du
-  même chemin — si l'entité changeait de type entre elles (ex. remplacée par un
-  symlink), l'archive et l'empreinte pouvaient diverger. Résidu assumé, non
-  exploitable avec l'usage réel du file backend OpenBao (qui ne remplace jamais un
-  fichier par un symlink en cours de fonctionnement) : la décision de branchement
-  (fichier/répertoire/symlink) repose sur UN SEUL `lstat()` initial ; un changement
-  de type dans l'intervalle minuscule entre ce `lstat()` et l'`open()` qui suit
-  peut affecter l'étiquette de type archivée, mais jamais faire diverger le
-  contenu réellement archivé de celui réellement empreint (les deux viennent
-  toujours du même `open()`+`read()`).
+  l'archive (`_archive`), depuis les mêmes contenus en mémoire. Pour un fichier
+  régulier, contenu ET métadonnées viennent du MÊME descripteur ouvert
+  (`_read_changed`), jamais d'un second stat par CHEMIN séparé. Un changement de
+  type ou de contenu pendant la lecture est vu par le parcours suivant
+  (`_stable_snapshot`), qui fait relire l'entrée.
 - L'empreinte NE porte JAMAIS sur le tar.gz généré (ses métadonnées gzip/mtime
   varient sans changement métier) — elle porte sur le contenu logique : chemins
   relatifs triés, contenu des fichiers, type (fichier/répertoire/symlink), détection
@@ -81,7 +72,7 @@ from typing import Any, Optional
 
 from .async_offload import run_blocking
 from .config import get_settings
-from .s3_client import get_s3_data_client, get_s3_meta_client
+from .s3_client import get_s3_data_client, get_s3_meta_client, objet_absent
 
 logger = logging.getLogger("mcp-vault.s3-sync")
 
@@ -136,7 +127,7 @@ _last_sync_time: float = 0
 # `(connect 5 + read 30) × 2 tentatives` = 70 s − marge seal/arrêt ≈ 10 s → 30 s.
 #
 # Cette soustraction ne MAJORE pas le chemin critique réel : quatre composantes
-# de l'arrêt n'ont aucune borne (`_snapshot_and_archive` — parcours disque et
+# de l'arrêt n'ont aucune borne (`_stable_snapshot` — parcours disque et
 # compression ; `seal_vault()` — appel hvac synchrone sans timeout ;
 # `stop_openbao()` — `kill()` suivi d'un `wait()` non borné ; et l'acquisition
 # du verrou d'upload quand un upload PKI le détient). Le backoff botocore avec
@@ -180,6 +171,20 @@ _last_uploaded_fingerprint: Optional[str] = None
 # malgré l'exception locale). Interdit tout skip jusqu'au prochain PUT confirmé.
 _s3_state_uncertain: bool = False
 
+# Signature légère des données du dernier envoi confirmé (v0.31.0) : inchangée, elle
+# évite de relire et compresser tout le stockage à chaque cycle.
+_last_signature: Optional[tuple] = None
+
+# Début de la période sans sauvegarde confirmée, quand les données changent pendant
+# chaque lecture ; None si la dernière sauvegarde est confirmée.
+_unconfirmed_since: Optional[float] = None
+
+# Durée accordée pour constater un état stable sous écritures ; au moins
+# `_SNAPSHOT_MIN_PASSES` passages quand un seul dépasse déjà cette durée.
+_SNAPSHOT_BUDGET = 5.0  # secondes
+_SNAPSHOT_MIN_PASSES = 3
+_UNCERTAIN_COPY_AFTER = 15 * 60  # secondes
+
 
 class RestoreResult(str, Enum):
     """Résultat à 3 états de `download_from_s3` — jamais confondre échec et absence."""
@@ -205,7 +210,9 @@ def _reset_sync_state_for_tests() -> None:
     dans `s3_client.py`).
     """
     global _last_uploaded_fingerprint, _s3_state_uncertain, _last_sync_time
-    global _sync_closed
+    global _sync_closed, _last_signature, _unconfirmed_since
+    _last_signature = None
+    _unconfirmed_since = None
     _last_uploaded_fingerprint = None
     _s3_state_uncertain = False
     _last_sync_time = 0
@@ -218,24 +225,16 @@ def _reset_sync_state_for_tests() -> None:
 
 def _is_confirmed_absent(exc: Exception) -> bool:
     """
-    Vérifie que S3 a EXPLICITEMENT répondu "objet absent" (404/NoSuchKey), par
-    opposition à une erreur ambiguë (réseau, timeout, permission, backend). Seule
-    une absence CONFIRMÉE autorise à traiter un échec de download comme une
-    première exécution légitime — cf. `RestoreResult.CONFIRMED_ABSENT`.
+    S3 a-t-il EXPLICITEMENT répondu « objet absent » ? Seule cette certitude
+    autorise à traiter un échec de téléchargement comme une première exécution
+    (cf. `RestoreResult.CONFIRMED_ABSENT`).
+
+    Règle unique du dépôt (`s3_client.objet_absent`) : code `NoSuchKey`, rien
+    d'autre. Jusqu'à la v0.30.0, un simple « 404 » suffisait : un proxy ou un
+    répartiteur répondant 404 faisait démarrer un coffre vide, qui remplaçait
+    ensuite la sauvegarde valide.
     """
-    response = getattr(exc, "response", None)
-    error_code = None
-    if isinstance(response, dict):
-        error = response.get("Error")
-        if isinstance(error, dict):
-            error_code = error.get("Code")
-    if error_code is not None:
-        return error_code in ("NoSuchKey", "404", "NotFound")
-    # Fallback pour les exceptions sans `.response` structuré (ex. exceptions
-    # spécifiques boto3 comme `s3.exceptions.NoSuchKey`, ou stubs de test) :
-    # correspondance EXACTE sur le nom de la classe, jamais sur le message complet
-    # (qui peut contenir bucket/clé — pas de dépendance à du texte non structuré).
-    return type(exc).__name__ == "NoSuchKey"
+    return objet_absent(exc)
 
 
 # =============================================================================
@@ -269,7 +268,7 @@ def _clear_data_dir_leftovers(data_dir: Path, *, include_staging: bool = False) 
     Toute exception se propage : l'appelant doit alors traiter l'opération
     comme un échec (marqueur laissé en place, fail-closed).
     """
-    skip_names = {_RESTORE_MARKER_FILENAME}
+    skip_names = {_RESTORE_MARKER_FILENAME, "lost+found"}  # lost+found : ext4, appartient à root
     if not include_staging:
         skip_names.add(_RESTORE_STAGING_DIRNAME)
     for leftover in data_dir.iterdir():
@@ -429,99 +428,148 @@ def _download_from_s3_blocking() -> RestoreResult:
 # Empreinte + archive (calcul unifié — cf. docstring module)
 # =============================================================================
 
-def _snapshot_and_archive(data_dir: Path) -> tuple[bytes, str]:
-    """
-    Parcourt `data_dir` de façon déterministe et construit, EN UNE SEULE PASSE,
-    l'archive tar.gz ET l'empreinte de l'état RÉELLEMENT archivé.
+class UnstableSnapshot(Exception):
+    """Les données ont changé pendant chacun des essais ; `archive` est incertaine."""
 
-    Pour chaque fichier régulier, contenu ET métadonnées archivés viennent du
-    MÊME descripteur ouvert (`open()` + `fstat(fd)` + `read()`), jamais d'un
-    second stat par CHEMIN séparé après lecture — élimine la divergence trouvée
-    en revue de diff (round 1) entre archive et empreinte quand l'entité change
-    de type entre deux observations distinctes du même chemin. Résidu assumé :
-    la décision de branchement (fichier/répertoire/symlink) repose sur un seul
-    `lstat()` initial ; un changement de type dans l'intervalle minuscule entre
-    ce `lstat()` et l'`open()` qui suit peut affecter l'étiquette de type
-    archivée, mais ne fait jamais diverger le contenu réellement archivé de
-    celui réellement empreint (les deux viennent toujours du même `open()`+
-    `read()`). Non exploitable avec l'usage réel du file backend OpenBao.
+    def __init__(self, archive: Optional[bytes]):
+        super().__init__("données modifiées pendant la sauvegarde")
+        self.archive = archive
+
+
+def _scan(data_dir: Path) -> dict[str, os.stat_result]:
+    """Entrées à sauvegarder (chemin relatif → `lstat`), sans lire les contenus.
+
+    Une entrée supprimée pendant le parcours lève `FileNotFoundError` : état instable.
+    Un dossier illisible lève aussi : jamais d'archive silencieusement incomplète.
+
+    Exclusion défensive du staging ET du marqueur de restauration : ne devraient
+    jamais coexister avec un appel normal (download_from_s3 les retire dans tous ses
+    chemins de sortie), mais un crash EXACTEMENT pendant la promotion pourrait en
+    laisser un résidu. `lost+found` appartient au système de fichiers, pas à OpenBao.
+    """
+    found: dict[str, os.stat_result] = {}
+    pending = [""]
+    while pending:
+        prefix = pending.pop()
+        with os.scandir(os.path.join(data_dir, prefix)) as entries:
+            for entry in entries:
+                if entry.name in (_RESTORE_STAGING_DIRNAME, "lost+found", _RESTORE_MARKER_FILENAME):
+                    continue
+                rel = prefix + entry.name
+                st = os.lstat(entry.path)
+                found[rel] = st
+                if stat.S_ISDIR(st.st_mode):
+                    pending.append(rel + "/")
+    return found
+
+
+def _state(st: os.stat_result) -> tuple:
+    return (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+def _signature(found: dict[str, os.stat_result]) -> tuple:
+    """État léger du stockage : chemin, type, taille, dates et inode de chaque entrée."""
+    return tuple(sorted((rel, *_state(st)) for rel, st in found.items()))
+
+
+def _read_changed(data_dir: Path, found: dict[str, os.stat_result], contents: dict) -> None:
+    """Met `contents` au niveau de `found` en ne lisant que ce qui a changé.
+
+    `contents` : chemin → (état constaté, métadonnées, contenu). Contenu ET métadonnées
+    d'un fichier viennent du MÊME descripteur ouvert, jamais d'un second stat par chemin.
+    """
+    for rel in contents.keys() - found.keys():
+        del contents[rel]
+    for rel, st in found.items():
+        if rel in contents and contents[rel][0] == _state(st):
+            continue
+        contents.pop(rel, None)
+        path = data_dir / rel
+        if stat.S_ISREG(st.st_mode):
+            with path.open("rb") as fh:
+                contents[rel] = (_state(st), os.fstat(fh.fileno()), fh.read())
+        elif stat.S_ISLNK(st.st_mode):
+            contents[rel] = (_state(st), st, os.readlink(path))
+        elif stat.S_ISDIR(st.st_mode):
+            contents[rel] = (_state(st), st, None)
+        # device/fifo/socket : hors périmètre du file backend OpenBao, ignoré de
+        # l'archive ET de l'empreinte.
+
+
+def _stable_snapshot(data_dir: Path, last_signature: Optional[tuple]):
+    """Archive d'un état que le stockage a réellement eu (v0.31.0).
+
+    OpenBao écrit pendant la sauvegarde : des fichiers lus à des instants différents
+    peuvent former un état qui n'a jamais existé. Deux parcours consécutifs identiques
+    prouvent que rien n'a bougé entre la fin du premier et le début du second ; les
+    contenus lus correspondent alors à cet instant.
+
+    Chaque passage ne relit que les fichiers modifiés depuis le précédent : la fenêtre
+    sans écriture nécessaire est celle des parcours, pas celle de la lecture complète.
+    Sinon, un stockage volumineux et actif ne serait jamais sauvegardé.
+
+    Returns:
+        (archive, empreinte, signature), ou None si rien n'a changé depuis
+        `last_signature` (aucun contenu n'est alors relu).
+    """
+    contents: dict = {}
+    before = None
+    deadline = time.monotonic() + _SNAPSHOT_BUDGET
+    passes = 0
+    while passes < _SNAPSHOT_MIN_PASSES or time.monotonic() < deadline:
+        passes += 1
+        try:
+            if before is None:
+                before = _scan(data_dir)
+                if last_signature is not None and _signature(before) == last_signature:
+                    return None
+            _read_changed(data_dir, before, contents)
+            after = _scan(data_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            before = None
+            time.sleep(0.02)
+            continue
+        signature = _signature(before)
+        if _signature(after) == signature:
+            return (*_archive(contents), signature)
+        before = after
+    raise UnstableSnapshot(_archive(contents)[0] if contents else None)
+
+
+def _archive(contents: dict) -> tuple[bytes, str]:
+    """
+    Construit, EN UNE SEULE PASSE et depuis les contenus déjà lus, l'archive tar.gz
+    ET l'empreinte de l'état RÉELLEMENT archivé : elles ne peuvent pas diverger.
 
     Couverture de l'empreinte : fichiers réguliers (contenu haché), répertoires et
-    symlinks (type + cible), énumérés dans l'ordre trié des chemins relatifs
-    (déterministe, indépendant de l'ordre retourné par le filesystem). mtime et
-    permissions sont exclus du HASH (bruit sans signification métier — c'est
-    précisément la source du problème à éliminer) mais restent préservés dans
-    l'archive elle-même via `tarfile` (fidélité de restauration inchangée).
-
-    Toute erreur pendant le parcours (ex. fichier supprimé entre le listing et la
-    lecture — même fenêtre de course que l'implémentation historique, qui itérait
-    puis lisait chaque fichier séparément) se propage : l'appelant doit alors
-    traiter CE cycle comme un échec plutôt que d'utiliser un résultat partiel —
-    aucun skip ne doit jamais être décidé sur une empreinte incomplète.
+    symlinks (type + cible), dans l'ordre trié des chemins relatifs. mtime et
+    permissions sont exclus du HASH (bruit sans signification métier) mais restent
+    préservés dans l'archive (fidélité de restauration).
 
     Returns:
         (archive_bytes, fingerprint_hex)
     """
-    entries = sorted(
-        (
-            p for p in data_dir.rglob("*")
-            # Exclusion défensive du staging ET du marqueur de restauration : ne
-            # devraient jamais coexister avec un appel normal (download_from_s3
-            # les nettoie/retire dans tous ses chemins de sortie), mais un crash
-            # EXACTEMENT pendant la promotion pourrait en laisser un résidu — ni
-            # l'un ni l'autre ne doit jamais être traité comme une donnée
-            # OpenBao réelle.
-            if _RESTORE_STAGING_DIRNAME not in p.relative_to(data_dir).parts
-            and p.name != _RESTORE_MARKER_FILENAME
-        ),
-        key=lambda p: p.relative_to(data_dir).as_posix(),
-    )
-
     buf = io.BytesIO()
     hasher = hashlib.sha256()
 
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for path in entries:
-            rel = path.relative_to(data_dir).as_posix()
-            st = path.lstat()
-            mode = st.st_mode
-
-            if stat.S_ISLNK(mode):
-                target = os.readlink(path)
-                info = _make_tarinfo(rel, st, tarfile.SYMTYPE)
-                info.linkname = target
-                tar.addfile(info)
-                kind = b"L"
-                digest = hashlib.sha256(target.encode("utf-8", "surrogateescape")).digest()
-            elif stat.S_ISDIR(mode):
-                info = _make_tarinfo(rel, st, tarfile.DIRTYPE)
-                tar.addfile(info)
+        for rel, (_, st, content) in sorted(contents.items()):
+            if content is None:
+                tar.addfile(_make_tarinfo(rel, st, tarfile.DIRTYPE))
                 kind = b"D"
                 digest = b"\x00" * 32
-            elif stat.S_ISREG(mode):
-                # Ouvre le fichier UNE SEULE fois : le contenu ARCHIVÉ et les
-                # métadonnées du TarInfo viennent du MÊME descripteur ouvert
-                # (fstat sur le fd, jamais un re-stat par CHEMIN). Ferme la
-                # divergence trouvée en revue de diff : l'ancienne version
-                # appelait `tar.gettarinfo(str(path), ...)` — qui refait son
-                # propre stat du CHEMIN — PUIS `path.read_bytes()` — une
-                # TROISIÈME observation par chemin. Si l'entité changeait de
-                # type entre ces observations séparées (ex. remplacée par un
-                # symlink), l'archive et l'empreinte pouvaient être construites
-                # à partir d'états DIFFÉRENTS de la même entrée.
-                with path.open("rb") as fh:
-                    content = fh.read()
-                    fstat_result = os.fstat(fh.fileno())
-                info = _make_tarinfo(rel, fstat_result, tarfile.REGTYPE)
+            elif isinstance(content, str):
+                info = _make_tarinfo(rel, st, tarfile.SYMTYPE)
+                info.linkname = content
+                tar.addfile(info)
+                kind = b"L"
+                digest = hashlib.sha256(content.encode("utf-8", "surrogateescape")).digest()
+            else:
+                info = _make_tarinfo(rel, st, tarfile.REGTYPE)
                 info.size = len(content)
                 tar.addfile(info, io.BytesIO(content))
                 kind = b"F"
                 digest = hashlib.sha256(content).digest()
-            else:
-                # device/fifo/socket : hors périmètre du file backend OpenBao.
-                # Ignoré de l'archive ET de l'empreinte — comportement identique
-                # des deux côtés, ne peut pas causer de divergence.
-                continue
 
             rel_bytes = rel.encode("utf-8", "surrogateescape")
             # Longueur préfixée : anti-collision de concaténation (ex. "ab"+"c"
@@ -531,8 +579,7 @@ def _snapshot_and_archive(data_dir: Path) -> tuple[bytes, str]:
             hasher.update(kind)
             hasher.update(digest)
 
-    buf.seek(0)
-    return buf.read(), hasher.hexdigest()
+    return buf.getvalue(), hasher.hexdigest()
 
 
 def _make_tarinfo(rel: str, st: os.stat_result, tar_type: bytes) -> tarfile.TarInfo:
@@ -540,7 +587,7 @@ def _make_tarinfo(rel: str, st: os.stat_result, tar_type: bytes) -> tarfile.TarI
     Construit un `TarInfo` directement depuis un `stat_result` DÉJÀ obtenu —
     jamais via `tarfile.gettarinfo(chemin, ...)`, qui refait son propre
     stat/lstat DU CHEMIN (une source de divergence si l'entité change entre
-    temps — cf. `_snapshot_and_archive`). Pour un fichier régulier, `st` doit
+    temps — cf. `_read_changed`). Pour un fichier régulier, `st` doit
     venir d'un `os.fstat()` sur le DESCRIPTEUR déjà ouvert pour la lecture du
     contenu (pas un stat par chemin séparé) : garantit que métadonnées
     archivées et contenu haché proviennent de la même observation.
@@ -600,33 +647,83 @@ async def upload_to_s3(skip_if_unchanged: bool = False) -> bool:
         return await _upload_to_s3_locked(settings, data_dir, skip_if_unchanged)
 
 
-def _put_archive_blocking(settings, archive_bytes: bytes) -> None:
+def _put_archive_blocking(settings, archive_bytes: bytes, key: str = "") -> None:
     """PUT S3 de l'archive — bloquant, destiné à `run_blocking`."""
     s3 = get_s3_data_client()  # PUT = SigV2
     s3.put_object(
         Bucket=settings.s3_bucket_name,
-        Key=_s3_key(),
+        Key=key or _s3_key(),
         Body=archive_bytes,
         ContentType="application/gzip",
     )
+
+
+async def _keep_uncertain_copy(settings, archive: Optional[bytes]) -> None:
+    """Données modifiées pendant tous les essais : la sauvegarde confirmée reste intacte.
+
+    Si plus rien n'est confirmé depuis `_UNCERTAIN_COPY_AFTER`, l'archive incertaine
+    est gardée sous un objet DISTINCT, jamais lu par la restauration automatique.
+    """
+    global _unconfirmed_since
+    now = time.time()
+    if _unconfirmed_since is None:
+        _unconfirmed_since = _last_sync_time or now
+    if archive is None or now - _unconfirmed_since < _UNCERTAIN_COPY_AFTER:
+        logger.warning("⚠️ Sauvegarde reportée : données modifiées pendant la lecture")
+        return
+    key = _s3_key() + ".unconfirmed"
+    try:
+        await run_blocking(_put_archive_blocking, settings, archive, key)
+    except Exception as e:
+        logger.error(f"❌ Aucune sauvegarde confirmée, copie incertaine en échec ({type(e).__name__})")
+        return
+    logger.error("❌ Aucune sauvegarde confirmée depuis %d s ; copie INCERTAINE gardée à part (%s)",
+                 now - _unconfirmed_since, key)
+
+
+def get_backup_status() -> dict:
+    """Dernière fois où le contenu local et la sauvegarde S3 ont été constatés identiques."""
+    if not _last_sync_time:
+        return {"confirmed": False, "last_confirmed_at": None, "age_seconds": None}
+    from datetime import datetime, timezone
+    return {
+        "confirmed": not _s3_state_uncertain and _unconfirmed_since is None,
+        "last_confirmed_at": datetime.fromtimestamp(
+            _last_sync_time, timezone.utc).isoformat(timespec="seconds"),
+        "age_seconds": int(time.time() - _last_sync_time),
+    }
 
 
 async def _upload_to_s3_locked(settings, data_dir: Path,
                                skip_if_unchanged: bool) -> bool:
     """Corps d'`upload_to_s3`, exécuté sous le verrou de sérialisation."""
     global _last_sync_time, _last_uploaded_fingerprint, _s3_state_uncertain
+    global _last_signature, _unconfirmed_since
 
+    # Raccourci réservé à la boucle périodique : signature inchangée depuis le
+    # dernier envoi confirmé → ni lecture des contenus, ni compression.
+    known = _last_signature if skip_if_unchanged and not _s3_state_uncertain else None
     try:
         # Parcours disque + compression : bloquant et NON borné. Offloadé pour
         # la même raison que le réseau — une archive volumineuse gèle la boucle
         # sans qu'aucun appel S3 ne soit encore parti.
-        archive_bytes, fingerprint = await run_blocking(_snapshot_and_archive, data_dir)
+        snapshot = await run_blocking(_stable_snapshot, data_dir, known)
+    except UnstableSnapshot as e:
+        await _keep_uncertain_copy(settings, e.archive)
+        return False
     except Exception as e:
         # Échec de construction (ex. fichier disparu pendant le parcours) : même
         # profil de risque que l'implémentation historique (qui pouvait lever de
         # la même façon pendant tar.add()). Ce cycle échoue, le suivant retente.
         logger.error(f"❌ Erreur construction archive ({type(e).__name__})")
         return False
+
+    if snapshot is None:
+        logger.debug("⏭️ État inchangé depuis le dernier upload — sync ignorée")
+        _last_sync_time = time.time()
+        _unconfirmed_since = None
+        return True
+    archive_bytes, fingerprint, signature = snapshot
 
     can_skip = (
         skip_if_unchanged
@@ -635,6 +732,9 @@ async def _upload_to_s3_locked(settings, data_dir: Path,
     )
     if can_skip:
         logger.debug("⏭️ État inchangé depuis le dernier upload — sync ignorée")
+        _last_signature = signature
+        _last_sync_time = time.time()
+        _unconfirmed_since = None
         return True
 
     size_mb = len(archive_bytes) / (1024 * 1024)
@@ -654,10 +754,12 @@ async def _upload_to_s3_locked(settings, data_dir: Path,
 
     # PUT confirmé réussi : la référence devient l'empreinte du snapshot
     # RÉELLEMENT envoyé (construit dans la même passe que l'archive — jamais une
-    # empreinte lue séparément, cf. `_snapshot_and_archive`).
+    # empreinte lue séparément, cf. `_archive`).
     _last_uploaded_fingerprint = fingerprint
+    _last_signature = signature
     _s3_state_uncertain = False
     _last_sync_time = time.time()
+    _unconfirmed_since = None
     logger.info(f"✅ Données OpenBao sauvegardées sur S3 ({size_mb:.1f} MB)")
     return True
 

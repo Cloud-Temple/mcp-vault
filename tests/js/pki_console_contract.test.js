@@ -24,13 +24,15 @@ for (const id of ['page-pki', 'pkiSetupTitle', 'pkiSetupReplayNotice', 'pkiLabMo
 
 const overlays = [];
 function fakeOverlay() {
-    const ov = { className: '', innerHTML: '', created: {} };
+    const ov = { className: '', innerHTML: '', created: {}, dataset: {}, listeners: {}, shown: false };
+    ov.addEventListener = (type, fn) => { ov.listeners[type] = fn; };
+    ov.showModal = () => { ov.shown = true; };
     ov.querySelector = (sel) => ov.querySelectorAll(sel)[0];
     ov.querySelectorAll = (sel) => {
         const attr = sel.replace(/^\[|\]$/g, '');
         if (!ov.created[attr]) {
             const count = (ov.innerHTML.match(new RegExp(attr, 'g')) || []).length;
-            ov.created[attr] = Array.from({ length: count }, () => ({ value: '', textContent: '' }));
+            ov.created[attr] = Array.from({ length: count }, () => ({ value: '', textContent: '', addEventListener() {} }));
         }
         return ov.created[attr];
     };
@@ -42,10 +44,9 @@ global.document = {
     querySelector: () => ({ disabled: false, textContent: '' }),
     body: { appendChild: (ov) => overlays.push(ov) },
 };
-global.esc = (value) => String(value ?? '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');   // comme config.js : pas les guillemets
-global.fmtDate = () => '';
-global.isAdmin = () => true;
+// Le VRAI socle de la console (échappement, actions, fragments), pas une copie.
+Object.assign(global, require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static', 'js', 'config.js')), require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static', 'js', 'ui.js')));
+STATE.perms = ['admin'];
 const opened = [];
 global.openModal = (id) => opened.push(id);
 global.closeModal = () => {};
@@ -100,7 +101,7 @@ function scenario({ acme = true, eab = 'new-account-required', total = 2, urls =
         '/pki/ca/rotate': { status: 'ok', new_issuer_id: 'nouvel-emetteur' },
         '/pki/sign-csr': { status: 'ok', dns_name: 'pg-01.dbaas.example.test', serial_number: '56:78',
             certificate: 'CERT-PEM-CANARI', ca_chain: 'CHAINE-PEM-CANARI', not_after: FUTUR },
-        [`/pki/certs/${encodeURIComponent(serial)}/revoke`]: { status: 'ok' },
+        [`/pki/certs/${encodeURIComponent(serial)}/revoke`]: { status: 'ok', message: 'absente de la liste' },
     };
 }
 const sent = (endpoint) => calls.filter(c => c.endpoint === endpoint);
@@ -236,6 +237,11 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     const ov = overlays[0];
     assert.deepStrictEqual(ov.created['data-pem'].map(e => e.value), ['CERT-PEM-CANARI', 'CHAINE-PEM-CANARI']);
     assert.ok(!ov.innerHTML.includes('CANARI'), 'PEM jamais injecté par innerHTML');
+    assert.ok(ov.shown, 'fenêtre de résultat ouverte');
+    // Échap ne doit pas faire perdre une clé privée affichée une seule fois.
+    let empeche = false;
+    ov.listeners.cancel({ preventDefault: () => { empeche = true; } });
+    assert.ok(empeche, 'Échap ferme la fenêtre de résultat');
     assert.strictEqual(elements.get('pkiSignCsrUsage').value, 'server', 'usage serveur par défaut');
 
     /* 7 bis. #229 : usage client/pair envoyé ; réponse d'un serveur ancien refusée */
@@ -274,15 +280,20 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     const tags = html.match(/<[a-zA-Z][^>]*>/g) || [];
     assert.ok(tags.length > 20, 'le rendu a bien produit des balises');
     assert.ok(!tags.some(t => /^<img/i.test(t)), 'aucune balise injectée');
-    assert.ok(!tags.some(t => /\son(?!click=)\w+=/i.test(t)), 'aucun attribut d\'événement injecté');
+    // CSP sans 'unsafe-inline' : AUCUN attribut d'événement ni style, injecté ou écrit par nous.
+    const sansValeurs = tags.map(t => t.replace(/"[^"]*"/g, '""'));
+    assert.ok(!sansValeurs.some(t => /\s(on\w+|style)=/i.test(t)), 'attribut d\'événement ou de style dans la page');
     assert.ok(html.includes('&lt;img'), 'le serial piégé est affiché, échappé');
-    const handlers = tags.flatMap(t => t.match(/\son\w+="[^"]*"/g) || []);
-    const autorises = /^ onclick="(pkiRevokeAt\(\d+\)|pkiCopyUrl\('(root|chain|crl|acme)'\)|pkiPage\(-?1\)|openModal\('modalPkiIssue'\)|openPkiSignCsr\(\)|openPkiRotate\(\)|openPkiReplay\(\))"$/;
-    for (const h of handlers) assert.ok(autorises.test(h), `gestionnaire inattendu : ${h}`);
+    // Chaque bouton ne porte qu'une action connue et des arguments FIXES (indice, clé, sens).
+    const actions = tags.flatMap(t => { const m = t.match(/data-action="([^"]*)"(?: data-args="([^"]*)")?/); return m ? [`${m[1]}(${(m[2] || '').replace(/&quot;/g, "'")})`] : []; });
+    const autorises = /^(pkiRevokeAt\(\[\d+\]\)|pkiCopyUrl\(\['(root|chain|crl|acme)'\]\)|pkiPage\(\[-?1\]\)|openModal\(\['modalPkiIssue'\]\)|openPkiSignCsr\(\)|openPkiRotate\(\)|openPkiReplay\(\))$/;
+    assert.ok(actions.length >= 9, `boutons attendus : ${actions}`);
+    for (const a of actions) assert.ok(autorises.test(a), `action inattendue : ${a}`);
     pki.pkiCopyUrl('root');
     assert.strictEqual(clipboard, piege, 'le bouton copie la valeur exacte');
     await pki.pkiRevokeAt(0);
     assert.strictEqual(sent(`/pki/certs/${encodeURIComponent('</code><img src=x onerror=alert(1)>')}/revoke`).length, 1);
+    assert.deepStrictEqual(alerts, ['absente de la liste'], 'une révocation non publiée est annoncée');
 
     console.log('pki_console_contract : OK');
 })().catch((e) => { console.error(e); process.exit(1); });

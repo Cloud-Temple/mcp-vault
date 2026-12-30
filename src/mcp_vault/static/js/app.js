@@ -1,76 +1,141 @@
 /* ═══════════════════════════════════════════════════════════════════════
-   MCP Vault Admin — App (Navigation, Sidebar, Init)
+   MCP Vault Admin — navigation, actions et démarrage
    ═══════════════════════════════════════════════════════════════════════ */
 
-/* ─── Sidebar builder ─── */
-function buildSidebar() {
-    const nav = document.getElementById('sidebarNav');
-    let html = `
-        <button onclick="navigate('dashboard')" id="nav-dashboard" class="active">📊 <span>Dashboard</span></button>
-        <button onclick="navigate('vaults')" id="nav-vaults">🗄️ <span>Vaults</span></button>`;
+const PAGES = {
+    dashboard: { title: 'Vue d’ensemble', icon: '◫', load: () => loadDashboard() },
+    vaults: { title: 'Coffres', icon: '▤', load: () => loadVaults() },
+    pki: { title: 'PKI et certificats', icon: '◈', load: () => loadPki(), admin: true },
+    tokens: { title: 'Jetons d’accès', icon: '⚿', load: () => loadTokens(), admin: true },
+    policies: { title: 'Policies', icon: '☷', load: () => loadPolicies(), admin: true },
+    activity: { title: 'Journal d’audit', icon: '≋', load: () => loadActivity() },
+};
+const NAV_SECTIONS = [
+    ['Exploitation', ['dashboard', 'vaults', 'pki']],
+    ['Administration', ['tokens', 'policies', 'activity']],
+];
 
-    if (isAdmin()) {
-        html += `
-        <div class="sidebar-section">Administration</div>
-        <button onclick="navigate('policies')" id="nav-policies">📋 <span>Policies</span></button>
-        <button onclick="navigate('tokens')" id="nav-tokens">🔑 <span>Tokens</span></button>
-        <button onclick="navigate('pki')" id="nav-pki">🔐 <span>PKI / TLS</span></button>`;
+/* LISTE FERMÉE des actions qu'un élément de la page peut déclencher. */
+const ACTIONS = {
+    navigate, refresh, logout: () => logout(), openModal, closeModal, copyFrom,
+    dashGeneratePassword,
+    selectVault, backToVaults, promptUpdateVault, doUpdateVault, promptDeleteVault, doCreateVault,
+    promptWriteSecret, doWriteSecret, toggleSecret, toggleFolder, promptDeleteSecret,
+    togglePasswordVisibility, generatePasswordFor,
+    promptSshSetup, doSshSetup, promptSshSign, doSshSign, showCaKey, showRoleInfo,
+    promptOperatorSshAccess, doOperatorSshAccess,
+    openCreateTokenModal, doCreateToken, openEditTokenAt, doUpdateToken, revokeToken, purgeRevokedTokens,
+    openPolicy, selectPolicy, backToPolicies, openCreatePolicyModal, doCreatePolicy, deletePolicy, addPathRule, removePathRule,
+    filterAuditVault, filterAuditSince, filterAuditAlerts, clearAuditFilters, toggleAuditRefresh,
+    openPkiSetup, openPkiReplay, doPkiSetup, openPkiRotate, doPkiRotate, openPkiSignCsr, doPkiSignCsr,
+    doPkiIssue, pkiRevokeAt, pkiCopyUrl, pkiPage,
+};
+const CHANGES = {
+    secretType: value => renderSecretFields(value),
+    policyMode: () => _updateToolModeVisibility(),
+    auditCategory: value => setAuditFilter('category', value),
+    auditStatus: value => setAuditFilter('status', value),
+};
+
+/* Une action qui échoue s'affiche ; un abandon (déconnexion) est silencieux. */
+async function run(task) {
+    try {
+        await task();
+    } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        console.error(e);
+        setStatus('Une erreur inattendue est survenue. Actualisez la page.', true);
     }
-
-    html += `
-        <div class="sidebar-section">Monitoring</div>
-        <button onclick="navigate('activity')" id="nav-activity">📡 <span>Activité</span></button>`;
-
-    nav.innerHTML = html;
 }
 
-/* ─── Navigation ─── */
+function buildSidebar() {
+    document.getElementById('sidebarNav').innerHTML = NAV_SECTIONS.map(([title, pages]) => {
+        const links = pages.filter(p => !PAGES[p].admin || isAdmin()).map(p =>
+            `<button type="button" class="navlink" id="nav-${p}" ${act('navigate', p)}><span aria-hidden="true">${PAGES[p].icon}</span> ${esc(PAGES[p].title)}</button>`).join('');
+        return links ? `<div class="navtitle">${esc(title)}</div>${links}` : '';
+    }).join('');
+}
+
+/* Chaque écran repart de zéro : rien de l'écran quitté ne reste dans le DOM. */
 function navigate(page) {
-    STATE.currentPage = page;
+    const target = PAGES[page];
+    if (!target || (target.admin && !isAdmin())) return;
     if (STATE.activityTimer) { clearInterval(STATE.activityTimer); STATE.activityTimer = null; }
-
-    // Hide all pages
-    document.querySelectorAll('[id^="page-"]').forEach(el => el.classList.add('hidden'));
-    // Deactivate all nav
-    document.querySelectorAll('.sidebar-nav button').forEach(el => el.classList.remove('active'));
-
-    // Show target
-    const target = document.getElementById(`page-${page}`);
-    if (target) target.classList.remove('hidden');
-    const nav = document.getElementById(`nav-${page}`);
-    if (nav) nav.classList.add('active');
-
-    // Load data
-    if (page === 'dashboard') loadDashboard();
-    else if (page === 'vaults') loadVaults();
-    else if (page === 'policies') loadPolicies();
-    else if (page === 'tokens') loadTokens();
-    else if (page === 'activity') { loadActivity(); STATE.activityTimer = setInterval(loadActivity, 5000); }
-    else if (page === 'pki') loadPki();
-
-    window.location.hash = page;
+    resetViews();
+    newView();
+    STATE.currentPage = page;
+    document.querySelectorAll('[data-page]').forEach(el => {
+        const current = el.id === `page-${page}`;
+        el.hidden = !current;
+        if (!current) el.replaceChildren();
+    });
+    document.querySelectorAll('.navlink').forEach(el => {
+        if (el.id === `nav-${page}`) el.setAttribute('aria-current', 'page');
+        else el.removeAttribute('aria-current');
+    });
+    document.getElementById('context').textContent = target.title;
+    setHeading(target.title);
+    setStatus('');
+    if (page === 'activity') startAuditRefresh();
+    return refresh();
 }
 
-/* ─── Init ─── */
+function refresh() {
+    return run(PAGES[STATE.currentPage].load);
+}
+
+function resetViews() {
+    resetVaultsView();
+    resetPoliciesView();
+}
+
+function onClick(event) {
+    const target = event.target.closest('[data-action]');
+    if (!target || target.disabled) return;
+    const name = target.dataset.action;
+    if (!Object.hasOwn(ACTIONS, name)) return;
+    const args = target.dataset.args ? JSON.parse(target.dataset.args) : [];
+    run(() => ACTIONS[name](...args, target));
+}
+
 document.addEventListener('DOMContentLoaded', () => {
-    // Login form
-    document.getElementById('loginForm').addEventListener('submit', async (e) => {
-        e.preventDefault();
+    // Jeton laissé par une version antérieure à 0.31.0.
+    sessionStorage.removeItem('vault-admin-token');
+
+    document.getElementById('loginForm').addEventListener('submit', async (event) => {
+        event.preventDefault();
         const token = document.getElementById('loginToken').value.trim();
         if (!token) return;
-        const ok = await doLogin(token);
-        if (!ok) {
-            const err = document.getElementById('loginError');
-            err.textContent = 'Token invalide ou non autorisé';
-            setTimeout(() => err.textContent = '', 3000);
-        }
+        const button = event.target.querySelector('button');
+        button.disabled = true;
+        loginMessage('Connexion…');
+        const error = await doLogin(token);
+        button.disabled = false;
+        if (error) loginMessage(error, true);
     });
 
-    // Modal backdrop close
-    document.querySelectorAll('.modal-overlay').forEach(el => {
-        el.addEventListener('click', (e) => { if (e.target === el) el.classList.remove('active'); });
+    document.addEventListener('click', onClick);
+    document.addEventListener('change', (event) => {
+        const name = event.target.dataset ? event.target.dataset.change : '';
+        if (name && Object.hasOwn(CHANGES, name)) run(() => CHANGES[name](event.target.value));
+    });
+    document.addEventListener('input', (event) => {
+        if (event.target.dataset && event.target.dataset.filter) filterTable(event.target.dataset.filter, event.target.value);
     });
 
-    // Auto-login
-    tryAutoLogin();
+    // Entrée valide le formulaire d'une fenêtre ; rien n'est envoyé par le navigateur.
+    document.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const submit = event.target.querySelector('[data-submit]');
+        if (submit) submit.click();
+    });
+
+    // Une fenêtre fermée ne garde ni secret saisi, ni certificat affiché.
+    document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('close', () => {
+        dialog.querySelectorAll('input[type="password"], textarea').forEach(f => { f.value = ''; });
+        dialog.querySelectorAll('[data-volatile]').forEach(el => el.replaceChildren());
+    }));
+
+    for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, touchSession, { passive: true });
+    window.addEventListener('pagehide', () => { if (STATE.token) logout(); });
 });

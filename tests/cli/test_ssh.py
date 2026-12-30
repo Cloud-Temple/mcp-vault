@@ -55,6 +55,17 @@ def test_ssh():
     check_value("allowed_users défaut = '*'", args.get("allowed_users"), "*")
     check_value("default_user défaut = 'ubuntu'", args.get("default_user"), "ubuntu")
     check_value("ttl défaut = '30m'", args.get("ttl"), "30m")
+    check("max_ttl omis : le serveur l'aligne sur ttl", "max_ttl" not in args)
+
+    section("ssh setup --max-ttl — transmis et affiché")
+    r, mock = run_cli_mocked(["ssh", "setup", "mon-vault", "sre-role", "--max-ttl", "8h"],
+                             {**_SSH_SETUP_OK, "max_ttl": "8h"})
+    check_value("max_ttl correct", mock.call_args[0][1].get("max_ttl"), "8h")
+    check_contains("maximum affiché", r.output, "8h")
+
+    section("ssh sign sans --ttl — la durée est laissée au rôle")
+    r, mock = run_cli_mocked(["ssh", "sign", "mon-vault", "sre-role", "--key-data", "ssh-ed25519 AAAA..."], _SSH_SIGNED_OK)
+    check("ttl omis (30m serait refusé sur un rôle de 15m)", "ttl" not in mock.call_args[0][1])
 
     # ── ssh sign --key-data ───────────────────────────────────────────────────
     section("ssh sign --key-data — appelle ssh_sign_key")

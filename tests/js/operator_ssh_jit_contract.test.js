@@ -18,15 +18,13 @@ global.document = {
     getElementById: (id) => elements.get(id) || null,
     createElement: () => ({ textContent: '', innerHTML: '' }),
 };
-global.esc = (value) => String(value ?? '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+// Le VRAI socle de la console (échappement, actions, fragments), pas une copie.
+Object.assign(global, require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static', 'js', 'config.js')), require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static', 'js', 'ui.js')));
 global.alert = () => {};
 let openedModal = '';
 global.openModal = (id) => { openedModal = id; };
-global.canWrite = () => true;
-global.isAdmin = () => false;
-global.fmtDate = () => '';
-global.STATE = { clientName: 'operator-christophe', perms: ['read', 'write'] };
+STATE.clientName = 'operator-jit';
+STATE.perms = ['read', 'write'];
 
 const calls = [];
 let operatorProfilesDenied = false;
@@ -78,7 +76,7 @@ async function main() {
     const dashboard = elements.get('page-dashboard').innerHTML;
     assert(dashboard.includes('Accès SSH JIT opérateur'),
         'le JIT doit rester accessible sans permission vault_info');
-    assert(dashboard.includes("promptOperatorSshAccess('bastion-prod')"),
+    assert(dashboard.includes(act('promptOperatorSshAccess', 'bastion-prod')),
         'le profil JIT doit être actionnable depuis le dashboard');
 
     await promptOperatorSshAccess('bastion-prod');

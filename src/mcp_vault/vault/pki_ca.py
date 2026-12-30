@@ -19,11 +19,13 @@ from ..async_offload import run_blocking
 import asyncio
 import logging
 import re
+import ssl
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import httpx
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
@@ -74,6 +76,9 @@ _INTERMEDIATE_CRL_CONFIG = {
     "auto_rebuild_grace_period": "72h",
     "disable": False,
 }
+# Créé une fois : chaque client httpx rechargeait sinon tous les certificats racine du
+# système, dans la boucle, à chaque requête anonyme.
+TLS_CONTEXT = ssl.create_default_context()
 # X.509 encode les dates à la seconde : seule tolérance admise au contrôle de durée.
 _VALIDITY_SLACK = timedelta(seconds=1)
 # Format TTL OpenBao (ex : 720h, 30m, 90d) — validation locale.
@@ -175,14 +180,14 @@ async def _sign_and_import_intermediate(client, common_name: str,
     importé : aucun émetteur ajouté, l'émetteur par défaut reste inchangé.
     Retourne l'identifiant du nouvel émetteur par défaut.
     """
-    csr_resp = await bao_step(lambda: client.write(
+    csr_resp = await bao_step(lambda: for_key_generation(client).write(
         f"{_INT_MOUNT}/intermediate/generate/internal",
         common_name=common_name,
         ttl=int_ttl,
         key_type="rsa",
         key_bits=4096,
         add_basic_constraints=True,
-    ))
+    ), blocking=True)
     csr = csr_resp["data"]["csr"]
 
     t0 = datetime.now(timezone.utc)
@@ -252,6 +257,7 @@ def _domain_allowed(name: str, allowed_domains: list) -> bool:
 RESERVED_MOUNT_PREFIX = "_sys_pki_"
 
 # SÉCURITÉ : regex de validation du serial_number (hex séparé par colons)
+_PKI_ROLE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}')
 _SERIAL_NUMBER_PATTERN = re.compile(r'^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2})+$')
 
 # SÉCURITÉ : regex de validation des domaines ACME (FQDN ou wildcard *.domain.tld)
@@ -271,6 +277,12 @@ def _get_setup_lock() -> asyncio.Lock:
     if _PKI_SETUP_LOCK is None:
         _PKI_SETUP_LOCK = asyncio.Lock()
     return _PKI_SETUP_LOCK
+
+
+def for_key_generation(client):
+    """Client à délai long pour une génération de clé (cf. openbao/manager.py)."""
+    from ..openbao.manager import for_key_generation as select
+    return select(client)
 
 
 def _get_hvac_client():
@@ -297,18 +309,25 @@ def _cert_expiry_iso(pem_text: str) -> str:
     return cert.not_valid_after_utc.isoformat()
 
 
-async def _read_pem_url(path: str) -> str:
+def _http_client() -> httpx.AsyncClient:
+    # Quatre lectures à la fois au plus : le nombre de listes croît à chaque rotation.
+    # Attendre son tour (`pool`) n'est pas une panne : seule chaque lecture est chronométrée.
+    return httpx.AsyncClient(timeout=httpx.Timeout(10.0, pool=None), verify=TLS_CONTEXT,
+                             limits=httpx.Limits(max_connections=4))
+
+
+async def _read_pem_url(path: str, http_client: Optional[httpx.AsyncClient] = None) -> str:
     """
     Lit un endpoint PKI OpenBao retournant du texte PEM brut (non-JSON).
 
     Les endpoints /ca/pem, /ca_chain, /crl sont unauthenticated dans PKI engine.
     Valide que la réponse est du PEM avant de la retourner (sauf CRL — format DER/PEM distinct).
     """
-    settings = get_settings()
-    url = f"{settings.openbao_addr}/v1/{path}"
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        resp = await client.get(url, follow_redirects=False)
-        resp.raise_for_status()
+    if http_client is None:
+        async with _http_client() as http_client:
+            return await _read_pem_url(path, http_client)
+    resp = await http_client.get(f"{get_settings().openbao_addr}/v1/{path}", follow_redirects=False)
+    resp.raise_for_status()
 
     # Validation minimale : le contenu doit commencer par un header PEM
     text = resp.text
@@ -343,6 +362,73 @@ async def _has_intermediate_issuer(client) -> bool:
 async def _read_intermediate_crl() -> x509.CertificateRevocationList:
     pem = await _read_pem_url(f"{_INT_MOUNT}/crl/pem")
     return x509.load_pem_x509_crl(pem.encode())
+
+
+async def read_published_crls() -> list[str]:
+    """Listes de révocation de TOUTES les autorités intermédiaires, la courante d'abord.
+
+    OpenBao tient une liste par autorité, signée par elle : celle de l'autorité courante
+    ne dit rien des certificats émis avant une rotation. Une liste illisible fait échouer
+    l'ensemble : l'omettre ferait passer pour valides des certificats révoqués.
+    Lectures anonymes, comme la façade publique qui sert le résultat.
+    """
+    async with _http_client() as http_client:
+        response = await http_client.request(
+            "LIST", f"{get_settings().openbao_addr}/v1/{_INT_MOUNT}/issuers", follow_redirects=False)
+        response.raise_for_status()
+        issuers = response.json()["data"]["key_info"]
+        # Sans clé : la racine, importée avec la chaîne. Elle ne signe rien dans ce mount.
+        signing = [ref for ref, info in issuers.items() if info["key_id"]]
+        signing.sort(key=lambda ref: not issuers[ref]["is_default"])
+        if not signing:
+            raise ValueError("Aucune autorité intermédiaire ne peut signer de CRL")
+        # Un échec annule et attend les autres lectures : aucune ne survit à la demande.
+        try:
+            async with asyncio.TaskGroup() as group:
+                reads = [group.create_task(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem", http_client))
+                         for ref in signing]
+        except ExceptionGroup as failures:
+            raise failures.exceptions[0] from None  # la cause, pas le groupe, pour le journal
+        return [read.result() for read in reads]
+
+
+def _authority_key_id(signed) -> Optional[bytes]:
+    try:
+        return signed.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value.key_identifier
+    except x509.ExtensionNotFound:
+        return None
+
+
+def _is_issued_by(cert, authority) -> bool:
+    try:
+        cert.verify_directly_issued_by(authority)
+        return True
+    except (ValueError, TypeError, InvalidSignature):
+        return False
+
+
+async def _revocation_is_published(client, serial_number: str) -> bool:
+    """Le certificat figure-t-il dans la liste signée par SA propre autorité ?
+
+    Contrôle d'un client : nom, identifiant de clé et signatures. Autorité supprimée :
+    OpenBao range la révocation dans la liste d'une autre, qu'aucun client ne rattache à ce
+    certificat.
+    """
+    response = await bao_step(lambda: client.read(f"{_INT_MOUNT}/cert/{serial_number}"))
+    cert = x509.load_pem_x509_certificate(response["data"]["certificate"].encode())
+    key_id = _authority_key_id(cert)  # facultatif : comparé si les deux côtés le portent
+    crls = [x509.load_pem_x509_crl(pem.encode()) for pem in await read_published_crls()]
+    listing = [crl for crl in crls if crl.issuer == cert.issuer
+               and (_authority_key_id(crl) or key_id) == (key_id or _authority_key_id(crl))
+               and crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None]
+    issuers = await bao_step(lambda: client.list(f"{_INT_MOUNT}/issuers"))
+    for ref in issuers["data"]["keys"]:
+        issuer = await bao_step(lambda: client.read(f"{_INT_MOUNT}/issuer/{ref}"))
+        authority = x509.load_pem_x509_certificate(issuer["data"]["certificate"].encode())
+        if _is_issued_by(cert, authority) and any(
+                crl.is_signature_valid(authority.public_key()) for crl in listing):
+            return True
+    return False
 
 
 async def _rotate_intermediate_crl(client) -> None:
@@ -548,14 +634,14 @@ async def setup_pki_ca(lab_mode: bool = True,
             root_created = False
             try:
                 t0 = datetime.now(timezone.utc)
-                root_resp = await bao_step(lambda: client.write(
+                root_resp = await bao_step(lambda: for_key_generation(client).write(
                     f"{_ROOT_MOUNT}/root/generate/internal",
                     common_name="MCP Vault Root CA",
                     ttl=root_ttl_eff,
                     key_type="rsa",
                     key_bits=4096,
                     issuer_name="mcp-vault-root",
-                ))
+                ), blocking=True)
                 root_cert_pem = root_resp.get("data", {}).get("certificate", "") if root_resp else ""
                 root_created = bool(root_cert_pem)
                 if root_created:
@@ -716,8 +802,8 @@ async def setup_pki_ca(lab_mode: bool = True,
             logger.error("❌ Setup PKI CA refusé (%s) : %s", e.error_type, e)
             return {"status": "error", "error_type": e.error_type, "message": str(e)}
         except Exception as e:
-            logger.error(f"❌ Erreur setup PKI CA : {e}")
-            return {"status": "error", "message": str(e)}
+            logger.error(f"❌ Erreur setup PKI CA : {type(e).__name__}")
+            return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def get_ca_root_pem() -> dict:
@@ -741,8 +827,8 @@ async def get_ca_root_pem() -> dict:
             "usage": "Ajouter dans le trust store des clients httpx et Caddyfile (trusted_ca_file / acme_ca_root)",
         }
     except Exception as e:
-        logger.error(f"❌ Erreur lecture CA racine : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur lecture CA racine : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def get_pki_status() -> dict:
@@ -815,8 +901,8 @@ async def get_pki_status() -> dict:
             "crl_url": f"{base}/pki/ca/crl.pem",
         }
     except Exception as e:
-        logger.error(f"❌ Erreur status PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur status PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def list_pki_roles() -> dict:
@@ -836,14 +922,18 @@ async def list_pki_roles() -> dict:
         msg = str(e).lower()
         if "404" in msg or "no entries" in msg:
             return {"status": "ok", "roles": [], "count": 0}
-        logger.error(f"❌ Erreur liste rôles PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur liste rôles PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def get_pki_role_info(role_name: str) -> dict:
     """Détails d'un rôle d'émission PKI (domaines, TTL, flags TLS)."""
     if not role_name:
         return {"status": "error", "message": "role_name requis"}
+    # OpenBao résout `../` : sans ce contrôle, un simple lecteur sondait l'existence de
+    # n'importe quel secret, lu avec le jeton du serveur (v0.31.0).
+    if not isinstance(role_name, str) or not _PKI_ROLE_NAME.fullmatch(role_name):
+        return {"status": "error", "error_type": "invalid_input", "message": "role_name invalide"}
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
 
@@ -872,12 +962,17 @@ async def get_pki_role_info(role_name: str) -> dict:
             "key_bits": data.get("key_bits", 0),
         }
     except Exception as e:
-        logger.error(f"❌ Erreur info rôle PKI '{role_name}' : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur info rôle PKI '{role_name}' : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
-    """Inventaire paginé des certificats émis (serials, SANs, expiration, révocation)."""
+    """Inventaire paginé des certificats émis (serials, SANs, expiration, révocation).
+
+    `limit` est ramené dans [1, 1000], la borne de l'API admin, et `offset` à 0 au moins.
+    Une lecture OpenBao par certificat : la boucle est rendue toutes les 25 (v0.31.0).
+    """
+    limit, offset = min(max(limit, 1), 1000), max(offset, 0)
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
 
@@ -892,7 +987,9 @@ async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
         page_serials = all_serials[offset:offset + limit]
 
         certs = []
-        for serial in page_serials:
+        for position, serial in enumerate(page_serials):
+            if position % 25 == 24:
+                await asyncio.sleep(0)
             try:
                 cert_resp = await bao_step(lambda: client.read(f"{_INT_MOUNT}/cert/{serial}"))
                 cert_data = cert_resp.get("data", {}) if cert_resp else {}
@@ -931,8 +1028,8 @@ async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
         msg = str(e).lower()
         if "404" in msg or "no entries" in msg:
             return {"status": "ok", "total": 0, "offset": offset, "limit": limit, "certs": []}
-        logger.error(f"❌ Erreur inventaire certs PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur inventaire certs PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 def _ensure_manual_role(client, allowed_domains: list, max_ttl: str) -> None:
@@ -1056,7 +1153,7 @@ async def issue_certificate(common_name: str, ttl: str = "720h",
         if ip_list:
             issue_args["ip_sans"] = ",".join(ip_list)
         t0 = datetime.now(timezone.utc)
-        resp = await bao_step(lambda: client.write(f"{_INT_MOUNT}/issue/{_MANUAL_ROLE_NAME}", **issue_args))
+        resp = await bao_step(lambda: for_key_generation(client).write(f"{_INT_MOUNT}/issue/{_MANUAL_ROLE_NAME}", **issue_args), blocking=True)
         data = (resp or {}).get("data") or {}
     except Exception as e:
         err = str(e).lower()
@@ -1434,23 +1531,37 @@ async def revoke_cert(serial_number: str) -> dict:
         rev_time = revoke_resp.get("data", {}).get("revocation_time", 0) if revoke_resp else 0
 
         await _rotate_intermediate_crl(client)
+        try:
+            published = await _revocation_is_published(client, serial_number.strip())
+        except Exception as e:  # la révocation, elle, a eu lieu : ne pas la dire échouée
+            logger.warning("Contrôle de la CRL publiée impossible : %s", type(e).__name__)
+            published = False
 
         from ..s3_sync import upload_to_s3
         sync_ok = await upload_to_s3()
         if not sync_ok:
             logger.error(f"❌ Sync S3 échouée après révocation {serial_number} — CRL peut être obsolète en S3")
 
-        logger.info(f"✅ Cert révoqué et CRL mise à jour : {serial_number}")
-        return {
+        result = {
             "status": "ok",
             "serial_number": serial_number,
             "revocation_time": rev_time,
-            "crl_updated": True,
+            "crl_updated": published,
             "s3_sync_ok": sync_ok,
         }
+        if published:
+            logger.info(f"✅ Cert révoqué et CRL mise à jour : {serial_number}")
+        else:
+            logger.error(f"❌ Cert révoqué mais absent de la CRL publiée : {serial_number}")
+            result["message"] = (
+                "Certificat révoqué, mais sa présence dans la liste publiée n'est pas confirmée : "
+                "les services peuvent l'accepter jusqu'à son expiration. Cause probable : son "
+                "autorité a été supprimée par une rotation antérieure à la v0.31.0 ; réimporter "
+                "son certificat dans OpenBao, puis révoquer de nouveau.")
+        return result
     except Exception as e:
-        logger.error(f"❌ Erreur révocation cert {serial_number} : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur révocation cert {serial_number} : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def rotate_intermediate(keep_old_issuer: bool = True,
@@ -1460,7 +1571,8 @@ async def rotate_intermediate(keep_old_issuer: bool = True,
     Rotation sans coupure de la CA intermédiaire.
 
     Nouveau CSR → signature racine → contrôle de durée → import → set default issuer.
-    L'ancien issuer reste actif si keep_old_issuer=True (certs existants valides).
+    L'ancien issuer reste actif si keep_old_issuer=True. Sinon il n'émet plus, mais
+    n'est pas supprimé : lui seul peut signer la révocation des certificats qu'il a émis.
     `int_ttl` explicite (issue #206) : durée du nouvel intermédiaire, et plafond
     du mount intermédiaire réglé APRÈS l'import réussi. Omis : durée = plafond
     actuel du mount intermédiaire (comportement inchangé). Le plafond racine
@@ -1468,6 +1580,13 @@ async def rotate_intermediate(keep_old_issuer: bool = True,
     importé (`ttl_truncated`).
     Sync S3 forcée après rotation.
     """
+    # Même verrou que setup_pki_ca : deux modifications simultanées de l'autorité
+    # pouvaient laisser un émetteur par défaut qui n'est celui d'aucune des deux.
+    async with _get_setup_lock():
+        return await _rotate_intermediate(keep_old_issuer, overlap_ttl, int_ttl)
+
+
+async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl: Optional[str]) -> dict:
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
 
@@ -1490,12 +1609,18 @@ async def rotate_intermediate(keep_old_issuer: bool = True,
         if int_ttl is not None:
             await run_blocking(_tune_max_ttl, client, _INT_MOUNT, int_ttl_eff)
 
-        if not keep_old_issuer and old_default_id:
+        retire = not keep_old_issuer and bool(old_default_id)
+        if retire:
             try:
-                await bao_step(lambda: client.delete(f"{_INT_MOUNT}/issuer/{old_default_id}"))
-                logger.info(f"🗑️ Ancien issuer supprimé : {old_default_id}")
+                # PATCH : un POST remettrait les autres réglages de l'autorité par défaut.
+                await bao_step(lambda: client.adapter.request(
+                    "patch", f"/v1/{_INT_MOUNT}/issuer/{old_default_id}",
+                    json={"usage": "read-only,crl-signing"},
+                    headers={"Content-Type": "application/merge-patch+json"}))
+                logger.info(f"✅ Ancien issuer retiré de l'émission : {old_default_id}")
             except Exception as e:
-                logger.warning(f"⚠️ Impossible de supprimer l'ancien issuer {old_default_id} : {e}")
+                keep_old_issuer = True
+                logger.warning(f"⚠️ Impossible de retirer l'ancien issuer {old_default_id} : {type(e).__name__}")
 
         from ..s3_sync import upload_to_s3
         sync_ok = await upload_to_s3()
@@ -1508,7 +1633,7 @@ async def rotate_intermediate(keep_old_issuer: bool = True,
         except Exception:
             new_expires = "inconnu"
 
-        return {
+        result = {
             "status": "ok",
             "old_issuer_id": old_default_id,
             "new_issuer_id": new_issuer_id,
@@ -1518,9 +1643,12 @@ async def rotate_intermediate(keep_old_issuer: bool = True,
             "int_ttl": int_ttl_eff,
             "s3_sync_ok": sync_ok,
         }
+        if retire and keep_old_issuer:
+            result["message"] = "Rotation faite, mais l'ancienne autorité peut encore émettre : retrait refusé par OpenBao."
+        return result
     except PkiTtlError as e:
         logger.error("❌ Rotation intermédiaire refusée (%s) : %s", e.error_type, e)
         return {"status": "error", "error_type": e.error_type, "message": str(e)}
     except Exception as e:
-        logger.error(f"❌ Erreur rotation intermédiaire PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur rotation intermédiaire PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}

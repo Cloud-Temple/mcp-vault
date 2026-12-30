@@ -25,8 +25,13 @@ def target_error(vault_id, *, ssh=False):
     return None
 
 
-def business_target(*, ssh=False, raises=False):
-    """Garde aussi les appels directs de primitives, avant leur première instruction."""
+def business_target(*, ssh=False, raises=False, system_mounts=False):
+    """Garde aussi les appels directs de primitives, avant leur première instruction.
+
+    v0.31.0 : l'identifiant est validé dans les DEUX profils. En S3, `x/../_sys_pki_root`
+    atteignait OpenBao, qui résout le chemin et supprimait l'autorité racine.
+    `system_mounts` : la primitive traite elle-même les montages `_sys_pki_*`.
+    """
     def decorate(fn):
         sig = signature(fn)
 
@@ -34,6 +39,10 @@ def business_target(*, ssh=False, raises=False):
         async def guarded(*args, **kwargs):
             vault_id = sig.bind(*args, **kwargs).arguments["vault_id"]
             error = target_error(vault_id, ssh=ssh)
+            if not error and not is_valid_vault_id(vault_id) and not (
+                    system_mounts and isinstance(vault_id, str) and vault_id.startswith("_sys_pki_")):
+                error = {"status": "error", "error_type": "invalid_request",
+                         "message": "Identifiant de coffre invalide"}
             if error:
                 if raises:
                     raise ReservedMetadataAccess(error["message"])

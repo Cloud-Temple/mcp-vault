@@ -131,7 +131,7 @@ L'audit V2.1 valide explicitement les éléments suivants comme **conformes** :
 | V2-05  | Infra      | OpenBao binaire sans checksum SHA256                  | 3.5  | ⚠️ Résiduel | —       |
 | V2-L08 | Admin SPA  | `vault_id` depuis URL non validé par regex            | 3.5  | ⚠️ Résiduel | —       |
 | V3-20  | WAF        | CVE-2025-29914 — Coraza URI parser bypass             | 3.5  | ⚠️ Résiduel | —       |
-| V2-14  | WAF        | CSP `unsafe-inline`                                   | 3.0  | ⚠️ Résiduel | —       |
+| V2-14  | WAF        | CSP `unsafe-inline`                                   | 3.0  | ✅ Corrigé  | v0.31.0 |
 | V3-25  | MCP Server | `secret_read` sans protection `_vault_meta`           | 3.0  | ✅ Corrigé    | v0.4.0  |
 | V3-18  | MCP Server | Chemins secrets logués en clair dans l'audit          | 3.0  | ⚠️ Résiduel | —       |
 | V3-13  | Auth       | Cache TTL 5 min — fenêtre de token révoqué            | 3.0  | ⚠️ Résiduel | —       |
@@ -354,9 +354,8 @@ Cette section documente chaque finding corrigé avec la remédiation appliquée.
 #### V2-14 — CSP `unsafe-inline`
 - **CVSS :** 3.0 | **CWE :** CWE-79
 - **Localisation :** `waf/Caddyfile:66`
-- **État :** `script-src 'self' 'unsafe-inline'` requis par les 16 `onclick` handlers du SPA.
-- **Atténuation :** Auth admin requise. L'audit confirme que `esc()` est appliquée sur toutes les valeurs user-controlled.
-- **Recommandation future :** Migrer vers `addEventListener` + CSP nonces (~4h de refactoring).
+- **État :** ✅ Corrigé en v0.31.0. Plus aucun code ni style en ligne ; CSP `default-src 'none'` posée par le WAF et par l'application.
+- **Vérification :** `tests/js/console_socle_contract.test.js`.
 
 #### V3-18 — Chemins secrets logués en clair dans l'audit
 - **CVSS :** 3.0 | **CWE :** CWE-532
@@ -441,8 +440,8 @@ Ces findings sont des observations à faible impact, ne nécessitant pas d'actio
 | V2-I11 | Auth      | Erreurs S3 avec détails infra dans stderr (jamais dans les réponses HTTP)   |
 | V2-I13 | WAF       | Exclusion CRS 932120 via `ruleRemoveById` au lieu de `ruleRemoveTargetById` |
 | V2-I14 | WAF       | Header `X-XSS-Protection` déprécié (harmless, CSP en place)                 |
-| V2-I15 | Admin SPA | Token Bearer en sessionStorage (pattern SPA standard, ASVS 8.2.2)           |
-| V2-I16 | Admin SPA | `esc()` n'échappe pas les single quotes (valeurs server-validées)           |
+| V2-I15 | Admin SPA | Corrigé en v0.31.0 : jeton en mémoire seule, verrouillage après 15 min      |
+| V2-I16 | Admin SPA | Corrigé en v0.31.0 : `esc()` échappe aussi les guillemets                   |
 | V2-I18 | WAF       | CRS 4.7.0 — CVE-2026-21876 (règle 922 non chargée, impact nul)              |
 | V3-21  | Infra     | `setcap cap_ipc_lock || true` — échec silencieux masqué                     |
 | V3-22  | Infra     | Réseau Docker `mcp-net` sans `internal: true` (contournement WAF possible)  |

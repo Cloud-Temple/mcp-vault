@@ -1,469 +1,453 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="fr">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Cloud Temple — MCP Vault</title>
-    <link rel="stylesheet" href="/admin/static/css/admin.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cloud Temple — MCP Vault</title>
+  <link rel="icon" href="/admin/static/img/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/admin/static/css/admin.css">
+  <script src="/admin/static/js/config.js" defer></script>
+  <script src="/admin/static/js/ui.js" defer></script>
+  <script src="/admin/static/js/api.js" defer></script>
+  <script src="/admin/static/js/dashboard.js" defer></script>
+  <script src="/admin/static/js/vaults.js" defer></script>
+  <script src="/admin/static/js/expires.js" defer></script>
+  <script src="/admin/static/js/tokens.js" defer></script>
+  <script src="/admin/static/js/activity.js" defer></script>
+  <script src="/admin/static/js/policies.js" defer></script>
+  <script src="/admin/static/js/pki.js" defer></script>
+  <script src="/admin/static/js/app.js" defer></script>
 </head>
 <body>
+  <div id="login" class="login-overlay">
+    <section class="login-card" aria-labelledby="login-title">
+      <img src="/admin/static/img/logo-cloudtemple.svg" alt="Cloud Temple" class="login-logo">
+      <h1 id="login-title">MCP Vault</h1>
+      <p class="login-subtitle">Secrets, certificats et accès SSH</p>
+      <form id="loginForm" class="login-form">
+        <label for="loginToken">Jeton d’accès</label>
+        <input id="loginToken" type="password" autocomplete="off" spellcheck="false" placeholder="Collez votre jeton…" required autofocus>
+        <p id="loginStatus" class="login-message" role="status">Jeton conservé en mémoire pendant cette visite.</p>
+        <button class="primary" type="submit">Se connecter</button>
+      </form>
+    </section>
+  </div>
 
-<!-- ═══════════════ LOGIN ═══════════════ -->
-<div class="login-overlay" id="loginOverlay">
-    <div class="login-card">
-        <img src="/admin/static/img/logo-cloudtemple.svg" alt="Cloud Temple" class="login-logo">
-        <h2>MCP Vault</h2>
-        <p class="login-subtitle">Gestion sécurisée des secrets pour agents IA</p>
-        <form class="login-form" id="loginForm">
-            <label for="loginToken">🔑 Token d'accès</label>
-            <input type="password" id="loginToken" placeholder="Collez votre token ici…" autocomplete="off" autofocus>
-            <div class="login-error" id="loginError"></div>
-            <button type="submit">Se connecter</button>
-        </form>
-        <p class="login-hint">Contactez votre administrateur pour obtenir un token.</p>
-    </div>
-</div>
+  <div id="app" class="frame" hidden>
+    <aside aria-label="Administration MCP Vault">
+      <div class="brand">
+        <img src="/admin/static/img/logo-cloudtemple.svg" alt="Cloud Temple">
+        <div class="product">MCP Vault · Administration</div>
+      </div>
+      <nav id="sidebarNav" class="sidebar-nav" aria-label="Navigation principale"></nav>
+    </aside>
+    <main>
+      <header class="top">
+        <span><strong>Administration</strong> / <span id="context"></span></span>
+        <span class="top-end"><span id="headerUser"></span> <span id="headerVersion"></span></span>
+        <button type="button" data-action="logout">Déconnecter</button>
+      </header>
+      <div class="content">
+        <nav id="breadcrumbs" class="breadcrumbs" aria-label="Fil d’Ariane" hidden></nav>
+        <div class="heading">
+          <h1 id="pageTitle" tabindex="-1"></h1>
+          <button type="button" data-action="refresh">↻ Actualiser</button>
+        </div>
+        <p id="pageStatus" class="summaryline" role="status"></p>
+        <div id="page-dashboard" data-page hidden></div>
+        <div id="page-vaults" data-page hidden></div>
+        <div id="page-pki" data-page hidden></div>
+        <div id="page-tokens" data-page hidden></div>
+        <div id="page-policies" data-page hidden></div>
+        <div id="page-activity" data-page hidden></div>
+      </div>
+    </main>
+  </div>
 
-<!-- ═══════════════ APP MAIN ═══════════════ -->
-<div id="appMain" class="hidden">
+  <dialog id="modalCreateVault" class="modal" aria-labelledby="modalCreateVaultTitle">
+    <form>
+      <h2 id="modalCreateVaultTitle">Nouveau coffre</h2>
+      <div class="form-group">
+        <label for="cvVaultId">Identifiant <span class="field-required">*</span></label>
+        <input type="text" id="cvVaultId" autocomplete="off" placeholder="serveurs-prod">
+      </div>
+      <div class="form-group">
+        <label for="cvDescription">Description</label>
+        <input type="text" id="cvDescription" autocomplete="off">
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalCreateVault"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doCreateVault">Créer</button>
+      </div>
+    </form>
+  </dialog>
 
-    <!-- Header -->
-    <div class="header">
-        <div class="header-brand">
-            <img src="/admin/static/img/logo-cloudtemple.svg" alt="Cloud Temple" class="header-logo">
-            <span class="header-sep">|</span>
-            <h1>MCP Vault</h1>
-        </div>
-        <div class="header-right">
-            <span id="headerUser"></span>
-            <span id="headerVersion"></span>
-            <button class="btn-logout" onclick="logout()" title="Déconnexion">🔓</button>
-        </div>
-    </div>
+  <dialog id="modalUpdateVault" class="modal" aria-labelledby="modalUpdateVaultTitle">
+    <form>
+      <h2 id="modalUpdateVaultTitle">Modifier le coffre</h2>
+      <input type="hidden" id="uvVaultId">
+      <div class="form-group">
+        <label for="uvDescription">Description</label>
+        <input type="text" id="uvDescription" autocomplete="off">
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalUpdateVault"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doUpdateVault">Enregistrer</button>
+      </div>
+    </form>
+  </dialog>
 
-    <!-- Sidebar + Content -->
-    <div class="app-layout">
-        <div class="sidebar">
-            <div class="sidebar-title">Navigation</div>
-            <div class="sidebar-nav" id="sidebarNav"></div>
-        </div>
-        <div class="main-content">
-            <div id="page-dashboard" class="hidden"></div>
-            <div id="page-vaults" class="hidden"></div>
-            <div id="page-policies" class="hidden"></div>
-            <div id="page-tokens" class="hidden"></div>
-            <div id="page-activity" class="hidden"></div>
-            <div id="page-pki" class="hidden"></div>
-        </div>
-    </div>
-</div>
+  <dialog id="modalWriteSecret" class="modal modal-lg" aria-labelledby="modalWriteSecretTitle">
+    <form>
+      <h2 id="modalWriteSecretTitle">Nouveau secret</h2>
+      <input type="hidden" id="wsVaultId">
+      <div class="form-row">
+      <div class="form-group">
+        <label for="wsPath">Chemin <span class="field-required">*</span></label>
+        <input type="text" id="wsPath" autocomplete="off" placeholder="db/postgres-prod">
+      </div>
+      <div class="form-group">
+        <label for="wsType">Type</label>
+        <select id="wsType" data-change="secretType">
+          <option value="login">Identifiants</option>
+          <option value="password">Mot de passe</option>
+          <option value="api_key">Clé API</option>
+          <option value="database">Base de données</option>
+          <option value="server">Serveur</option>
+          <option value="ssh_key">Clé SSH</option>
+          <option value="certificate">Certificat TLS</option>
+          <option value="env_file">Fichier .env</option>
+          <option value="secure_note">Note sécurisée</option>
+          <option value="credit_card">Carte bancaire</option>
+          <option value="identity">Identité</option>
+          <option value="wifi">Réseau Wi-Fi</option>
+          <option value="crypto_wallet">Portefeuille crypto</option>
+          <option value="custom">Personnalisé (JSON)</option></select>
+      </div>
+      </div>
+      <div id="wsFields" data-volatile></div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalWriteSecret"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doWriteSecret">Enregistrer</button>
+      </div>
+    </form>
+  </dialog>
 
-<!-- ═══════════════ MODAL — Créer vault ═══════════════ -->
-<div id="modalCreateVault" class="modal-overlay">
-    <div class="modal">
-        <h2>🗄️ Nouveau vault</h2>
-        <div class="form-group">
-            <label for="cvVaultId">Identifiant du vault *</label>
-            <input type="text" id="cvVaultId" placeholder="ex: serveurs-prod">
+  <dialog id="modalCreateToken" class="modal modal-lg" aria-labelledby="modalCreateTokenTitle">
+    <form>
+      <h2 id="modalCreateTokenTitle">Nouveau jeton</h2>
+      <div class="form-group">
+        <label for="ctName">Nom du client <span class="field-required">*</span></label>
+        <input type="text" id="ctName" autocomplete="off" placeholder="mcp-agent-sre">
+        <p class="help-text">Identifiant de l’agent ou de la personne. Deux jetons du même nom partagent les coffres qu’ils créent.</p>
+      </div>
+      <div class="form-row">
+      <div class="form-group">
+        <label for="ctEmail">Email</label>
+        <input type="email" id="ctEmail" autocomplete="off">
+      </div>
+      <div class="form-group">
+        <label for="ctExpires">Expiration (jours)</label>
+        <input type="number" id="ctExpires" autocomplete="off" value="90" min="0" max="36500" step="1">
+        <p class="help-text">0 : jamais. Sinon de 1 à 36500.</p>
+      </div>
+      </div>
+      <div class="form-group"><span class="label">Permissions</span>
+        <div class="permission-list">
+          <label class="check"><input type="checkbox" id="ctPermRead"> <span><strong>read</strong> Lire les coffres et secrets autorisés</span></label>
+          <label class="check"><input type="checkbox" id="ctPermWrite"> <span><strong>write</strong> Créer des coffres, écrire et modifier des secrets</span></label>
+          <label class="check"><input type="checkbox" id="ctPermAdmin"> <span><strong>admin</strong> Accès total à tous les coffres, jetons et policies</span></label>
+          <label class="check"><input type="checkbox" id="ctPermWrap"> <span><strong>wrap</strong> Broker JIT : uniquement les 4 outils wrap. Exige des coffres autorisés et une policy explicite</span></label>
         </div>
-        <div class="form-group">
-            <label for="cvDescription">Description</label>
-            <input type="text" id="cvDescription" placeholder="Description optionnelle">
-        </div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalCreateVault')">Annuler</button>
-            <button class="btn btn-primary" onclick="doCreateVault()">Créer</button>
-        </div>
-    </div>
-</div>
+      </div>
+      <div class="form-group">
+        <label for="ctVaults">Coffres autorisés</label>
+        <input type="text" id="ctVaults" autocomplete="off" placeholder="coffre-1, coffre-2">
+        <p class="help-text">Identifiants séparés par des virgules. Vide : seulement les coffres créés par ce jeton.</p>
+      </div>
+      <div class="form-group">
+        <label for="ctPolicy">Policy</label>
+        <select id="ctPolicy">
+          <option value="">— Aucune policy —</option></select>
+        <p class="help-text">Limite les outils MCP et les chemins de secrets.</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalCreateToken"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doCreateToken">Créer</button>
+      </div>
+    </form>
+  </dialog>
 
-<!-- ═══════════════ MODAL — Écrire secret (formulaire dynamique) ═══════════════ -->
-<div id="modalWriteSecret" class="modal-overlay">
-    <div class="modal modal-lg">
-        <h2>🔐 Nouveau secret</h2>
-        <input type="hidden" id="wsVaultId">
-        <div class="form-row">
-            <div class="form-group">
-                <label for="wsPath">Chemin <span class="field-required">*</span></label>
-                <input type="text" id="wsPath" placeholder="ex: db/postgres-prod">
-            </div>
-            <div class="form-group">
-                <label for="wsType">Type de secret</label>
-                <select id="wsType" onchange="renderSecretFields(this.value)">
-                    <option value="login">🔑 Identifiants</option>
-                    <option value="password">🔒 Mot de passe</option>
-                    <option value="api_key">🔌 Clé API</option>
-                    <option value="database">🗄️ Base de données</option>
-                    <option value="server">🖥️ Serveur</option>
-                    <option value="ssh_key">🗝️ Clé SSH</option>
-                    <option value="certificate">📜 Certificat TLS</option>
-                    <option value="env_file">📄 Fichier .env</option>
-                    <option value="secure_note">📝 Note sécurisée</option>
-                    <option value="credit_card">💳 Carte bancaire</option>
-                    <option value="identity">👤 Identité</option>
-                    <option value="wifi">📶 Wi-Fi</option>
-                    <option value="crypto_wallet">₿ Wallet crypto</option>
-                    <option value="custom">⚙️ Personnalisé (JSON)</option>
-                </select>
-            </div>
+  <dialog id="modalEditToken" class="modal modal-lg" aria-labelledby="modalEditTokenTitle">
+    <form>
+      <h2 id="modalEditTokenTitle">Modifier le jeton</h2>
+      <input type="hidden" id="etHashPrefix">
+      <p class="help-text">Client : <strong id="etClient"></strong></p>
+      <div class="form-group"><span class="label">Permissions</span>
+        <div class="permission-list">
+          <label class="check"><input type="checkbox" id="etPermRead"> <span><strong>read</strong> Lire les coffres et secrets autorisés</span></label>
+          <label class="check"><input type="checkbox" id="etPermWrite"> <span><strong>write</strong> Créer des coffres, écrire et modifier des secrets</span></label>
+          <label class="check"><input type="checkbox" id="etPermAdmin"> <span><strong>admin</strong> Accès total à tous les coffres, jetons et policies</span></label>
+          <label class="check"><input type="checkbox" id="etPermWrap"> <span><strong>wrap</strong> Broker JIT : uniquement les 4 outils wrap. Exige des coffres autorisés et une policy explicite</span></label>
         </div>
-        <!-- Conteneur dynamique : les champs changent selon le type sélectionné -->
-        <div id="wsFields"></div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalWriteSecret')">Annuler</button>
-            <button class="btn btn-primary" onclick="doWriteSecret()">💾 Enregistrer</button>
-        </div>
-    </div>
-</div>
+      </div>
+      <div class="form-group">
+        <label for="etVaults">Coffres autorisés</label>
+        <input type="text" id="etVaults" autocomplete="off" placeholder="coffre-1, coffre-2">
+        <p class="help-text">Identifiants séparés par des virgules. Vide : seulement les coffres créés par ce jeton.</p>
+      </div>
+      <div class="form-group">
+        <label for="etPolicy">Policy</label>
+        <select id="etPolicy">
+          <option value="">— Aucune policy —</option></select>
+        <p class="help-text">« Aucune policy » retire toute restriction d’outil et de chemin.</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalEditToken"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doUpdateToken">Enregistrer</button>
+      </div>
+    </form>
+  </dialog>
 
-<!-- ═══════════════ MODAL — Créer token ═══════════════ -->
-<div id="modalCreateToken" class="modal-overlay">
-    <div class="modal">
-        <h2>🔑 Nouveau token</h2>
-        <div class="form-group">
-            <label for="ctName">Nom du client <span class="field-required">*</span></label>
-            <input type="text" id="ctName" placeholder="ex: mcp-agent-sre">
-            <div class="help-text">Identifiant unique de l'agent ou de l'utilisateur qui utilisera ce token.</div>
-        </div>
-        <div class="form-row">
-            <div class="form-group">
-                <label for="ctEmail">Email</label>
-                <input type="email" id="ctEmail" placeholder="admin@company.com">
-            </div>
-            <div class="form-group">
-                <label for="ctExpires">Expiration (jours)</label>
-                <input type="number" id="ctExpires" value="90" min="0" max="36500" step="1">
-                <div class="help-text">0 = pas d'expiration ; sinon 1 à 36500 jours</div>
-            </div>
-        </div>
-        <div class="form-group">
-            <label>Permissions <span class="help-icon" title="read = lecture seule&#10;write = lecture + écriture de secrets et vaults&#10;admin = accès total (tokens, policies, suppression)&#10;wrap = broker JIT uniquement (secret_wrap/revoke/lookup/status) — exige vaults autorisés + policy">ⓘ</span></label>
-            <div class="checkbox-group">
-                <label title="Accès en lecture aux vaults et secrets autorisés"><input type="checkbox" id="ctPermRead" checked> read</label>
-                <label title="Création de vaults, écriture et suppression de secrets"><input type="checkbox" id="ctPermWrite"> write</label>
-                <label title="Gestion des tokens, policies, suppression de vaults — accès total"><input type="checkbox" id="ctPermAdmin"> admin</label>
-                <label title="Broker JIT (mcp-mission) : uniquement secret_wrap / secret_revoke_wrap / secret_wrap_lookup / secret_wrap_status. Exige des vaults autorisés ET une policy avec allowed_tools + allowed_paths explicites."><input type="checkbox" id="ctPermWrap"> wrap</label>
-            </div>
-        </div>
-        <div class="form-group">
-            <label for="ctVaults">Vaults autorisés <span class="help-icon" title="Liste de vault_id séparés par des virgules.&#10;Si vide : le token n'accède qu'aux vaults qu'il a créés (isolation par propriétaire).">ⓘ</span></label>
-            <input type="text" id="ctVaults" placeholder="vault1, vault2">
-            <div class="help-text">Vide = accès uniquement aux vaults créés par ce token (isolation owner-based)</div>
-        </div>
-        <div class="form-group">
-            <label for="ctPolicy">Policy <span class="help-icon" title="Associe une policy de sécurité à ce token.&#10;La policy contrôle quels outils MCP sont accessibles et quels chemins de secrets sont autorisés.&#10;Sans policy : tous les outils sont accessibles.">ⓘ</span></label>
-            <select id="ctPolicy">
-                <option value="">— Aucune policy —</option>
-            </select>
-            <div class="help-text">Contrôle les outils MCP et les chemins de secrets accessibles</div>
-        </div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalCreateToken')">Annuler</button>
-            <button class="btn btn-primary" onclick="doCreateToken()">Créer</button>
-        </div>
-    </div>
-</div>
+  <dialog id="modalCreatePolicy" class="modal modal-lg" aria-labelledby="modalCreatePolicyTitle">
+    <form>
+      <h2 id="modalCreatePolicyTitle">Nouvelle policy</h2>
+      <div class="form-row">
+      <div class="form-group">
+        <label for="cpPolicyId">Identifiant <span class="field-required">*</span></label>
+        <input type="text" id="cpPolicyId" autocomplete="off" placeholder="agent-lecture">
+      </div>
+      <div class="form-group">
+        <label for="cpDescription">Description</label>
+        <input type="text" id="cpDescription" autocomplete="off">
+      </div>
+      </div>
+      <div class="form-group">
+        <label for="cpMode">Restriction des outils</label>
+        <select id="cpMode" data-change="policyMode">
+          <option value="allow">N’autoriser que certains outils</option>
+          <option value="deny">Bloquer certains outils</option>
+          <option value="none">Aucune restriction</option></select>
+      </div>
+      <div class="form-group"><span class="label" id="cpToolsLabel">Outils autorisés</span>
+        <p class="help-text" id="cpToolsHelp"></p>
+        <div id="cpToolsList" class="tools-checklist" role="group" aria-labelledby="cpToolsLabel"></div>
+      </div>
+      <div class="form-group"><span class="label">Règles de chemin (optionnel)</span>
+        <p class="help-text">La première règle dont le motif correspond au coffre s’applique. Sans règle : tous les chemins des coffres accessibles.</p>
+        <div id="cpPathRulesContainer"></div>
+        <button type="button" data-action="addPathRule">Ajouter une règle</button>
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalCreatePolicy"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doCreatePolicy">Créer la policy</button>
+      </div>
+    </form>
+  </dialog>
 
-<!-- ═══════════════ MODAL — Modifier token ═══════════════ -->
-<div id="modalEditToken" class="modal-overlay">
-    <div class="modal">
-        <h2>✏️ Modifier le token</h2>
-        <input type="hidden" id="etHashPrefix">
-        <div class="form-group">
-            <label>Permissions <span class="help-icon" title="read = lecture seule&#10;write = lecture + écriture&#10;admin = accès total&#10;wrap = broker JIT uniquement (exige vaults autorisés + policy)">ⓘ</span></label>
-            <div class="checkbox-group">
-                <label title="Accès en lecture"><input type="checkbox" id="etPermRead"> read</label>
-                <label title="Écriture de secrets et vaults"><input type="checkbox" id="etPermWrite"> write</label>
-                <label title="Accès total — tokens, policies, suppression"><input type="checkbox" id="etPermAdmin"> admin</label>
-                <label title="Broker JIT (mcp-mission) : uniquement les 4 outils wrap. Exige des vaults autorisés ET une policy explicite."><input type="checkbox" id="etPermWrap"> wrap</label>
-            </div>
-        </div>
-        <div class="form-group">
-            <label for="etVaults">Vaults autorisés <span class="help-icon" title="Vide = accès uniquement aux vaults créés par ce token">ⓘ</span></label>
-            <input type="text" id="etVaults" placeholder="vault1, vault2">
-            <div class="help-text">Vide = isolation par propriétaire (owner-based)</div>
-        </div>
-        <div class="form-group">
-            <label for="etPolicy">Policy <span class="help-icon" title="Contrôle les outils MCP et chemins de secrets accessibles.&#10;Sélectionnez « Aucune policy » pour retirer toute restriction.">ⓘ</span></label>
-            <select id="etPolicy">
-                <option value="">— Aucune policy —</option>
-            </select>
-            <div class="help-text">Contrôle les outils et chemins accessibles. Sélectionnez « Aucune » pour retirer.</div>
-        </div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalEditToken')">Annuler</button>
-            <button class="btn btn-primary" onclick="doUpdateToken()">💾 Enregistrer</button>
-        </div>
-    </div>
-</div>
+  <dialog id="modalPkiSetup" class="modal modal-lg" aria-labelledby="pkiSetupTitle">
+    <form>
+      <h2 id="pkiSetupTitle">Initialiser la PKI interne</h2>
+      <p id="pkiSetupReplayNotice" class="help-text preline"></p>
+      <div class="form-group">
+        <label for="pkiAcme">Serveur ACME</label>
+        <select id="pkiAcme">
+          <option value="true">Actif : des serveurs (ex. Caddy) obtiennent leurs certificats automatiquement</option>
+          <option value="false">Fermé : la PKI ne fait que signer des CSR et émettre à la main</option></select>
+      </div>
+      <div class="form-group">
+        <label for="pkiLabMode">Enrôlement des nouveaux clients ACME <span class="field-required">*</span></label>
+        <select id="pkiLabMode">
+          <option value="">— à choisir —</option>
+          <option value="false">Sur invitation (EAB) : recommandé hors banc de test</option>
+          <option value="true">Libre : tout client qui joint le serveur peut s’enrôler (bancs uniquement)</option></select>
+        <p class="help-text">Sans effet si ACME est fermé. Aucun choix par défaut : ce réglage ouvre ou ferme l’enrôlement.</p>
+      </div>
+      <div class="form-group">
+        <label for="pkiDomains">Domaines autorisés pour ACME</label>
+        <input type="text" id="pkiDomains" autocomplete="off" placeholder="*.example.com, example.com">
+        <p class="help-text">Requis si ACME est actif. Remplacent les domaines actuels du rôle ACME.</p>
+      </div>
+      <div class="form-group">
+        <label for="pkiLeafTtl">Durée maximale des certificats ACME</label>
+        <input type="text" id="pkiLeafTtl" autocomplete="off" value="720h" placeholder="720h">
+        <p class="help-text">Ex. 720h (30 jours). Sans effet si ACME est fermé.</p>
+      </div>
+      <div class="form-row">
+      <div class="form-group">
+        <label for="pkiRootTtl">Plafond de l’autorité racine</label>
+        <input type="text" id="pkiRootTtl" autocomplete="off" placeholder="vide : inchangé">
+      </div>
+      <div class="form-group">
+        <label for="pkiIntTtl">Plafond de l’autorité intermédiaire</label>
+        <input type="text" id="pkiIntTtl" autocomplete="off" placeholder="vide : inchangé">
+      </div>
+      </div>
+      <p class="help-text">Plafonds vides : ceux en place sont conservés (à la création : 87600h et 43800h). Les autorités existantes ne sont jamais remplacées.</p>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalPkiSetup"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doPkiSetup">Valider</button>
+      </div>
+    </form>
+  </dialog>
 
-<!-- ═══════════════ MODAL — Créer policy ═══════════════ -->
-<div id="modalCreatePolicy" class="modal-overlay">
-    <div class="modal modal-lg">
-        <h2>📋 Nouvelle policy</h2>
-        <div class="form-group">
-            <label for="cpPolicyId">Identifiant <span class="field-required">*</span></label>
-            <input type="text" id="cpPolicyId" placeholder="ex: agent-readonly, sre-full-access">
-            <div class="help-text">Identifiant unique. Sera référencé dans les tokens.</div>
-        </div>
-        <div class="form-group">
-            <label for="cpDescription">Description</label>
-            <input type="text" id="cpDescription" placeholder="ex: Accès lecture seule pour les agents de monitoring">
-        </div>
+  <dialog id="modalPkiRotate" class="modal" aria-labelledby="modalPkiRotateTitle">
+    <form>
+      <h2 id="modalPkiRotateTitle">Rotation de l’autorité intermédiaire</h2>
+      <p class="help-text">Une nouvelle autorité intermédiaire signe les prochains certificats. Les certificats déjà émis restent valides ; la racine ne change pas.</p>
+      <div class="form-group">
+        <label for="pkiRotateIntTtl">Durée de la nouvelle intermédiaire</label>
+        <input type="text" id="pkiRotateIntTtl" autocomplete="off" placeholder="vide : plafond actuel (ex. 8760h)">
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalPkiRotate"]'>Annuler</button>
+        <button type="button" class="danger" data-submit data-action="doPkiRotate">Effectuer la rotation</button>
+      </div>
+    </form>
+  </dialog>
 
-        <!-- Mode de restriction -->
-        <div class="form-group">
-            <label for="cpMode">Mode de restriction <span class="help-icon" title="Allow-list : seuls les outils cochés sont autorisés&#10;Deny-list : les outils cochés sont bloqués, le reste autorisé&#10;Aucune : pas de restriction sur les outils">ⓘ</span></label>
-            <select id="cpMode" onchange="_updateToolModeVisibility()">
-                <option value="deny">🚫 Deny-list — bloquer certains outils</option>
-                <option value="allow">✅ Allow-list — n'autoriser que certains outils</option>
-                <option value="none">🔓 Aucune restriction sur les outils</option>
-            </select>
-        </div>
+  <dialog id="modalPkiSignCsr" class="modal modal-lg" aria-labelledby="modalPkiSignCsrTitle">
+    <form>
+      <h2 id="modalPkiSignCsrTitle">Signer une CSR</h2>
+      <p class="help-text">La clé privée reste chez vous : seule la demande est envoyée. Un seul nom DNS, sous le domaine <code id="pkiSignCsrDomain">—</code>.</p>
+      <div class="form-group">
+        <label for="pkiSignCsrUsage">Usage du certificat</label>
+        <select id="pkiSignCsrUsage">
+          <option value="server">Serveur : présenté par un service TLS</option>
+          <option value="client">Client : présenté par un client TLS (ex. Patroni vers etcd)</option>
+          <option value="peer">Pair : serveur et client à la fois (ex. membre d’un quorum etcd)</option></select>
+        <p class="help-text">Client et pair exigent les droits <code>pki_sign_csr:client</code> et <code>pki_sign_csr:peer</code> (admin : tous).</p>
+      </div>
+      <div class="form-group">
+        <label for="pkiSignCsrPem">CSR (PEM) <span class="field-required">*</span></label>
+        <textarea id="pkiSignCsrPem" rows="4" class="mono-textarea" spellcheck="false" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalPkiSignCsr"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doPkiSignCsr">Signer</button>
+      </div>
+    </form>
+  </dialog>
 
-        <!-- Sélection des outils -->
-        <div class="form-group">
-            <label id="cpToolsLabel">🚫 Outils refusés</label>
-            <div class="help-text" id="cpToolsHelp">Les outils cochés seront bloqués. Tous les autres resteront accessibles.</div>
-            <div id="cpToolsList" class="tools-checklist"></div>
-        </div>
+  <dialog id="modalPkiIssue" class="modal" aria-labelledby="modalPkiIssueTitle">
+    <form>
+      <h2 id="modalPkiIssueTitle">Générer un certificat</h2>
+      <div class="form-group">
+        <label for="pkiIssueCn">Nom principal (FQDN) <span class="field-required">*</span></label>
+        <input type="text" id="pkiIssueCn" autocomplete="off" placeholder="www.example.com">
+        <p class="help-text">Sous un domaine autorisé de la PKI. Pas de joker en émission manuelle.</p>
+      </div>
+      <div class="form-group">
+        <label for="pkiIssueTtl">Durée</label>
+        <input type="text" id="pkiIssueTtl" autocomplete="off" value="720h" placeholder="720h">
+        <p class="help-text">Ex. 720h, 30m, 90d. Bornée par la durée maximale du rôle.</p>
+      </div>
+      <div class="form-group">
+        <label for="pkiIssueAltNames">Autres noms DNS</label>
+        <input type="text" id="pkiIssueAltNames" autocomplete="off" placeholder="api.example.com, api2.example.com">
+        <p class="help-text">Séparés par des virgules (optionnel).</p>
+      </div>
+      <div class="form-group">
+        <label for="pkiIssueIpSans">Adresses IP</label>
+        <input type="text" id="pkiIssueIpSans" autocomplete="off" placeholder="10.0.0.4, 10.0.0.5">
+        <p class="help-text">Séparées par des virgules (optionnel).</p>
+      </div>
+      <div class="warning-banner">La clé privée sera affichée une seule fois.</div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalPkiIssue"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doPkiIssue">Générer</button>
+      </div>
+    </form>
+  </dialog>
 
-        <!-- Règles de chemin -->
-        <div class="form-group">
-            <label>🛤️ Règles de chemin (optionnel) <span class="help-icon" title="Restreint l'accès aux secrets par chemin.&#10;Utilisez des patterns fnmatch (ex: shared/*, config/**)&#10;Si aucune règle : pas de restriction par chemin.">ⓘ</span></label>
-            <div class="help-text" style="margin-bottom:0.4rem">Contrôle quels chemins de secrets sont accessibles par vault. Sans règle = tout accessible.</div>
-            <div id="cpPathRulesContainer"></div>
-            <button type="button" class="btn btn-ghost btn-sm" onclick="addPathRule()" style="margin-top:0.4rem">+ Ajouter une règle de chemin</button>
-        </div>
+  <dialog id="modalSshSetup" class="modal" aria-labelledby="modalSshSetupTitle">
+    <form>
+      <h2 id="modalSshSetupTitle">Ajouter un rôle SSH</h2>
+      <input type="hidden" id="ssVaultId">
+      <div class="form-group">
+        <label for="ssRoleName">Nom du rôle <span class="field-required">*</span></label>
+        <input type="text" id="ssRoleName" autocomplete="off" placeholder="sre-deploy">
+      </div>
+      <div class="form-row">
+      <div class="form-group">
+        <label for="ssDefaultUser">Utilisateur par défaut</label>
+        <input type="text" id="ssDefaultUser" autocomplete="off" value="ubuntu">
+      </div>
+      <div class="form-group">
+        <label for="ssTtl">Durée du certificat</label>
+        <input type="text" id="ssTtl" autocomplete="off" value="30m">
+        <p class="help-text">Ex. 15m, 1h, 24h.</p>
+      </div>
+      <div class="form-group">
+        <label for="ssMaxTtl">Durée maximale</label>
+        <input type="text" id="ssMaxTtl" autocomplete="off" placeholder="Identique">
+        <p class="help-text">Ce qu’une signature peut demander au plus.</p>
+      </div>
+      </div>
+      <div class="form-group">
+        <label for="ssAllowedUsers">Utilisateurs autorisés <span class="field-required">*</span></label>
+        <input type="text" id="ssAllowedUsers" autocomplete="off" placeholder="deploy,admin">
+        <p class="help-text">Séparés par des virgules. « * » les autorise tous, root compris.</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalSshSetup"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doSshSetup">Configurer</button>
+      </div>
+    </form>
+  </dialog>
 
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalCreatePolicy')">Annuler</button>
-            <button class="btn btn-primary" onclick="doCreatePolicy()">📋 Créer la policy</button>
-        </div>
-    </div>
-</div>
+  <dialog id="modalSshSign" class="modal modal-lg" aria-labelledby="modalSshSignTitle">
+    <form>
+      <h2 id="modalSshSignTitle">Signer une clé SSH</h2>
+      <input type="hidden" id="sgVaultId">
+      <div class="form-row">
+      <div class="form-group">
+        <label for="sgRoleName">Rôle SSH <span class="field-required">*</span></label>
+        <select id="sgRoleName"></select>
+      </div>
+      <div class="form-group">
+        <label for="sgTtl">Durée du certificat</label>
+        <input type="text" id="sgTtl" autocomplete="off" placeholder="30m">
+        <p class="help-text">Vide : 30 min, ou moins si le rôle l’impose.</p>
+      </div>
+      </div>
+      <div class="form-group">
+        <label for="sgPublicKey">Clé publique SSH <span class="field-required">*</span></label>
+        <textarea id="sgPublicKey" rows="4" class="mono-textarea" spellcheck="false" placeholder="ssh-ed25519 AAAA…"></textarea>
+        <p class="help-text">Contenu de id_ed25519.pub. Ne collez jamais la clé privée.</p>
+      </div>
+      <div id="sgResult" data-volatile></div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalSshSign"]'>Fermer</button>
+        <button type="button" class="primary" data-submit data-action="doSshSign">Signer</button>
+      </div>
+    </form>
+  </dialog>
 
-<!-- ═══════════════ MODAL — PKI Setup (initialisation et rejeu, #217) ═══════════════ -->
-<div id="modalPkiSetup" class="modal-overlay">
-    <div class="modal modal-lg">
-        <h2>🔐 <span id="pkiSetupTitle">Initialiser la PKI interne</span></h2>
-        <div id="pkiSetupReplayNotice" class="help-text" style="white-space:pre-line"></div>
-        <div class="form-group">
-            <label for="pkiAcme">Serveur ACME</label>
-            <select id="pkiAcme">
-                <option value="true">Actif — des serveurs (ex. Caddy) obtiennent leurs certificats automatiquement</option>
-                <option value="false">Fermé — la PKI ne fait que signer des CSR et émettre à la main</option>
-            </select>
-        </div>
-        <div class="form-group">
-            <label for="pkiLabMode">Enrôlement des nouveaux clients ACME <span class="field-required">*</span></label>
-            <select id="pkiLabMode">
-                <option value="">— à choisir —</option>
-                <option value="false">Sur invitation (EAB) — recommandé hors banc de test</option>
-                <option value="true">Libre — tout client qui joint le serveur peut s'enrôler (bancs uniquement)</option>
-            </select>
-            <div class="help-text">Sans effet si ACME est fermé. Aucun choix par défaut : ce réglage ouvre ou ferme l'enrôlement.</div>
-        </div>
-        <div class="form-group">
-            <label for="pkiDomains">Domaines autorisés pour ACME</label>
-            <input type="text" id="pkiDomains" value="" placeholder="*.example.com, example.com">
-            <div class="help-text">Requis si ACME est actif. Remplacent les domaines actuels du rôle ACME.</div>
-        </div>
-        <div class="form-group">
-            <label for="pkiLeafTtl">Durée maximale des certificats ACME</label>
-            <input type="text" id="pkiLeafTtl" value="720h" placeholder="720h">
-            <div class="help-text">Ex. 720h (30 jours). Sans effet si ACME est fermé.</div>
-        </div>
-        <div class="form-row">
-            <div class="form-group">
-                <label for="pkiRootTtl">Plafond de l'autorité racine</label>
-                <input type="text" id="pkiRootTtl" value="" placeholder="vide = inchangé">
-            </div>
-            <div class="form-group">
-                <label for="pkiIntTtl">Plafond de l'autorité intermédiaire</label>
-                <input type="text" id="pkiIntTtl" value="" placeholder="vide = inchangé">
-            </div>
-        </div>
-        <div class="help-text">Plafonds vides : ceux en place sont conservés (à la création : 87600h et 43800h). Les autorités existantes ne sont jamais remplacées.</div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalPkiSetup')">Annuler</button>
-            <button class="btn btn-primary" onclick="doPkiSetup()">Valider</button>
-        </div>
-    </div>
-</div>
-
-<!-- ═══════════════ MODAL — PKI Rotation de l'intermédiaire (#217) ═══════════════ -->
-<div id="modalPkiRotate" class="modal-overlay">
-    <div class="modal">
-        <h2>🔄 Rotation de l'autorité intermédiaire</h2>
-        <div class="help-text">Une nouvelle autorité intermédiaire signe les prochains certificats. Les certificats déjà émis restent valides ; la racine ne change pas.</div>
-        <div class="form-group">
-            <label for="pkiRotateIntTtl">Durée de la nouvelle intermédiaire</label>
-            <input type="text" id="pkiRotateIntTtl" value="" placeholder="vide = plafond actuel (ex. 8760h)">
-        </div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalPkiRotate')">Annuler</button>
-            <button class="btn btn-warn" onclick="doPkiRotate()">Effectuer la rotation</button>
-        </div>
-    </div>
-</div>
-
-<!-- ═══════════════ MODAL — PKI Signature de CSR (#217) ═══════════════ -->
-<div id="modalPkiSignCsr" class="modal-overlay">
-    <div class="modal modal-lg">
-        <h2>✍️ Signer une CSR</h2>
-        <div class="help-text">La clé privée reste chez vous : seule la demande (CSR) est envoyée. Un seul nom DNS, sous le domaine <code id="pkiSignCsrDomain">—</code>.</div>
-        <div class="form-group">
-            <label for="pkiSignCsrUsage">Usage du certificat</label>
-            <select id="pkiSignCsrUsage">
-                <option value="server">Serveur — présenté par un service TLS (défaut)</option>
-                <option value="client">Client — présenté par un client TLS (ex. Patroni vers etcd)</option>
-                <option value="peer">Pair — serveur et client à la fois (ex. membre d'un quorum etcd)</option>
-            </select>
-            <div class="help-text">Client et pair exigent les droits <code>pki_sign_csr:client</code> / <code>pki_sign_csr:peer</code> (admin : tous).</div>
-        </div>
-        <div class="form-group">
-            <label for="pkiSignCsrPem">CSR (PEM) <span class="field-required">*</span></label>
-            <textarea id="pkiSignCsrPem" class="mono-textarea" rows="8" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>
-        </div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalPkiSignCsr')">Annuler</button>
-            <button class="btn btn-primary" onclick="doPkiSignCsr()">Signer</button>
-        </div>
-    </div>
-</div>
-
-<!-- ═══════════════ MODAL — PKI Émission de certificat ═══════════════ -->
-<div id="modalPkiIssue" class="modal-overlay">
-    <div class="modal">
-        <h2>📜 Générer un certificat</h2>
-        <div class="form-group">
-            <label for="pkiIssueCn">Common Name (FQDN) <span class="field-required">*</span></label>
-            <input type="text" id="pkiIssueCn" placeholder="www.cloud-temple.app">
-            <div class="help-text">Doit appartenir aux domaines autorisés de la PKI. Pas de wildcard en émission manuelle.</div>
-        </div>
-        <div class="form-group">
-            <label for="pkiIssueTtl">TTL</label>
-            <input type="text" id="pkiIssueTtl" value="720h" placeholder="720h">
-            <div class="help-text">Durée de validité (ex: 720h, 30m, 90d), bornée par le max_ttl du rôle.</div>
-        </div>
-        <div class="form-group">
-            <label for="pkiIssueAltNames">SANs DNS supplémentaires</label>
-            <input type="text" id="pkiIssueAltNames" placeholder="api.cloud-temple.app, api2.cloud-temple.app">
-            <div class="help-text">Noms DNS additionnels, séparés par des virgules (optionnel).</div>
-        </div>
-        <div class="form-group">
-            <label for="pkiIssueIpSans">SANs IP</label>
-            <input type="text" id="pkiIssueIpSans" placeholder="10.0.0.4, 10.0.0.5">
-            <div class="help-text">Adresses IP, séparées par des virgules (optionnel).</div>
-        </div>
-        <div class="help-text">⚠️ La clé privée sera affichée une seule fois — sauvegardez-la immédiatement.</div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalPkiIssue')">Annuler</button>
-            <button class="btn btn-primary" onclick="doPkiIssue()">Générer</button>
-        </div>
-    </div>
-</div>
-
-<!-- ═══════════════ MODAL — SSH CA Setup ═══════════════ -->
-<div id="modalSshSetup" class="modal-overlay">
-    <div class="modal">
-        <h2>🔏 Configurer SSH CA</h2>
-        <input type="hidden" id="ssVaultId">
-        <div class="form-group">
-            <label for="ssRoleName">Nom du rôle <span class="field-required">*</span></label>
-            <input type="text" id="ssRoleName" placeholder="ex: sre-deploy">
-            <div class="help-text">Identifiant du rôle SSH (ex: sre-deploy, dev-access)</div>
-        </div>
-        <div class="form-row">
-            <div class="form-group">
-                <label for="ssDefaultUser">Utilisateur par défaut</label>
-                <input type="text" id="ssDefaultUser" value="ubuntu" placeholder="ubuntu">
-            </div>
-            <div class="form-group">
-                <label for="ssTtl">TTL du certificat</label>
-                <input type="text" id="ssTtl" value="30m" placeholder="30m">
-                <div class="help-text">Ex: 15m, 1h, 24h</div>
-            </div>
-        </div>
-        <div class="form-group">
-            <label for="ssAllowedUsers">Utilisateurs autorisés <span class="help-icon" title="Liste d'utilisateurs SSH séparés par des virgules.&#10;* = tous les utilisateurs autorisés.">ⓘ</span></label>
-            <input type="text" id="ssAllowedUsers" value="*" placeholder="deploy,admin ou *">
-        </div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalSshSetup')">Annuler</button>
-            <button class="btn btn-primary" onclick="doSshSetup()">🔏 Configurer</button>
-        </div>
-    </div>
-</div>
-
-<!-- ═══════════════ MODAL — SSH Sign Key ═══════════════ -->
-<div id="modalSshSign" class="modal-overlay">
-    <div class="modal modal-lg">
-        <h2>✍️ Signer une clé SSH</h2>
-        <input type="hidden" id="sgVaultId">
-        <div class="form-row">
-            <div class="form-group">
-                <label for="sgRoleName">Rôle SSH <span class="field-required">*</span></label>
-                <select id="sgRoleName"></select>
-            </div>
-            <div class="form-group">
-                <label for="sgTtl">TTL du certificat</label>
-                <input type="text" id="sgTtl" value="30m" placeholder="30m">
-            </div>
-        </div>
-        <div class="form-group">
-            <label for="sgPublicKey">Clé publique SSH <span class="field-required">*</span></label>
-            <textarea id="sgPublicKey" rows="4" class="mono-textarea" placeholder="ssh-ed25519 AAAA... ou ssh-rsa AAAA..."></textarea>
-            <div class="help-text">Collez la clé publique SSH à signer (contenu de id_ed25519.pub ou id_rsa.pub)</div>
-        </div>
-        <div id="sgResult"></div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalSshSign')">Fermer</button>
-            <button class="btn btn-primary" onclick="doSshSign()">✍️ Signer</button>
-        </div>
-    </div>
-</div>
-
-<!-- ═══════════════ MODAL — SSH Operator JIT Access ═══════════════ -->
-<div id="modalOperatorSshAccess" class="modal-overlay">
-    <div class="modal modal-lg">
-        <h2>🔐 Demander un accès SSH JIT</h2>
-        <input type="hidden" id="ojProfileId">
-        <div class="card" style="padding:0.8rem;margin-bottom:0.8rem">
-            <table>
-                <tr><td style="color:var(--muted)">Cible imposée</td><td id="ojTarget">—</td></tr>
-                <tr><td style="color:var(--muted)">Principal imposé</td><td id="ojPrincipal">—</td></tr>
-                <tr><td style="color:var(--muted)">Durée imposée</td><td id="ojTtl">—</td></tr>
-            </table>
-        </div>
-        <div class="form-group">
-            <label for="ojPublicKey">Clé publique SSH <span class="field-required">*</span></label>
-            <textarea id="ojPublicKey" rows="4" class="mono-textarea" placeholder="ssh-ed25519 AAAA..."></textarea>
-            <div class="help-text">Seule une clé publique pré-enrôlée est acceptée. Aucune clé privée n'est envoyée.</div>
-        </div>
-        <div class="form-group">
-            <label for="ojReason">Motif opérationnel <span class="field-required">*</span></label>
-            <textarea id="ojReason" rows="3" placeholder="Ticket, incident ou opération justifiant l'accès"></textarea>
-        </div>
-        <div id="ojResult"></div>
-        <div class="modal-actions">
-            <button class="btn btn-ghost" onclick="closeModal('modalOperatorSshAccess')">Fermer</button>
-            <button class="btn btn-primary" onclick="doOperatorSshAccess()">🔐 Demander l'accès</button>
-        </div>
-    </div>
-</div>
-
-<!-- ═══════════════ SCRIPTS ═══════════════ -->
-<script src="/admin/static/js/config.js"></script>
-<script src="/admin/static/js/api.js"></script>
-<script src="/admin/static/js/dashboard.js"></script>
-<script src="/admin/static/js/vaults.js"></script>
-<script src="/admin/static/js/expires.js"></script>
-<script src="/admin/static/js/tokens.js"></script>
-<script src="/admin/static/js/policies.js"></script>
-<script src="/admin/static/js/activity.js"></script>
-<script src="/admin/static/js/pki.js"></script>
-<script src="/admin/static/js/app.js"></script>
+  <dialog id="modalOperatorSshAccess" class="modal modal-lg" aria-labelledby="modalOperatorSshAccessTitle">
+    <form>
+      <h2 id="modalOperatorSshAccessTitle">Demander un accès SSH JIT</h2>
+      <input type="hidden" id="ojProfileId">
+      <dl class="imposed">
+        <dt>Cible imposée</dt><dd id="ojTarget">—</dd>
+        <dt>Principal imposé</dt><dd id="ojPrincipal">—</dd>
+        <dt>Durée imposée</dt><dd id="ojTtl">—</dd>
+      </dl>
+      <div class="form-group">
+        <label for="ojPublicKey">Clé publique SSH <span class="field-required">*</span></label>
+        <textarea id="ojPublicKey" rows="4" class="mono-textarea" spellcheck="false" placeholder="ssh-ed25519 AAAA…"></textarea>
+        <p class="help-text">Seule une clé publique pré-enrôlée est acceptée. Aucune clé privée n’est envoyée.</p>
+      </div>
+      <div class="form-group">
+        <label for="ojReason">Motif opérationnel <span class="field-required">*</span></label>
+        <textarea id="ojReason" rows="4" class="mono-textarea" spellcheck="false" placeholder="Ticket, incident ou opération justifiant l’accès"></textarea>
+      </div>
+      <div id="ojResult" data-volatile></div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalOperatorSshAccess"]'>Fermer</button>
+        <button type="button" class="primary" data-submit data-action="doOperatorSshAccess">Demander l’accès</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

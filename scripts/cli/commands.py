@@ -625,21 +625,24 @@ def ssh_request_cmd(ctx, profile_id, public_key_file, key_data, reason, output_j
 @click.option("--users", default="*", help="Utilisateurs autorisés (virgules, *=tous)")
 @click.option("--default-user", default="ubuntu", help="Utilisateur par défaut")
 @click.option("--ttl", default="30m", help="TTL des certificats")
+@click.option("--max-ttl", default="", help="Durée maximale qu'une signature peut demander (défaut : --ttl)")
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
 @click.pass_context
-def ssh_setup_cmd(ctx, vault_id, role_name, users, default_user, ttl, output_json):
+def ssh_setup_cmd(ctx, vault_id, role_name, users, default_user, ttl, max_ttl, output_json):
     """Configurer un rôle SSH CA.
 
     \b
     Exemples :
       ssh setup prod-servers sre-role --users deploy,admin --ttl 15m
+      ssh setup prod-servers sre-role --users deploy --ttl 30m --max-ttl 8h
     """
     async def _run():
         client = MCPClient(ctx.obj["url"], ctx.obj["token"])
-        result = await client.call_tool("ssh_ca_setup", {
-            "vault_id": vault_id, "role_name": role_name,
-            "allowed_users": users, "default_user": default_user, "ttl": ttl,
-        })
+        args = {"vault_id": vault_id, "role_name": role_name,
+                "allowed_users": users, "default_user": default_user, "ttl": ttl}
+        if max_ttl:
+            args["max_ttl"] = max_ttl
+        result = await client.call_tool("ssh_ca_setup", args)
         if output_json:
             show_json(result)
         else:
@@ -652,7 +655,7 @@ def ssh_setup_cmd(ctx, vault_id, role_name, users, default_user, ttl, output_jso
 @click.argument("role_name")
 @click.option("--key", "-k", "public_key_file", type=click.Path(exists=True), help="Fichier clé publique SSH")
 @click.option("--key-data", default=None, help="Clé publique SSH (texte)")
-@click.option("--ttl", default="30m", help="TTL du certificat")
+@click.option("--ttl", default="", help="TTL du certificat (défaut : 30m, ou moins si le rôle l'impose)")
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
 @click.pass_context
 def ssh_sign_cmd(ctx, vault_id, role_name, public_key_file, key_data, ttl, output_json):
@@ -673,10 +676,10 @@ def ssh_sign_cmd(ctx, vault_id, role_name, public_key_file, key_data, ttl, outpu
         return
     async def _run():
         client = MCPClient(ctx.obj["url"], ctx.obj["token"])
-        result = await client.call_tool("ssh_sign_key", {
-            "vault_id": vault_id, "role_name": role_name,
-            "public_key": pub_key, "ttl": ttl,
-        })
+        args = {"vault_id": vault_id, "role_name": role_name, "public_key": pub_key}
+        if ttl:
+            args["ttl"] = ttl
+        result = await client.call_tool("ssh_sign_key", args)
         if output_json:
             show_json(result)
         else:
@@ -969,7 +972,7 @@ def pki_revoke_cmd(ctx, serial_number, output_json):
 
 
 @pki_group.command("rotate")
-@click.option("--keep-old/--no-keep-old", default=True, help="Conserver l'ancien issuer")
+@click.option("--keep-old/--no-keep-old", default=True, help="Laisser l'ancien issuer émettre (--no-keep-old : il ne publie plus que ses révocations)")
 @click.option("--overlap", default="48h", help="Durée de chevauchement documentée")
 @click.option("--int-ttl", default=None,
               help="Durée du nouvel intermédiaire (ex. 8760h). Omis : plafond actuel conservé.")
@@ -979,7 +982,7 @@ def pki_rotate_cmd(ctx, keep_old, overlap, int_ttl, output_json):
     """Rotation sans coupure de la CA intermédiaire.
 
     \b
-    Les certificats existants restent valides si --keep-old (défaut).
+    Les certificats existants restent valides dans les deux cas.
     Les nouvelles émissions utilisent le nouvel issuer immédiatement.
     """
     async def _run():

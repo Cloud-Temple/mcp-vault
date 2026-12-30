@@ -203,7 +203,7 @@ def test_upload_reste_reactif_pendant_une_compression_lente(coffre, monkeypatch)
     boucle avant même qu'un octet parte vers S3.
     """
     barriere = Barriere(retour=(b"archive", "empreinte"))
-    monkeypatch.setattr(s3_sync, "_snapshot_and_archive", barriere)
+    monkeypatch.setattr(s3_sync, "_archive", barriere)
     monkeypatch.setattr(s3_sync, "_put_archive_blocking", lambda *a: None)
 
     async def scenario():
@@ -244,6 +244,8 @@ def test_upload_des_cles_openbao_reste_reactif(coffre, monkeypatch):
     barriere = Barriere(retour=True)
     monkeypatch.setattr(ob_lifecycle, "get_settings", lambda: _settings(coffre))
     monkeypatch.setattr(ob_lifecycle, "_upload_encrypted_keys_to_s3", barriere)
+    # Contrôle du stockage avant initialisation (v0.31.0) : testé à part, sur un vrai S3 local.
+    monkeypatch.setattr(ob_lifecycle, "_check_keys_storage_ready", lambda: None)
 
     client = MagicMock()
     client.sys.is_initialized.return_value = False

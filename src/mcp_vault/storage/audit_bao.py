@@ -6,10 +6,21 @@ from .audit_pg import append, current_audit_call, current_audit_effects
 from .postgres import MetadataUnavailable
 
 
-async def bao_step(operation, *, compensation=False):
+async def bao_step(operation, *, compensation=False, blocking=False):
+    """`blocking` : opération longue (génération de clé), exécutée dans un thread.
+
+    Les autres restent dans la boucle, volontairement : 0,4 à 2,5 ms mesurées, et
+    aucune suspension entre l'autorisation et l'accès au coffre (v0.31.0).
+    """
+    async def execute():
+        if blocking:
+            from ..async_offload import run_blocking
+            return await run_blocking(operation)
+        return operation()
+
     call = current_audit_call.get()
     if call is None:
-        return operation()  # Backend historique ou contrôle opérateur hors requête.
+        return await execute()  # Backend historique ou contrôle opérateur hors requête.
     step_id = str(uuid.uuid4())
     phase = "compensation_outcome" if compensation else "bao_step_outcome"
     effects = current_audit_effects.get()
@@ -19,7 +30,7 @@ async def bao_step(operation, *, compensation=False):
         effects["dispatched"] = True
         effects["steps"] += 1
     try:
-        result = operation()
+        result = await execute()
     except BaseException:
         # Le transport peut avoir perdu l'ACK après l'effet ; pas de failed certain.
         try:

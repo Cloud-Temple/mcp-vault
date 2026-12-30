@@ -1,6 +1,6 @@
 # Documentation Technique — MCP Vault
 
-> **Version** : 0.30.0 | **Date** : 2026-12-08 | **Auteur** : Cloud Temple
+> **Version** : 0.31.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
 > **Licence** : Apache 2.0 | **Statut** : ✅ Production-ready (audit V2.1 complété + PKI interne v0.5.1)
 
 ---
@@ -87,7 +87,7 @@ Les requêtes traversent 6 couches middleware dans cet ordre :
 | 4   | `LoggingMiddleware`     | Log stderr + ring buffer mémoire      | Toutes les requêtes HTTP        |
 | 5   | `MCPServer`             | Outils MCP via Streamable HTTP        | `/mcp`                          |
 
-`PkiMiddleware` (v0.5.0) est la couche la plus externe — intercepte avant l'auth. Les endpoints `/acme/*` et `/pki/ca/*.pem` sont délibérément non-authentifiés (standard PKI/ACME). Sécurité : anti-traversal path, validation query string, `follow_redirects=False`.
+`PkiMiddleware` (v0.5.0) est la couche la plus externe — intercepte avant l'auth. Les endpoints `/acme/*` et `/pki/ca/*.pem` sont délibérément non-authentifiés (standard PKI/ACME). Sécurité : anti-traversal path (`%` refusé), validation query string, `follow_redirects=False`, corps ≤ 64 Kio, GET/HEAD/POST seuls (GET/HEAD pour `/pki/ca/*`).
 
 Le transport MCP v0.21.0 repose sur `mcp==2.2.0`, sert le protocole moderne
 `2026-07-28` et les clients legacy jusqu'à `2025-11-25`, avec
@@ -144,6 +144,7 @@ Utilise `pydantic-settings` pour charger la configuration depuis les variables d
 | `S3_CONNECT_TIMEOUT`     | `5`                       | Plafond de connexion S3 (s) — issue #110 |
 | `S3_READ_TIMEOUT`        | `30`                      | Plafond d'inactivité socket S3 (s) — pas une durée totale de transfert |
 | `S3_MAX_ATTEMPTS`        | `2`                       | Nombre TOTAL de tentatives S3 (`total_max_attempts`, 1 = aucun retry) |
+| `S3_CONDITIONAL_WRITES`  | `true`                    | Premier démarrage : dépôt des clés sans écrasement (`If-None-Match`). `false` seulement si le stockage ne le prend pas en charge et qu'un seul premier démarrage a lieu à la fois |
 | `UVICORN_GRACEFUL_TIMEOUT` | `10`                    | Plafond du pré-drain des connexions à l'arrêt (s) — issue #110 |
 | `S3_REGION_NAME`         | `fr1`                     | Région S3                   |
 | `OPENBAO_ADDR`           | `http://127.0.0.1:8200`   | Adresse OpenBao             |
@@ -151,7 +152,7 @@ Utilise `pydantic-settings` pour charger la configuration depuis les variables d
 | `OPENBAO_THRESHOLD`      | `1`                       | Seuil de déverrouillage     |
 | `OPENBAO_DATA_DIR`       | `/openbao/file`           | Répertoire file backend     |
 | `OPENBAO_CONFIG_DIR`     | `/openbao/config`         | Répertoire config HCL       |
-| `VAULT_S3_PREFIX`        | `_storage`                | Préfixe S3 pour le sync     |
+| `VAULT_S3_PREFIX`        | `_storage`                | Préfixe S3 pour le sync. N'isole PAS deux instances : **un bucket par instance** |
 | `VAULT_S3_SYNC_INTERVAL` | `60`                      | Intervalle sync en secondes |
 | `PKI_BASE_URL`           | *(vide)*                  | Override URL base PKI (ACME directory, CDPs). Utile en test Docker : `http://mcp-vault:8030`. Doit être http(s)://. |
 | `PKI_CSR_DOMAIN`         | *(vide)*                  | Domaine parent de `pki_sign_csr` (#206) : un seul nom DNS, sous-domaine strict. Vide = signature de CSR **désactivée**. Instance DBaaS : `dbaas.cloud-temple.app`. |
@@ -324,8 +325,8 @@ Utilise les `contextvars` Python pour injecter les infos du token sans dépendre
 - `admin` → accès à **tous** les vaults
 - La comparaison est **case-sensitive** et **exacte** (pas de wildcard)
 - `admin` implique `read` et `write`
-- Si le vault n'existe pas encore (création) → accès autorisé
-- Si le vault n'a pas de `_vault_meta` (legacy) → accès autorisé
+- Si le vault n'existe pas → accès refusé, sauf pour `vault_create` (`creating=True`, v0.31.0)
+- Si le vault n'a pas de `_vault_meta` (legacy) → accès refusé hors administrateur
 
 **Owner-based isolation** :
 Quand `allowed_resources` est vide (par défaut), `check_access()` vérifie la propriété
@@ -335,7 +336,7 @@ d'autres tokens. La sémantique est désormais "vide = mes vaults".
 
 **Durcissement canonicalisation `vault_id` (2026-07-23)** : un `vault_id` non canonique
 (ex. slash final) faisait traiter `check_vault_owner()` comme "vault inexistant" → accès
-autorisé (règle "si le vault n'existe pas encore → accès autorisé" ci-dessus, détournée),
+autorisé (règle d'alors : "si le vault n'existe pas encore → accès autorisé", supprimée en v0.31.0),
 alors qu'OpenBao/hvac normalisent ce même `vault_id` vers le même mount réel — contournement
 complet de l'isolation owner-based. `check_access(resource_id)` valide désormais
 `is_valid_vault_id()` (`vault_ids.py`, module feuille sans dépendance, `fullmatch`) avant
@@ -451,7 +452,7 @@ configurés pour un autre vault.
 
 | Opération                                        | Description                                                        |
 | ------------------------------------------------ | ------------------------------------------------------------------ |
-| `setup_ssh_ca(vault_id, role, users, user, ttl)` | Monte le SSH engine + génère la CA + crée le rôle                  |
+| `setup_ssh_ca(vault_id, role, users, user, ttl, max_ttl)` | Monte le SSH engine + génère la CA + crée le rôle                  |
 | `sign_ssh_key(vault_id, role, public_key, ttl)`  | Signe une clé publique → certificat éphémère avec serial number    |
 | `get_ca_public_key(vault_id)`                    | Retourne la clé publique CA + snippet sshd_config pour déploiement |
 | `list_ssh_roles(vault_id)`                       | Liste les rôles SSH CA configurés dans le vault                    |
@@ -464,6 +465,8 @@ configurés pour un autre vault.
 | **Vault** | Mount SSH CA dédié par vault        | CA cryptographiquement isolées                   |
 | **Token** | `vault_ids` dans le token MCP       | Accès aux outils SSH restreint au vault autorisé |
 | **Rôle**  | `allowed_users` + `ttl` + `max_ttl` | Contrôle fin de qui peut signer quel cert        |
+
+**Durée maximale** *(v0.31.0)* : `max_ttl` du rôle, sinon son `ttl`. La règle vaut aussi pour les rôles antérieurs, qui n’ont pas de `max_ttl` et pour lesquels OpenBao ne connaît que son plafond système (768 h). Au-delà, `ssh_sign_key` répond `ttl_exceeds_role_max` sans remettre de certificat. Sans durée demandée : 30 min, ou le maximum du rôle s’il est plus court. Le parcours opérateur JIT borne sa durée dans son profil.
 
 **Workflow typique** :
 1. `ssh_ca_setup("llmaas-infra", "adminct", allowed_users="adminct", ttl="1h")`
@@ -529,14 +532,16 @@ CA interne souveraine basée sur l'engine PKI d'OpenBao. CA globale (non par vau
 | `get_pki_role_info(role_name)` | Détails rôle (domaines, TTL, flags TLS) |
 | `list_issued_certs(limit, offset)` | Inventaire paginé des certificats émis |
 | `revoke_cert(serial_number)` | Révocation + CRL + sync S3 forcée |
-| `rotate_intermediate(keep_old_issuer, overlap_ttl, int_ttl)` | Rotation CA intermédiaire sans coupure + sync S3 ; durée optionnelle (#206) |
+| `rotate_intermediate(keep_old_issuer, overlap_ttl, int_ttl)` | Rotation CA intermédiaire sans coupure + sync S3 ; durée optionnelle (#206). `keep_old_issuer=False` : l’ancienne autorité n’émet plus, sans être supprimée |
 | `sign_csr(csr_pem)` | Signature d'une CSR sous le rôle restreint `csr-servers` (#206) — aucune clé privée générée, reçue ni rendue |
 
 **Sécurité** : validation regex `serial_number` (`^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2})+$`), validation FQDN/wildcard `allowed_domains`, `asyncio.Lock` sur `setup_pki_ca`, `follow_redirects=False` dans httpx.
 
 **Durées des autorités** *(#206, #214)*. `root_ttl` et `int_ttl` fixent la durée des certificats lors de la création et le `max_lease_ttl` des mounts. Au rejeu, le setup conserve les certificats d’autorité et règle les plafonds explicitement fournis. Une durée omise conserve le plafond existant. Les défauts à la création sont `87600h` pour la racine et `43800h` pour l’intermédiaire. La rotation explicite applique `int_ttl` au nouveau certificat et à son mount. Les durées doivent respecter `leaf_ttl < int_ttl < root_ttl`. OpenBao 2.5.1 peut tronquer le certificat au plafond du mount ou signer un intermédiaire qui survit à la racine. MCP Vault refuse alors l’import (`ttl_truncated` ou `issuer_expires_too_soon`) et conserve le plafond intermédiaire.
 
-**CRL intermédiaire.** Le setup active la publication, fixe une durée de validité de `168h` et demande à OpenBao de renouveler la liste de révocation quand il reste `72h` ou moins. Sur une PKI existante, rejouer le setup après la mise à niveau applique le réglage et régénère une CRL absente, expirée ou de durée différente avec le même émetteur. `pki_ca_public_key` renvoie l’échéance `crl_next_update` au format ISO 8601 UTC, ou `null` si la CRL est indisponible. La même échéance est lisible dans `/pki/ca/crl.pem` avec `openssl crl -noout -nextupdate`. La façade publie la CRL de l’intermédiaire courant.
+**CRL intermédiaire.** Le setup active la publication, fixe une durée de validité de `168h` et demande à OpenBao de renouveler la liste de révocation quand il reste `72h` ou moins. Sur une PKI existante, rejouer le setup après la mise à niveau applique le réglage et régénère une CRL absente, expirée ou de durée différente avec le même émetteur. `pki_ca_public_key` renvoie l’échéance `crl_next_update` au format ISO 8601 UTC, ou `null` si la CRL est indisponible. La même échéance est lisible dans `/pki/ca/crl.pem` avec `openssl crl -noout -nextupdate`.
+
+**Plusieurs autorités, plusieurs listes** *(v0.31.0)* : OpenBao tient une CRL par autorité, signée par elle. `/pki/ca/crl.pem` les publie toutes, à la suite : celle de l’intermédiaire courant d’abord, puis celles des précédents. OpenSSL (`-CRLfile`) charge tous les blocs. Un lecteur qui s’arrête au premier (`openssl crl`, par exemple) ne voit que l’autorité courante et doit être adapté. Si une seule liste est illisible, la façade répond 502 : une liste incomplète ferait passer pour valides des certificats révoqués. `pki_revoke_cert` ne rend `crl_updated: true` qu’après avoir trouvé le certificat dans la liste signée par sa propre autorité, signature vérifiée. Une autorité supprimée par une version antérieure (`keep_old_issuer=False`) n’a plus de liste, et la révocation de ses certificats n’est pas publiée. OpenBao conserve toutefois sa clé : réimporter son certificat, présent dans la chaîne de tout certificat qu’elle a émis (`bao write _sys_pki_int/issuers/import/cert pem_bundle=@ancienne.pem`, avec un accès direct à OpenBao), puis révoquer de nouveau chaque certificat concerné publie leur révocation.
 
 **Jamais de troncature silencieuse** *(#206)* : `pki_issue_cert` et `pki_sign_csr` comparent le certificat rendu à la durée demandée (référence prise avant l'appel, tolérance 1 s = précision X.509) ; un certificat plus court n'est pas remis (`ttl_truncated`), sa clé non plus. Une feuille qui dépasserait un certificat de sa chaîne — y compris sur une PKI héritée dont l'intermédiaire survit à la racine — est refusée (`issuer_expires_too_soon`) : il faut faire tourner l'intermédiaire au moins une durée de feuille avant sa fin (90 jours pour la cible DBaaS).
 
@@ -815,6 +820,7 @@ le fichier JSONL local ; le ring buffer mémoire n'est qu'un cache de lecture
 │  │ • Perdu au restart           │  │ • Persistant (volume)  │  │
 │  │ • Chargé depuis JSONL        │  │ • Append-only          │  │
 │  │   au startup                 │  │ • Local, PAS sur S3    │  │
+│  │                              │  │ • Rotation 50 Mio × 5  │  │
 │  └──────────────────────────────┘  └────────────────────────┘  │
 └────────────────────────────────────────────────────────────────┘
 ```
@@ -822,6 +828,7 @@ le fichier JSONL local ; le ring buffer mémoire n'est qu'un cache de lecture
 **Singleton** :
 - `init_audit_store()` → Appelé au startup (dans `lifecycle.py`, après PolicyStore)
 - `get_audit_store()` → Getter singleton
+- `log_anonymous_refusal(tool, reason)` → Refus sans identité, regroupés par motif et par minute (v0.31.0)
 - `log_audit(tool, status, vault_id, detail, duration_ms, client_name)` → Helper global
 
 **Chaque entrée d'audit contient** :

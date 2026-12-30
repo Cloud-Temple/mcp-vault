@@ -1,6 +1,6 @@
 # Architecture — MCP Vault
 
-> **Version** : 0.30.0 | **Date** : 2026-12-08 | **Auteur** : Cloud Temple
+> **Version** : 0.31.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
 > **Projet** : mcp-vault | **Licence** : Apache 2.0  
 > **Statut** : ✅ Implémenté — Production-ready (PKI interne v0.5.x + C18 v0.6.x)
 
@@ -764,8 +764,8 @@ légitime inclus). Voir CHANGELOG.md pour le détail complet.
 
 | Outil                                                                    | Perm  | Description                                                                 |
 | ------------------------------------------------------------------------ | ----- | --------------------------------------------------------------------------- |
-| `ssh_ca_setup(vault_id, role_name, allowed_users?, default_user?, ttl?)` | write | Configure une CA SSH + rôle dans un vault (crée le mount SSH si inexistant) |
-| `ssh_sign_key(vault_id, role_name, public_key, valid_principals?, ttl?)` | read  | Signe une clé publique SSH → retourne un certificat éphémère                |
+| `ssh_ca_setup(vault_id, role_name, allowed_users?, default_user?, ttl?, max_ttl?)` | write | Configure une CA SSH + rôle dans un vault (crée le mount SSH si inexistant) |
+| `ssh_sign_key(vault_id, role_name, public_key, valid_principals?, ttl?)` | read  | Signe une clé publique SSH, au plus pour la durée maximale du rôle |
 | `ssh_ca_public_key(vault_id)`                                            | read  | Récupère la clé publique CA (pour `TrustedUserCAKeys` sur les serveurs)     |
 | `ssh_ca_list_roles(vault_id)`                                            | read  | Liste les rôles SSH CA configurés dans un vault                             |
 | `ssh_ca_role_info(vault_id, role_name)`                                  | read  | Détails d'un rôle (TTL, allowed_users, extensions, etc.)                    |
@@ -1336,7 +1336,13 @@ Le système d'audit trace **toutes** les opérations MCP — et, depuis v0.7.0 (
 
 **Statuts possibles** : `ok`, `created`, `deleted`, `updated`, `error`, `denied`.
 
-**Filtres combinables** dans `audit_log` : limit, client, vault_id, tool (wildcards), category, status, since (ISO 8601).
+**Filtres combinables** dans `audit_log` : limit, client, vault_id, tool (wildcards), category, status, since (ISO 8601, comparée comme une date ; refusée si elle est invalide).
+
+**Depuis v0.31.0 :**
+- **API REST** : chaque action laisse une trace et une seule, réussie, refusée ou en erreur (#225). Si le traitement n'en écrit pas, le routeur en écrit une avec l'outil, le coffre et le code HTTP, jamais le contenu.
+- **Refus sans identité** : une ligne par motif et par minute, puis le nombre de refus omis. Un appelant anonyme ne peut plus chasser l'historique ni remplir le disque.
+- **Rotation** : `audit-mcp.jsonl` passe en `.1` à 50 Mio, et `.1` à `.5` sont conservés. Au-delà, les plus anciens sont supprimés : exporter le journal si une durée de conservation est exigée.
+- **Panne d'écriture** (profil S3) : l'opération n'est pas refusée ; l'échec est compté (`write_errors`) et écrit sur stderr. Le profil PostgreSQL, lui, refuse l'opération si l'audit est indisponible.
 
 **Intégration** :
 - Le helper `_r(tool, result)` dans `server.py` appelle `log_audit()` après chaque opération MCP et retourne le résultat inchangé — audit systématique sans modifier la logique métier.
@@ -1822,13 +1828,14 @@ OPENBAO_CONFIG_DIR=/openbao/config
 S3_CONNECT_TIMEOUT=5
 S3_READ_TIMEOUT=30
 S3_MAX_ATTEMPTS=2
+S3_CONDITIONAL_WRITES=true   # premier démarrage : ne jamais écraser des clés existantes
 UVICORN_GRACEFUL_TIMEOUT=10
 S3_ENDPOINT_URL=https://your-s3-endpoint.example.com
 S3_ACCESS_KEY_ID=your_access_key_here
 S3_SECRET_ACCESS_KEY=your_secret_key_here
 S3_BUCKET_NAME=your-bucket-name
 S3_REGION_NAME=fr1
-VAULT_S3_PREFIX=_storage
+VAULT_S3_PREFIX=_storage     # un bucket par instance : ce préfixe n'isole pas les clés
 VAULT_S3_SYNC_INTERVAL=60
 ```
 
@@ -2825,12 +2832,15 @@ Le Caddyfile injecte les headers de sécurité suivants sur toutes les réponses
 | `X-Frame-Options`               | `DENY`                                                                        | Empêche l'intégration en iframe (clickjacking)|
 | `Referrer-Policy`               | `strict-origin-when-cross-origin`                                             | Limite les informations envoyées au referer   |
 | `X-XSS-Protection`              | `1; mode=block`                                                               | Active le filtre XSS du navigateur (legacy)   |
-| `Content-Security-Policy`       | `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;` | Restreint les sources de contenu |
+| `Content-Security-Policy`       | `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` | Restreint les sources de contenu |
 | `-Server`                       | *(supprimé)*                                                                  | Masque l'identité du serveur Caddy            |
 
-> **Note** : `unsafe-inline` est nécessaire dans `script-src` et `style-src`
-> car la SPA admin utilise du JavaScript et CSS inline. C'est mitigé par le fait
-> que la console admin est protégée par authentification Bearer.
+> **Note (v0.31.0)** : aucun `unsafe-inline`. La console ne contient ni script,
+> ni gestionnaire d'événement, ni style en ligne : chaque bouton déclare une
+> action (`data-action`) résolue dans une liste fermée (`static/js/app.js`).
+> L'application (`admin/middleware.py`) pose la même CSP, pour rester protégée
+> derrière une autre façade. `tests/js/console_socle_contract.test.js` vérifie
+> l'absence de code en ligne et l'égalité des deux politiques.
 
 #### 11.6.6 Configuration réseau et timeouts
 

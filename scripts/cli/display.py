@@ -289,6 +289,7 @@ def show_ssh_result(result: dict):
         console.print(f"  Users     : {result.get('allowed_users', '?')}")
         console.print(f"  Default   : {result.get('default_user', '?')}")
         console.print(f"  TTL       : {result.get('ttl', '?')}")
+        console.print(f"  Maximum   : {result.get('max_ttl', '?')}")
         return
 
     # Sign key
@@ -801,6 +802,8 @@ def show_pki_result(result: dict):
     if "serial_number" in result and "crl_updated" in result:
         show_success(f"Certificat révoqué : {result['serial_number']}")
         console.print(f"  CRL mise à jour : {result.get('crl_updated', False)}")
+        if result.get("message"):
+            show_warning(result["message"])
         if result.get("s3_sync_ok") is False:
             show_warning("S3 sync échouée — CRL peut être obsolète en S3")
         return
@@ -808,6 +811,8 @@ def show_pki_result(result: dict):
     # Rotation intermédiaire
     if "new_issuer_id" in result:
         show_success("Rotation intermédiaire effectuée")
+        if result.get("message"):
+            show_warning(result["message"])
         table = Table(show_header=False)
         table.add_column("Champ", style="cyan bold", min_width=22)
         table.add_column("Valeur")

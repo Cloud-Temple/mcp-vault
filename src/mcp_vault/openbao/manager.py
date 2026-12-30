@@ -54,6 +54,23 @@ def get_hvac_client() -> Optional[hvac.Client]:
     return _client
 
 
+# Délais (connexion, lecture) en secondes. Les opérations courantes prennent quelques
+# millisecondes et tournent dans la boucle : un OpenBao figé ne doit pas la bloquer
+# 30 s (défaut hvac). Les générations de clés, longues, passent par un client dédié.
+HVAC_TIMEOUT = (2, 10)
+HVAC_KEYGEN_TIMEOUT = (2, 60)
+
+
+def for_key_generation(client):
+    """Client à délai long, même jeton, pour une génération de clé hors de la boucle.
+
+    Un client autre que le singleton (doublure de test, client éphémère) est rendu tel quel.
+    """
+    if client is None or client is not _client:
+        return client
+    return hvac.Client(url=client.url, token=client.token, timeout=HVAC_KEYGEN_TIMEOUT)
+
+
 def set_hvac_client(client: hvac.Client):
     """
     Remplace le client hvac singleton.
@@ -91,7 +108,7 @@ async def start_openbao() -> bool:
 
     if await _is_openbao_reachable():
         logger.info("♻️ OpenBao déjà joignable — réutilisation de l'instance existante")
-        _client = hvac.Client(url=settings.openbao_addr)
+        _client = hvac.Client(url=settings.openbao_addr, timeout=HVAC_TIMEOUT)
         return True
 
     from .config import generate_hcl_config
@@ -133,7 +150,7 @@ async def start_openbao() -> bool:
                 logger.info(
                     f"✅ OpenBao écoute (HTTP {resp.status_code}, tentative {attempt + 1})"
                 )
-                _client = hvac.Client(url=settings.openbao_addr)
+                _client = hvac.Client(url=settings.openbao_addr, timeout=HVAC_TIMEOUT)
                 return True
         except Exception:
             pass

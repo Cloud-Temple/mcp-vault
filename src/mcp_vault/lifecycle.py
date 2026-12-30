@@ -253,7 +253,10 @@ def _check_local_data_status(data_dir: Path) -> bool:
         and data_dir.exists()
         and any(
             f for f in data_dir.iterdir()
-            if f.name not in (".gitkeep", _RESTORE_MARKER_FILENAME, _RESTORE_STAGING_DIRNAME)
+            # `lost+found` : créé par ext4 à la racine d'un volume neuf. Compté comme
+            # une donnée, il faisait sauter la restauration S3 (v0.31.0).
+            if f.name not in (".gitkeep", "lost+found", _RESTORE_MARKER_FILENAME,
+                              _RESTORE_STAGING_DIRNAME)
         )
     )
 
@@ -509,6 +512,14 @@ async def vault_startup() -> bool:
             logger.info("🔧 OpenBao initialisé pour la première fois")
         elif init_result.get("status") == "already_initialized":
             logger.info("✅ OpenBao déjà initialisé")
+        else:
+            logger.error("❌ Initialisation OpenBao : résultat inattendu")
+            return False
+    except UnsealKeysUnrecoverable:
+        # Clés d'un autre coffre, stockage inapte ou clés non sauvegardées : refus
+        # de démarrer, comme pour des clés d'unseal inexploitables (#121).
+        logger.critical("🚨 DÉMARRAGE REFUSÉ — initialisation du coffre impossible sans risque")
+        raise
     except Exception as e:
         logger.error(f"❌ Erreur initialisation OpenBao : {e}")
         return False

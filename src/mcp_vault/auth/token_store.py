@@ -33,6 +33,7 @@ import asyncio
 import functools
 import logging
 import re
+import unicodedata
 import sys
 import json
 import hashlib
@@ -108,6 +109,15 @@ def _validate_permissions(permissions) -> tuple:
     if not all(isinstance(p, str) and p in TokenStore.VALID_PERMISSIONS for p in permissions):
         return None, f"Permissions invalides: {permissions}. Valides: read, write, admin, wrap"
     return list(permissions), ""
+
+
+def _identity_text_error(name: str, value, *, required: bool, max_length: int) -> str:
+    """Un seul nom illisible rendait TOUS les jetons illisibles au chargement suivant."""
+    if not isinstance(value, str) or len(value) > max_length or (required and not value.strip()):
+        return f"{name} : chaîne de {1 if required else 0} à {max_length} caractères requise"
+    if any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in value):
+        return f"{name} : caractère de contrôle ou invalide refusé"
+    return ""
 
 
 def _validate_allowed_resources(allowed_resources) -> tuple:
@@ -454,6 +464,11 @@ class TokenStore:
     def create(self, client_name: str, permissions: list, allowed_resources: list = None,
                expires_in_days: int = 90, email: str = "", policy_id: str = "") -> dict:
         """Crée un nouveau token et le sauvegarde sur S3."""
+        for err in (_identity_text_error("client_name", client_name, required=True, max_length=128),
+                    _identity_text_error("email", email, required=False, max_length=254)):
+            if err:
+                return {"status": "error", "error_type": "invalid_input", "message": err}
+
         # Validation des permissions — défense en profondeur (issue #48).
         # Le store ne doit JAMAIS persister un flag inconnu ni une liste vide,
         # quel que soit l'appelant (le point d'entrée HTTP valide déjà, mais le

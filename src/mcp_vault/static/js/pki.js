@@ -3,10 +3,8 @@
    ═══════════════════════════════════════════════════════════════════════
 
    SÉCURITÉ (#217) : aucune valeur venant du serveur n'est placée dans un
-   attribut HTML. `esc()` n'échappe pas les guillemets : une URL ou un serial
-   inséré dans `onclick="…"` pouvait créer un attribut d'événement. Les boutons
-   ne portent donc que des indices ou des clés FIXES ; la valeur est lue dans
-   `_pki` (état de la page), jamais dans le HTML. Les PEM passent par `.value`.
+   attribut HTML. Les boutons ne portent que des indices ou des clés FIXES ; la
+   valeur est relue dans `_pki` (état de la page). Les PEM passent par `.value`.
 */
 
 const PKI_PAGE = 200;
@@ -18,9 +16,10 @@ const _pki = { status: null, certs: [], offset: 0, total: 0, roles: [], urls: {}
 
 async function loadPki(offset) {
     const page = document.getElementById('page-pki');
-    page.innerHTML = '<div class="loading">Chargement PKI...</div>';
+    page.innerHTML = '<div class="loading">Chargement…</div>';
     _pki.offset = Number.isInteger(offset) && offset >= 0 ? offset : 0;
 
+    newView();                                        // une page demandée avant celle-ci est périmée
     const status = await api('/pki/status');
     _pki.status = status;
 
@@ -28,23 +27,15 @@ async function loadPki(offset) {
         page.innerHTML = _renderPkiSetupPanel();
         return;
     }
-    if (status.status === 'error') {
-        page.innerHTML = `<div class="error-banner">Erreur PKI : ${esc(status.message)}</div>`;
-        return;
-    }
+    const failure = apiFailure(status, 'PKI illisible');
+    if (failure) { page.innerHTML = failure; return; }
 
     const [certs, roles] = await Promise.all([
         api(`/pki/certs?limit=${PKI_PAGE}&offset=${_pki.offset}`),
         api('/pki/roles'),
     ]);
-    if (certs.status === 'error') {
-        page.innerHTML = `<div class="error-banner">Erreur inventaire : ${esc(certs.message)}</div>`;
-        return;
-    }
-    if (roles.status === 'error') {
-        page.innerHTML = `<div class="error-banner">Erreur rôles : ${esc(roles.message)}</div>`;
-        return;
-    }
+    const unreadable = apiFailure(certs, 'Inventaire illisible') || apiFailure(roles, 'Rôles illisibles');
+    if (unreadable) { page.innerHTML = unreadable; return; }
 
     // Tous les rôles, ACME ouvert ou fermé (#217) : détail de chacun.
     const names = Array.isArray(roles.roles) ? roles.roles : [];
@@ -55,6 +46,7 @@ async function loadPki(offset) {
     _pki.urls = { root: status.root_pem_url, chain: status.chain_pem_url, crl: status.crl_url, acme: status.acme_directory };
 
     page.innerHTML = _renderPkiPage(status);
+    setStatus(`Lu le ${fmtDate(new Date().toISOString())}`);
 }
 
 /* ─── Fonctions pures (testées sous Node) ─── */
@@ -185,10 +177,10 @@ function pkiRotateBody(intTtl) {
 /* ─── Rendu page PKI initialisée ─── */
 function _renderPkiPage(s) {
     const now = new Date();
-    function badge(iso, seuils) {
+    function expiry(iso, seuils) {
         const st = expiryBadgeState(iso, now, seuils);
-        const date = iso && !isNaN(new Date(iso).getTime()) ? fmtDate(new Date(iso).toISOString()) + ' ' : '';
-        return `<span class="badge ${st.cls}">${esc(date)}(${esc(st.label)})</span>`;
+        const date = iso && !isNaN(new Date(iso).getTime()) ? `<div class="help-text">${esc(fmtDate(iso))}</div>` : '';
+        return `<span class="badge ${st.cls}">${esc(st.label)}</span>${date}`;
     }
     const knownDate = v => (v && v !== 'inconnu') ? v : null;
 
@@ -204,115 +196,100 @@ function _renderPkiPage(s) {
                      : '<span class="badge badge-ok">valide</span>';
         // Indice généré ici, jamais une donnée serveur dans l'attribut.
         const revokeBtn = (!c.revoked && isAdmin())
-            ? `<button class="btn btn-sm btn-danger" onclick="pkiRevokeAt(${i})">Révoquer</button>` : '';
-        return `<tr><td class="mono-small">${esc(c.serial)}</td><td>${esc(sans)}</td>
+            ? `<button type="button" class="small danger" ${act('pkiRevokeAt', i)}>Révoquer</button>` : '';
+        return `<tr><td><code class="long">${esc(c.serial)}</code></td><td>${esc(sans)}</td>
             <td>${esc(PKI_USAGE_LABELS[c.usage] || c.usage || '—')}</td>
             <td>${esc(exp)}</td><td>${rev}</td><td>${revokeBtn}</td></tr>`;
-    }).join('') || '<tr><td colspan="6" class="empty-row">Aucun certificat émis</td></tr>';
+    }).join('');
 
     const first = _pki.total ? _pki.offset + 1 : 0;
     const last = _pki.offset + _pki.certs.length;
-    const pager = `<div class="help-text">Certificats ${first}–${last} sur ${_pki.total}
-        ${_pki.offset > 0 ? '<button class="btn btn-sm btn-ghost" onclick="pkiPage(-1)">← Précédents</button>' : ''}
-        ${last < _pki.total ? '<button class="btn btn-sm btn-ghost" onclick="pkiPage(1)">Suivants →</button>' : ''}</div>`;
+    const pager = `<footer class="tablefooter"><span>Certificats ${first}–${last} sur ${esc(_pki.total)}</span>
+        <div class="pager">${_pki.offset > 0 ? `<button type="button" ${act('pkiPage', -1)}>Précédents</button>` : ''}
+        ${last < _pki.total ? `<button type="button" ${act('pkiPage', 1)}>Suivants</button>` : ''}</div></footer>`;
 
     const actions = isAdmin()
-        ? `<div class="page-header-actions">
-               <button class="btn btn-primary" onclick="openModal('modalPkiIssue')">Générer un certificat</button>
-               ${s.csr_domain ? '<button class="btn btn-primary" onclick="openPkiSignCsr()">Signer une CSR</button>' : ''}
-               <button class="btn btn-warn" onclick="openPkiRotate()">Rotation intermédiaire</button>
-               <button class="btn btn-ghost" onclick="openPkiReplay()">Rejouer la configuration</button>
+        ? `<div class="page-actions">
+               <button type="button" class="primary" ${act('openModal', 'modalPkiIssue')}>Générer un certificat</button>
+               ${s.csr_domain ? `<button type="button" class="primary" ${act('openPkiSignCsr')}>Signer une CSR</button>` : ''}
+               <button type="button" ${act('openPkiRotate')}>Rotation de l’intermédiaire</button>
+               <button type="button" ${act('openPkiReplay')}>Rejouer la configuration</button>
            </div>`
         : '';
+    const eab = !s.acme_enabled ? 'Sans objet'
+        : `${s.eab_required ? badge('Sur invitation', 'ok') : badge('Libre', 'warn')}<div class="help-text">${esc(s.eab_policy || '')}</div>`;
 
-    return `
-    <div class="page-header"><h2>PKI Certificate Authority</h2>${actions}</div>
-
-    <div class="card-grid">
+    return `${actions}
+    <div class="cards">
         <div class="card"><div class="card-label">CA Racine</div>
-            <div class="card-value">${badge(knownDate(s.root_expires))}</div>
-            <div class="card-sub">SHA-256 : <code class="mono-tiny">${esc(s.root_fingerprint_sha256 || '—')}</code></div></div>
+            <div class="card-value">${expiry(knownDate(s.root_expires))}</div>
+            <div class="help-text">SHA-256 : <code>${esc(s.root_fingerprint_sha256 || '—')}</code></div></div>
         <div class="card"><div class="card-label">CA Intermédiaire</div>
-            <div class="card-value">${badge(knownDate(s.int_expires))}</div></div>
+            <div class="card-value">${expiry(knownDate(s.int_expires))}</div></div>
         <div class="card"><div class="card-label">Liste de révocation (CRL)</div>
-            <div class="card-value" data-crl>${s.crl_next_update ? badge(s.crl_next_update, PKI_SEUILS_CRL) : '<span class="badge badge-danger">illisible</span>'}</div>
-            <div class="card-sub">Prochaine mise à jour ; renouvelée automatiquement avant échéance.</div></div>
+            <div class="card-value" data-crl>${s.crl_next_update ? expiry(s.crl_next_update, PKI_SEUILS_CRL) : badge('illisible', 'danger')}</div>
+            <div class="help-text">Prochaine mise à jour ; renouvelée automatiquement avant échéance.</div></div>
         <div class="card"><div class="card-label">Certificats émis</div>
-            <div class="card-value card-value-big">${s.cert_count !== undefined ? esc(String(s.cert_count)) : '—'}</div></div>
+            <div class="card-value card-value-big">${esc(s.cert_count ?? '—')}</div></div>
         <div class="card"><div class="card-label">Serveur ACME</div>
-            <div class="card-value">${s.acme_enabled ? '<span class="badge badge-ok">Actif</span>' : '<span class="badge badge-warn">Fermé</span>'}</div></div>
-        <div class="card"><div class="card-label">EAB (enrôlement)</div>
-            <div class="card-value">${!s.acme_enabled ? 'Sans objet' : s.eab_required
-                ? `<span class="badge badge-ok">Sur invitation</span> <span class="help-text">${esc(s.eab_policy || '')}</span>`
-                : `<span class="badge badge-warn">Libre</span> <span class="help-text">${esc(s.eab_policy || '')}</span>`}</div></div>
+            <div class="card-value">${s.acme_enabled ? badge('Actif', 'ok') : badge('Fermé', 'warn')}</div></div>
+        <div class="card"><div class="card-label">Enrôlement ACME (EAB)</div>
+            <div class="card-value">${eab}</div></div>
         <div class="card"><div class="card-label">Signature de CSR</div>
             <div class="card-value">${s.csr_domain
-                ? `<code>${esc(s.csr_domain)}</code> <span class="help-text">${esc(s.csr_ttl || '')}</span>`
-                : '<span class="help-text">désactivée</span>'}</div></div>
+                ? `<code>${esc(s.csr_domain)}</code><div class="help-text">${esc(s.csr_ttl || '')}</div>`
+                : 'Désactivée'}</div></div>
     </div>
-
-    <div class="section-title">URLs de distribution (publiques)</div>
-    <div class="url-list">
-        ${_urlRow('CA Racine PEM', 'root')}${_urlRow('Chaîne complète PEM', 'chain')}
-        ${_urlRow('CRL PEM', 'crl')}${_urlRow('Directory ACME', 'acme')}
-    </div>
-
-    <div class="section-title">Rôles d'émission</div>
-    ${_renderRoles()}
-
-    <div class="section-title">Inventaire des certificats</div>
-    <div class="table-wrapper"><table>
-        <thead><tr><th>Numéro de série</th><th>SANs</th><th>Usage</th><th>Expiration</th><th>Statut</th><th>Action</th></tr></thead>
-        <tbody>${certRows}</tbody></table></div>
-    ${pager}`;
+    ${panel('Inventaire des certificats', certRows
+        ? `<div class="tablewrap"><table>
+            <thead><tr><th>Numéro de série</th><th>Noms</th><th>Usage</th><th>Expiration</th><th>État</th><th>Action</th></tr></thead>
+            <tbody>${certRows}</tbody></table></div>${pager}`
+        : emptyState('Aucun certificat émis.'))}
+    ${panel('Rôles d’émission', _renderRoles())}
+    ${panel('Adresses de distribution publiques', `<dl class="panel-body">
+        ${_urlRow('CA racine (PEM)', 'root')}${_urlRow('Chaîne complète (PEM)', 'chain')}
+        ${_urlRow('CRL (PEM)', 'crl')}${_urlRow('Annuaire ACME', 'acme')}</dl>`)}`;
 }
 
 function _renderRoles() {
-    if (_pki.roles.length === 0) return '<div class="empty-state" style="padding:0.5rem">Aucun rôle configuré</div>';
-    return _pki.roles.map(({ name, detail }) => {
-        if (!detail) return `<div class="help-text">Rôle <code>${esc(name)}</code> : détail illisible</div>`;
+    if (_pki.roles.length === 0) return emptyState('Aucun rôle configuré.');
+    const rows = _pki.roles.map(({ name, detail }) => {
+        if (!detail) return `<tr><td><code>${esc(name)}</code></td><td colspan="4">Détail illisible</td></tr>`;
         let domains = detail.allowed_domains || [];
         if (typeof domains === 'string') domains = domains.split(',');
-        const flags = [detail.server_flag ? 'server' : null, detail.allow_subdomains ? 'subdomains' : null,
-                       detail.allow_wildcard_certificates ? 'wildcard' : null].filter(Boolean).join(', ') || '—';
-        return `<div class="url-list" style="gap:0.3rem;margin-bottom:0.8rem">
-            <div class="url-row"><span class="url-label">Rôle</span><code class="url-value">${esc(name)}</code></div>
-            <div class="url-row"><span class="url-label">Domaines autorisés</span><code class="url-value">${esc(domains.join(', ') || '—')}</code></div>
-            <div class="url-row"><span class="url-label">TTL max</span><code class="url-value">${esc(ttlFromSeconds(detail.max_ttl) || String(detail.max_ttl || '—'))}</code></div>
-            <div class="url-row"><span class="url-label">Flags</span><code class="url-value">${esc(flags)}</code></div>
-            <div class="url-row"><span class="url-label">IP SANs</span><code class="url-value">${detail.allow_ip_sans ? '✅ autorisés' : '❌ refusés'}</code></div>
-        </div>`;
+        const options = [detail.server_flag ? 'serveur' : null, detail.allow_subdomains ? 'sous-domaines' : null,
+                         detail.allow_wildcard_certificates ? 'joker' : null].filter(Boolean).join(', ') || '—';
+        return `<tr><td><code>${esc(name)}</code></td><td><span class="long">${esc(domains.join(', ') || '—')}</span></td>
+            <td>${esc(ttlFromSeconds(detail.max_ttl) || detail.max_ttl || '—')}</td>
+            <td>${esc(options)}</td><td>${detail.allow_ip_sans ? 'autorisées' : 'refusées'}</td></tr>`;
     }).join('');
+    return `<div class="tablewrap"><table><thead><tr><th>Rôle</th><th>Domaines autorisés</th><th>Durée max.</th><th>Options</th><th>Adresses IP</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
 }
 
 /* Clé FIXE dans l'attribut ; l'URL est relue dans `_pki.urls`. */
 function _urlRow(label, key) {
     const url = _pki.urls[key];
     if (!url) return '';
-    return `<div class="url-row"><span class="url-label">${esc(label)}</span>
-        <code class="url-value">${esc(url)}</code>
-        <button class="btn-copy" onclick="pkiCopyUrl('${key}')" title="Copier">⎘</button></div>`;
+    return `<dt>${esc(label)}</dt><dd><code>${esc(url)}</code>
+        <button type="button" class="small" ${act('pkiCopyUrl', key)}>Copier</button></dd>`;
 }
 
-function pkiCopyUrl(key) {
+function pkiCopyUrl(key, button) {
     const url = _pki.urls[key];
-    if (url) navigator.clipboard.writeText(url);
+    if (url) return copyText(url, button);
 }
 
 function pkiPage(direction) {
     const next = _pki.offset + direction * PKI_PAGE;
-    loadPki(Math.max(0, next));
+    return loadPki(Math.max(0, next));
 }
 
 /* ─── Rendu panneau setup (PKI non initialisée) ─── */
 function _renderPkiSetupPanel() {
-    return `
-    <div class="page-header"><h2>PKI Certificate Authority</h2></div>
-    <div class="empty-state">
-        <p>La PKI interne n'est pas encore initialisée.</p>
-        ${isAdmin() ? '<button class="btn btn-primary" onclick="openPkiSetup()">Initialiser la PKI</button>'
-                    : '<p class="help-text">Contactez un administrateur pour initialiser la PKI.</p>'}
-    </div>`;
+    return panel('PKI interne', emptyState('La PKI interne n’est pas encore initialisée.',
+        isAdmin() ? '' : 'Contactez un administrateur pour l’initialiser.'),
+        isAdmin() ? `<button type="button" class="primary" ${act('openPkiSetup')}>Initialiser la PKI</button>` : '');
 }
 
 /* ─── Formulaire setup : initialisation et rejeu ─── */
@@ -360,10 +337,11 @@ async function doPkiSetup() {
         if (!confirm(message)) return;
     }
 
+    const here = viewMarker();
     const result = await api('/pki/setup', { method: 'POST', body: JSON.stringify(built.body) });
     if (result.status === 'ok') {
         closeModal('modalPkiSetup');
-        loadPki();
+        if (here()) return loadPki();
     } else {
         alert('Erreur : ' + (result.message || '—'));
     }
@@ -374,9 +352,11 @@ async function pkiRevokeAt(index) {
     const cert = _pki.certs[index];
     if (!cert || cert.revoked) return;
     if (!confirm(`Révoquer le certificat ${cert.serial} ?`)) return;
+    const here = viewMarker();
     const result = await api(`/pki/certs/${encodeURIComponent(cert.serial)}/revoke`, { method: 'POST', body: '{}' });
-    if (result.status === 'ok') loadPki(_pki.offset);
-    else _pkiShowError('Erreur révocation : ' + (result.message || 'échec'));
+    if (result.status !== 'ok') { _pkiShowError('Erreur révocation : ' + (result.message || 'échec')); return; }
+    if (result.message) alert(result.message);  // révoqué, mais absent de la liste publiée
+    if (here()) return loadPki(_pki.offset);
 }
 
 function openPkiRotate() {
@@ -385,11 +365,13 @@ function openPkiRotate() {
 }
 
 async function doPkiRotate() {
+    const here = viewMarker();
     const result = await api('/pki/ca/rotate', { method: 'POST', body: JSON.stringify(pkiRotateBody(_field('pkiRotateIntTtl'))) });
     if (result.status === 'ok') {
         closeModal('modalPkiRotate');
-        _pkiShowError('Rotation effectuée — nouvel émetteur : ' + (result.new_issuer_id || '?'), 'info');
-        loadPki();
+        if (!here()) return;
+        await loadPki();      // avant le message : le chargement réécrit la page
+        _pkiShowError('Rotation effectuée. Nouvel émetteur : ' + (result.new_issuer_id || '?'), 'info');
     } else {
         _pkiShowError('Erreur rotation : ' + (result.message || '—'));
     }
@@ -417,6 +399,7 @@ async function doPkiSignCsr() {
     const usage = _field('pkiSignCsrUsage') || 'server';
     if (!csr) { alert('Collez la CSR (PEM).'); return; }
     const body = usage === 'server' ? { csr } : { csr, usage };
+    const here = viewMarker();
     const result = await api('/pki/sign-csr', { method: 'POST', body: JSON.stringify(body) });
     if (result.status === 'ok' && !pkiUsageApplique(result, usage)) {
         alert(`Le serveur n'a pas appliqué l'usage « ${usage} » : version antérieure à 0.30.0 ? Certificat non affiché.`);
@@ -425,7 +408,7 @@ async function doPkiSignCsr() {
     if (result.status === 'ok') {
         closeModal('modalPkiSignCsr');
         _pkiShowSignedCsr(result);
-        loadPki(_pki.offset);
+        if (here()) return loadPki(_pki.offset);
     } else {
         alert('Signature refusée : ' + (result.message || '—'));
     }
@@ -441,7 +424,7 @@ function _pkiShowError(message, type = 'error') {
 }
 
 /* ─── Génération de certificat (émission manuelle) ─── */
-async function doPkiIssue() {
+async function doPkiIssue(button) {
     const cn       = document.getElementById('pkiIssueCn').value.trim();
     const ttl      = document.getElementById('pkiIssueTtl').value.trim() || '720h';
     const altNames = document.getElementById('pkiIssueAltNames').value.trim();
@@ -449,51 +432,38 @@ async function doPkiIssue() {
 
     if (!cn) { alert('Common Name requis'); return; }
 
-    const btn = document.querySelector('#modalPkiIssue .btn-primary');
-    btn.disabled = true;
-    btn.textContent = 'Émission...';
-    const result = await api('/pki/issue', {
-        method: 'POST',
-        body: JSON.stringify({ common_name: cn, ttl, alt_names: altNames, ip_sans: ipSans }),
-    });
-    btn.disabled = false;
-    btn.textContent = 'Générer';
+    if (button) button.disabled = true;
+    const here = viewMarker();
+    let result;
+    try {
+        result = await api('/pki/issue', {
+            method: 'POST',
+            body: JSON.stringify({ common_name: cn, ttl, alt_names: altNames, ip_sans: ipSans }),
+        });
+    } finally {
+        // Session expirée comprise : la fenêtre reste dans la page après reconnexion.
+        if (button) button.disabled = false;
+    }
 
     if (result.status === 'ok') {
         closeModal('modalPkiIssue');
         _pkiShowIssuedCert(result);
-        loadPki();
+        if (here()) return loadPki();
     } else {
         alert('Erreur : ' + (result.message || '—'));
     }
 }
 
-/* Fenêtre de résultat : PEM injectés par `.value`, jamais par innerHTML. */
-function _pkiResultOverlay(title, banners, fields) {
-    const ov = document.createElement('div');
-    ov.className = 'modal-overlay active';
-    ov.innerHTML = `<div class="modal modal-lg"><h2 data-titre></h2>
-        ${banners.map(b => `<div class="${b[0]}" data-banniere></div>`).join('')}
-        ${fields.map(() => '<label data-libelle></label><textarea class="mono-textarea" rows="6" readonly data-pem></textarea>').join('')}
-        <div class="modal-actions"><button class="btn btn-ghost" onclick="this.closest('.modal-overlay').remove()">Fermer</button></div></div>`;
-    document.body.appendChild(ov);
-    ov.querySelector('[data-titre]').textContent = title;
-    ov.querySelectorAll('[data-banniere]').forEach((el, i) => { el.textContent = banners[i][1]; });
-    ov.querySelectorAll('[data-libelle]').forEach((el, i) => { el.textContent = fields[i][0]; });
-    ov.querySelectorAll('[data-pem]').forEach((el, i) => { el.value = fields[i][1] || ''; });
-    return ov;
-}
-
 /* Clé privée affichée UNE FOIS — jamais copiée automatiquement. */
 function _pkiShowIssuedCert(result) {
-    _pkiResultOverlay(`Certificat émis — ${result.common_name || '?'}`, [
+    showOnce(`Certificat émis — ${result.common_name || '?'}`, [
         ['success-banner', `Serial : ${result.serial_number || '?'} — expire : ${String(result.expiration || '?')}`],
-        ['error-banner', "⚠️ Clé privée affichée une seule fois. Copiez-la et stockez-la maintenant. Elle n'est ni stockée côté serveur, ni récupérable ensuite."],
+        ['warning-banner', "Clé privée affichée une seule fois. Copiez-la et stockez-la maintenant : elle n'est ni conservée par le serveur, ni récupérable ensuite."],
     ], [['Clé privée', result.private_key], ['Certificat', result.certificate], ['Chaîne CA', result.ca_chain]]);
 }
 
 function _pkiShowSignedCsr(result) {
-    _pkiResultOverlay(`CSR signée — ${result.dns_name || '?'} (${PKI_USAGE_LABELS[result.usage || 'server']})`, [
+    showOnce(`CSR signée — ${result.dns_name || '?'} (${PKI_USAGE_LABELS[result.usage || 'server']})`, [
         ['success-banner', `Serial : ${result.serial_number || '?'} — expire : ${result.not_after || '?'}`],
         ['help-text', 'Installez le certificat et la chaîne sur le serveur ; les clients ne gardent que la racine. La clé privée est restée chez vous.'],
     ], [['Certificat', result.certificate], ['Chaîne intermédiaire (sans la racine)', result.ca_chain]]);
