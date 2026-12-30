@@ -627,3 +627,24 @@ async def test_un_inconnu_n_occupe_pas_la_memoire_du_changement_de_cle(banc):
     with pytest.raises(Refused) as refusal:
         await api._device_route(scope, receive)
     assert refusal.value.status == 401
+
+
+@pytest.mark.parametrize("generation", [1, 0])
+async def test_changement_de_cle_sans_nouvelle_generation_refuse(device, generation):
+    """Sinon les autres postes ne verraient pas que la clé a changé et écriraient avec l'ancienne."""
+    item = str(uuid.uuid4())
+    request = write()
+    await device.put(item, request)
+    before = await device.sync()
+    refused = await device("POST", API + "rekey", {"expected_generation": 1, "key_record": record(generation),
+                                                   "wrapped": {request["mutation_id"]: b64(60)}})
+    assert refused.status == 400, refused.json
+    assert await device.sync() == before
+
+
+async def test_compte_suspendu_ferme_meme_si_un_poste_reste_actif(banc, device, person):
+    """Seconde barrière : la suspension retire les postes, mais l'état du compte suffit à refuser."""
+    sql(banc, "UPDATE vault_personal.principals SET status='suspended',suspended_at=now() WHERE principal_id=%s", (person,))
+    assert sql(banc, "SELECT count(*) AS n FROM vault_personal.devices WHERE revoked_at IS NULL")[0][0] == 1
+    assert (await device("GET", API + "sync?since=0")).status == 401
+    assert (await device.put(str(uuid.uuid4()), write())).status == 401
