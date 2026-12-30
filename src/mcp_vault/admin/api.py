@@ -1231,6 +1231,9 @@ async def _api_create_policy(send, body):
     policy_id = policy_id.strip()
     if not policy_id:
         return await _json_response(send, 400, {"status": "error", "message": "policy_id requis"})
+    # `null` n'est pas « champ absent » : absent ouvre le domaine historique (#211).
+    if "pki_rules" in data and data["pki_rules"] is None:
+        return await _json_response(send, 400, {"status": "error", "message": "pki_rules doit être une liste"})
 
     result = await store.acreate(
         policy_id=policy_id,
@@ -1238,6 +1241,7 @@ async def _api_create_policy(send, body):
         allowed_tools=data.get("allowed_tools", []),
         denied_tools=data.get("denied_tools", []),
         path_rules=data.get("path_rules", []),
+        pki_rules=data.get("pki_rules"),
         created_by=get_current_client_name(),
     )
     if result.get("status") == "created":
@@ -1907,7 +1911,7 @@ async def _api_pki_sign_csr(send, body):
 
     Corps : {"csr": "<PEM CERTIFICATE REQUEST>", "usage": "server|client|peer"}
     (`usage` facultatif, défaut server, #229). Toutes les validations (un seul
-    SAN DNS sous PKI_CSR_DOMAIN, clé, durée…) restent dans `sign_csr`. Journal
+    SAN DNS sous un domaine de PKI_CSR_DOMAIN, clé, durée…) restent dans `sign_csr`. Journal
     local : usage, nom DNS et serial, jamais la CSR, le certificat ni la chaîne.
     """
     from ..vault.pki_ca import sign_csr

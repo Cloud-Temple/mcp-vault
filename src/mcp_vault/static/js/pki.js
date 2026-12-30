@@ -237,7 +237,7 @@ function _renderPkiPage(s) {
             <div class="card-value">${eab}</div></div>
         <div class="card"><div class="card-label">Signature de CSR</div>
             <div class="card-value">${s.csr_domain
-                ? `<code>${esc(s.csr_domain)}</code><div class="help-text">${esc(s.csr_ttl || '')}</div>`
+                ? `<code>${esc(pkiCsrDomains(s))}</code><div class="help-text">${esc(s.csr_ttl || '')}</div>`
                 : 'Désactivée'}</div></div>
     </div>
     ${panel('Inventaire des certificats', certRows
@@ -380,6 +380,11 @@ async function doPkiRotate() {
 /* Usages TLS (#229) : libellés affichés et valeurs envoyées. */
 const PKI_USAGE_LABELS = { server: 'serveur', client: 'client', peer: 'pair', other: 'autre' };
 
+/* Domaines de signature affichés ; le premier est le domaine historique. */
+function pkiCsrDomains(status) {
+    return (status.csr_domains || [status.csr_domain]).join(', ');
+}
+
 /* Usage effectivement appliqué ? Un serveur < 0.30.0 ignore `usage` et ne le
    renvoie pas : seule la signature serveur est alors admise. */
 function pkiUsageApplique(result, demande) {
@@ -390,7 +395,7 @@ function openPkiSignCsr() {
     _setField('pkiSignCsrPem', '');
     _setField('pkiSignCsrUsage', 'server');
     document.getElementById('pkiSignCsrDomain').textContent =
-        (_pki.status && _pki.status.csr_domain) ? _pki.status.csr_domain : '—';
+        (_pki.status && _pki.status.csr_domain) ? pkiCsrDomains(_pki.status) : '—';
     openModal('modalPkiSignCsr');
 }
 

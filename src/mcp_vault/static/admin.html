@@ -238,6 +238,17 @@
         <div id="cpPathRulesContainer"></div>
         <button type="button" data-action="addPathRule">Ajouter une règle</button>
       </div>
+      <div class="form-group">
+        <label for="cpPkiMode">Domaines de signature PKI</label>
+        <select id="cpPkiMode" data-change="pkiRulesMode">
+          <option value="historic">Premier domaine de l’instance seulement</option>
+          <option value="rules">Seulement les domaines ci-dessous</option></select>
+        <div id="cpPkiRules" hidden>
+          <p class="help-text">Sans domaine ajouté : aucune signature. S’ajoute aux droits <code>pki_sign_csr</code> cochés plus haut, sans les remplacer.</p>
+          <div id="cpPkiRulesContainer"></div>
+          <button type="button" data-action="addPkiRule">Ajouter un domaine</button>
+        </div>
+      </div>
       <div class="modal-actions">
         <button type="button" data-action="closeModal" data-args='["modalCreatePolicy"]'>Annuler</button>
         <button type="button" class="primary" data-submit data-action="doCreatePolicy">Créer la policy</button>
@@ -309,7 +320,7 @@
   <dialog id="modalPkiSignCsr" class="modal modal-lg" aria-labelledby="modalPkiSignCsrTitle">
     <form>
       <h2 id="modalPkiSignCsrTitle">Signer une CSR</h2>
-      <p class="help-text">La clé privée reste chez vous : seule la demande est envoyée. Un seul nom DNS, sous le domaine <code id="pkiSignCsrDomain">—</code>.</p>
+      <p class="help-text">La clé privée reste chez vous : seule la demande est envoyée. Un seul nom DNS, sous l’un des domaines de l’instance : <code id="pkiSignCsrDomain">—</code>.</p>
       <div class="form-group">
         <label for="pkiSignCsrUsage">Usage du certificat</label>
         <select id="pkiSignCsrUsage">

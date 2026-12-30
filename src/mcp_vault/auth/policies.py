@@ -5,6 +5,7 @@ Policy Store S3 avec cache mémoire TTL 5 minutes.
 Les policies MCP définissent les droits d'accès granulaires :
 - allowed_tools / denied_tools : contrôle des outils MCP accessibles
 - path_rules : permissions par vault pattern (wildcards supportés)
+- pki_rules (facultatif) : domaines et usages de `pki_sign_csr`
 
 Stockage : _system/policies.json sur S3
 Pattern calqué sur MissionBindingStore (état available/last_error, fail-close
@@ -40,7 +41,7 @@ from typing import Optional
 
 from ..async_offload import run_blocking
 from ..s3_client import objet_absent
-from ..config import get_settings
+from ..config import get_settings, is_fqdn
 from ..store_refresh import RETRY_AFTER_ERROR_SECONDS, Freshness, magasin_ferme
 
 # Conservé sous son nom historique : plusieurs bancs l'importent pour vérifier la
@@ -50,6 +51,8 @@ _RETRY_AFTER_ERROR_SECONDS = RETRY_AFTER_ERROR_SECONDS
 
 # Permissions valides pour une path_rule (contrat fermé).
 _VALID_PERMISSIONS = frozenset({"read", "write", "admin"})
+
+_MAX_PKI_RULES = 100
 
 # =============================================================================
 # Policy Store singleton
@@ -104,6 +107,33 @@ class PolicyStoreUnavailable(Exception):
     REST, dict d'erreur structuré côté MCP) — JAMAIS un deny/allow silencieux
     basé sur un cache périmé.
     """
+
+
+def normalize_pki_rules(rules) -> list:
+    """Valide `pki_rules` (#211) : [{"domain": FQDN, "usages": [server|client|peer]}].
+
+    Tout écart est refusé, clé inconnue comprise : l'ignorer donnerait un droit plus
+    large que celui qui a été écrit. Lève ValueError.
+    """
+    from .context import PKI_SIGN_USAGES
+    if not isinstance(rules, list) or len(rules) > _MAX_PKI_RULES:
+        raise ValueError(f"pki_rules doit être une liste d'au plus {_MAX_PKI_RULES} règles")
+    normalized = []
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) != {"domain", "usages"}:
+            raise ValueError("chaque pki_rule porte exactement `domain` et `usages`")
+        domain, usages = rule["domain"], rule["usages"]
+        if not is_fqdn(domain):
+            raise ValueError(f"domain invalide dans pki_rules (FQDN en minuscules) : {str(domain)[:80]!r}")
+        if (not isinstance(usages, list) or not usages
+                or not all(isinstance(u, str) and u in PKI_SIGN_USAGES for u in usages)
+                or len(set(usages)) != len(usages)):
+            raise ValueError(f"usages invalides pour {domain} : {', '.join(PKI_SIGN_USAGES)}, "
+                             "au moins un, sans doublon")
+        normalized.append({"domain": domain, "usages": list(usages)})
+    if len({r["domain"] for r in normalized}) != len(normalized):
+        raise ValueError("pki_rules : domaine en double")
+    return normalized
 
 
 def _validate_and_normalize_policy(policy) -> dict:
@@ -183,6 +213,8 @@ def _validate_and_normalize_policy(policy) -> dict:
         "path_rules": normalized_rules,
         "created_at": policy.get("created_at", ""),
         "created_by": policy.get("created_by", ""),
+        # Absent et vide n'ont pas le même sens : domaine historique, ou aucun.
+        **({"pki_rules": normalize_pki_rules(policy["pki_rules"])} if "pki_rules" in policy else {}),
     }
 
 
@@ -420,7 +452,8 @@ class PolicyStore:
 
     def create(self, policy_id: str, description: str = "",
                allowed_tools: list = None, denied_tools: list = None,
-               path_rules: list = None, created_by: str = "admin") -> dict:
+               path_rules: list = None, created_by: str = "admin",
+               pki_rules: list = None) -> dict:
         """
         Crée une nouvelle policy.
 
@@ -433,6 +466,8 @@ class PolicyStore:
                           denied_tools a priorité sur allowed_tools
             path_rules: Règles par chemin vault (ex: [{"vault_pattern": "prod-*", "permissions": ["read"]}])
             created_by: Nom du créateur
+            pki_rules: Domaines et usages de `pki_sign_csr` (ex: [{"domain": "prod.exemple.fr",
+                       "usages": ["server"]}]). None = champ absent : domaine historique seul.
 
         Returns:
             Policy créée, ou erreur (`error_type: "policy_store_unavailable"` si le
@@ -470,6 +505,8 @@ class PolicyStore:
             "created_at": now,
             "created_by": created_by,
         }
+        if pki_rules is not None:
+            draft["pki_rules"] = pki_rules
         try:
             policy = _validate_and_normalize_policy(draft)
         except ValueError as e:
