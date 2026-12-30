@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import hvac
@@ -38,16 +39,15 @@ def depot(s3, tmp_path, monkeypatch):  # noqa: F811
 
 
 def _perturber(monkeypatch, depot, fois):
-    """Modifie un fichier pendant les `fois` premières lectures."""
-    lire, restant = s3_sync._snapshot_and_archive, [fois]
+    """Modifie un fichier juste après les `fois` premières lectures."""
+    lire, restant = s3_sync._read_changed, [fois]
 
-    def lecture(data_dir):
-        archive = lire(data_dir)
+    def lecture(*args):
+        lire(*args)
         if restant[0]:
             restant[0] -= 1
             (depot.donnees / "core" / "_keyring").write_bytes(os.urandom(8))
-        return archive
-    monkeypatch.setattr(s3_sync, "_snapshot_and_archive", lecture)
+    monkeypatch.setattr(s3_sync, "_read_changed", lecture)
 
 
 async def test_une_perturbation_puis_sauvegarde_coherente(depot, monkeypatch):
@@ -62,6 +62,7 @@ async def test_une_perturbation_puis_sauvegarde_coherente(depot, monkeypatch):
 async def test_etat_instable_ne_remplace_jamais_la_sauvegarde(depot, monkeypatch):
     assert await s3_sync.upload_to_s3() is True
     saine = depot.objets[CLE]
+    monkeypatch.setattr(s3_sync, "_SNAPSHOT_BUDGET", 0.2)
     _perturber(monkeypatch, depot, 10**6)
     (depot.donnees / "core" / "_nouveau").write_bytes(b"x")
     assert await s3_sync.upload_to_s3(skip_if_unchanged=True) is False
@@ -73,16 +74,61 @@ async def test_etat_instable_ne_remplace_jamais_la_sauvegarde(depot, monkeypatch
     assert depot.objets[CLE] == saine and set(depot.objets) == {CLE, CLE + ".unconfirmed"}
 
 
+async def test_stockage_lent_et_actif_est_sauvegarde(depot, monkeypatch):
+    """Lire tout le stockage dure plus longtemps que l'intervalle entre deux écritures.
+
+    L'écrivain pose `donnee` puis `index` : tout état réel vérifie index ≤ donnee ≤ index + 1.
+    """
+    for i in range(100):
+        (depot.donnees / f"s{i:03}").write_bytes(b"x")
+    # Placés aux deux bouts de l'ordre trié : lus à des instants éloignés.
+    index, donnee = depot.donnees / "a_index", depot.donnees / "z_donnee"
+    index.write_text("0"), donnee.write_text("0")
+
+    ouvrir = Path.open
+
+    def disque_lent(self, mode="r", *args, **kwargs):
+        if mode == "rb":
+            time.sleep(0.008)                              # 0,8 s pour une lecture complète
+        return ouvrir(self, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", disque_lent)
+
+    ecrits, stop = [0], threading.Event()
+
+    def activite():
+        while not stop.wait(0.25):
+            ecrits[0] += 1
+            for fichier in (donnee, index):
+                provisoire = fichier.with_suffix(".tmp")
+                with ouvrir(provisoire, "w") as f:
+                    f.write(str(ecrits[0]))
+                provisoire.replace(fichier)
+    fil = threading.Thread(target=activite)
+    fil.start()
+    try:
+        assert await s3_sync.upload_to_s3() is True
+    finally:
+        stop.set()
+        fil.join()
+    assert ecrits[0] >= 2, "aucune écriture pendant la lecture : test sans objet"
+
+    shutil.rmtree(depot.donnees)
+    assert await s3_sync.download_from_s3() is s3_sync.RestoreResult.RESTORED
+    lu_index, lu_donnee = int(index.read_text()), int(donnee.read_text())
+    assert lu_index <= lu_donnee <= lu_index + 1
+    assert len(list(depot.donnees.glob("s*"))) == 100
+
+
 async def test_sans_changement_rien_n_est_relu(depot, monkeypatch):
     assert await s3_sync.upload_to_s3() is True
-    lire = s3_sync._snapshot_and_archive
-    monkeypatch.setattr(s3_sync, "_snapshot_and_archive", lambda *_: pytest.fail("contenus relus"))
+    lire = s3_sync._read_changed
+    monkeypatch.setattr(s3_sync, "_read_changed", lambda *_: pytest.fail("contenus relus"))
     assert await s3_sync.upload_to_s3(skip_if_unchanged=True) is True
     assert s3_sync.get_backup_status()["confirmed"] is True
 
     # Même taille et même date : le changement doit tout de même être vu.
     lectures = []
-    monkeypatch.setattr(s3_sync, "_snapshot_and_archive", lambda d: lectures.append(1) or lire(d))
+    monkeypatch.setattr(s3_sync, "_read_changed", lambda *a: lectures.append(1) or lire(*a))
     fichier = depot.donnees / "core" / "_keyring"
     date = fichier.stat().st_mtime_ns
     fichier.write_bytes(b"v2")

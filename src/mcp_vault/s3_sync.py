@@ -19,20 +19,11 @@ Le sync PÉRIODIQUE n'effectue désormais un PUT que si l'état source a changé
 depuis le dernier upload réussi. Points clés de sûreté :
 
 - L'empreinte de l'état est calculée **dans la même passe** que la construction de
-  l'archive (`_snapshot_and_archive`) : pour un fichier régulier, contenu ET
-  métadonnées archivés viennent du MÊME descripteur ouvert (`open()` + `fstat(fd)`
-  + `read()`), jamais d'un second stat par CHEMIN séparé. Ferme la divergence
-  trouvée en revue de diff (round 1) : la version précédente combinait un `lstat()`,
-  un `tar.gettarinfo(chemin)` et un `read_bytes()` — trois observations séparées du
-  même chemin — si l'entité changeait de type entre elles (ex. remplacée par un
-  symlink), l'archive et l'empreinte pouvaient diverger. Résidu assumé, non
-  exploitable avec l'usage réel du file backend OpenBao (qui ne remplace jamais un
-  fichier par un symlink en cours de fonctionnement) : la décision de branchement
-  (fichier/répertoire/symlink) repose sur UN SEUL `lstat()` initial ; un changement
-  de type dans l'intervalle minuscule entre ce `lstat()` et l'`open()` qui suit
-  peut affecter l'étiquette de type archivée, mais jamais faire diverger le
-  contenu réellement archivé de celui réellement empreint (les deux viennent
-  toujours du même `open()`+`read()`).
+  l'archive (`_archive`), depuis les mêmes contenus en mémoire. Pour un fichier
+  régulier, contenu ET métadonnées viennent du MÊME descripteur ouvert
+  (`_read_changed`), jamais d'un second stat par CHEMIN séparé. Un changement de
+  type ou de contenu pendant la lecture est vu par le parcours suivant
+  (`_stable_snapshot`), qui fait relire l'entrée.
 - L'empreinte NE porte JAMAIS sur le tar.gz généré (ses métadonnées gzip/mtime
   varient sans changement métier) — elle porte sur le contenu logique : chemins
   relatifs triés, contenu des fichiers, type (fichier/répertoire/symlink), détection
@@ -136,7 +127,7 @@ _last_sync_time: float = 0
 # `(connect 5 + read 30) × 2 tentatives` = 70 s − marge seal/arrêt ≈ 10 s → 30 s.
 #
 # Cette soustraction ne MAJORE pas le chemin critique réel : quatre composantes
-# de l'arrêt n'ont aucune borne (`_snapshot_and_archive` — parcours disque et
+# de l'arrêt n'ont aucune borne (`_stable_snapshot` — parcours disque et
 # compression ; `seal_vault()` — appel hvac synchrone sans timeout ;
 # `stop_openbao()` — `kill()` suivi d'un `wait()` non borné ; et l'acquisition
 # du verrou d'upload quand un upload PKI le détient). Le backoff botocore avec
@@ -188,7 +179,10 @@ _last_signature: Optional[tuple] = None
 # chaque lecture ; None si la dernière sauvegarde est confirmée.
 _unconfirmed_since: Optional[float] = None
 
-_SNAPSHOT_ATTEMPTS = 3
+# Durée accordée pour constater un état stable sous écritures ; au moins
+# `_SNAPSHOT_MIN_PASSES` passages quand un seul dépasse déjà cette durée.
+_SNAPSHOT_BUDGET = 5.0  # secondes
+_SNAPSHOT_MIN_PASSES = 3
 _UNCERTAIN_COPY_AFTER = 15 * 60  # secondes
 
 
@@ -442,143 +436,140 @@ class UnstableSnapshot(Exception):
         self.archive = archive
 
 
-def _signature(data_dir: Path) -> tuple:
-    """État léger du stockage, sans lire les contenus : chemin, taille, dates, inode.
+def _scan(data_dir: Path) -> dict[str, os.stat_result]:
+    """Entrées à sauvegarder (chemin relatif → `lstat`), sans lire les contenus.
 
-    Un fichier supprimé pendant le parcours lève `FileNotFoundError` : état instable.
-    """
-    lignes = []
-    for path in _entries(data_dir):
-        st = path.lstat()
-        lignes.append((path.relative_to(data_dir).as_posix(), st.st_mode, st.st_size,
-                       st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
-    return tuple(lignes)
-
-
-def _stable_snapshot(data_dir: Path, last_signature: Optional[tuple]):
-    """Archive dont les données n'ont pas bougé pendant la lecture (v0.31.0).
-
-    OpenBao écrit pendant la sauvegarde : des fichiers lus à des instants différents
-    peuvent former un état qui n'a jamais existé. Signature identique avant et après
-    → état cohérent ; sinon on recommence, `_SNAPSHOT_ATTEMPTS` fois au plus.
-
-    Returns:
-        (archive, empreinte, signature), ou None si rien n'a changé depuis
-        `last_signature` (aucun contenu n'est alors relu).
-    """
-    archive = None
-    for attempt in range(_SNAPSHOT_ATTEMPTS):
-        try:
-            before = _signature(data_dir)
-            if last_signature is not None and before == last_signature:
-                return None
-            archive, fingerprint = _snapshot_and_archive(data_dir)
-            if _signature(data_dir) == before:
-                return archive, fingerprint, before
-        except FileNotFoundError:
-            pass
-        time.sleep(0.2 * (attempt + 1))
-    raise UnstableSnapshot(archive)
-
-
-def _entries(data_dir: Path) -> list[Path]:
-    """Contenu à sauvegarder, dans un ordre déterministe.
+    Une entrée supprimée pendant le parcours lève `FileNotFoundError` : état instable.
+    Un dossier illisible lève aussi : jamais d'archive silencieusement incomplète.
 
     Exclusion défensive du staging ET du marqueur de restauration : ne devraient
     jamais coexister avec un appel normal (download_from_s3 les retire dans tous ses
     chemins de sortie), mais un crash EXACTEMENT pendant la promotion pourrait en
     laisser un résidu. `lost+found` appartient au système de fichiers, pas à OpenBao.
     """
-    return sorted(
-        (
-            p for p in data_dir.rglob("*")
-            if not {_RESTORE_STAGING_DIRNAME, "lost+found"} & set(p.relative_to(data_dir).parts)
-            and p.name != _RESTORE_MARKER_FILENAME
-        ),
-        key=lambda p: p.relative_to(data_dir).as_posix(),
-    )
+    found: dict[str, os.stat_result] = {}
+    pending = [""]
+    while pending:
+        prefix = pending.pop()
+        with os.scandir(os.path.join(data_dir, prefix)) as entries:
+            for entry in entries:
+                if entry.name in (_RESTORE_STAGING_DIRNAME, "lost+found", _RESTORE_MARKER_FILENAME):
+                    continue
+                rel = prefix + entry.name
+                st = os.lstat(entry.path)
+                found[rel] = st
+                if stat.S_ISDIR(st.st_mode):
+                    pending.append(rel + "/")
+    return found
 
 
-def _snapshot_and_archive(data_dir: Path) -> tuple[bytes, str]:
+def _state(st: os.stat_result) -> tuple:
+    return (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+def _signature(found: dict[str, os.stat_result]) -> tuple:
+    """État léger du stockage : chemin, type, taille, dates et inode de chaque entrée."""
+    return tuple(sorted((rel, *_state(st)) for rel, st in found.items()))
+
+
+def _read_changed(data_dir: Path, found: dict[str, os.stat_result], contents: dict) -> None:
+    """Met `contents` au niveau de `found` en ne lisant que ce qui a changé.
+
+    `contents` : chemin → (état constaté, métadonnées, contenu). Contenu ET métadonnées
+    d'un fichier viennent du MÊME descripteur ouvert, jamais d'un second stat par chemin.
     """
-    Parcourt `data_dir` de façon déterministe et construit, EN UNE SEULE PASSE,
-    l'archive tar.gz ET l'empreinte de l'état RÉELLEMENT archivé.
+    for rel in contents.keys() - found.keys():
+        del contents[rel]
+    for rel, st in found.items():
+        if rel in contents and contents[rel][0] == _state(st):
+            continue
+        contents.pop(rel, None)
+        path = data_dir / rel
+        if stat.S_ISREG(st.st_mode):
+            with path.open("rb") as fh:
+                contents[rel] = (_state(st), os.fstat(fh.fileno()), fh.read())
+        elif stat.S_ISLNK(st.st_mode):
+            contents[rel] = (_state(st), st, os.readlink(path))
+        elif stat.S_ISDIR(st.st_mode):
+            contents[rel] = (_state(st), st, None)
+        # device/fifo/socket : hors périmètre du file backend OpenBao, ignoré de
+        # l'archive ET de l'empreinte.
 
-    Pour chaque fichier régulier, contenu ET métadonnées archivés viennent du
-    MÊME descripteur ouvert (`open()` + `fstat(fd)` + `read()`), jamais d'un
-    second stat par CHEMIN séparé après lecture — élimine la divergence trouvée
-    en revue de diff (round 1) entre archive et empreinte quand l'entité change
-    de type entre deux observations distinctes du même chemin. Résidu assumé :
-    la décision de branchement (fichier/répertoire/symlink) repose sur un seul
-    `lstat()` initial ; un changement de type dans l'intervalle minuscule entre
-    ce `lstat()` et l'`open()` qui suit peut affecter l'étiquette de type
-    archivée, mais ne fait jamais diverger le contenu réellement archivé de
-    celui réellement empreint (les deux viennent toujours du même `open()`+
-    `read()`). Non exploitable avec l'usage réel du file backend OpenBao.
+
+def _stable_snapshot(data_dir: Path, last_signature: Optional[tuple]):
+    """Archive d'un état que le stockage a réellement eu (v0.31.0).
+
+    OpenBao écrit pendant la sauvegarde : des fichiers lus à des instants différents
+    peuvent former un état qui n'a jamais existé. Deux parcours consécutifs identiques
+    prouvent que rien n'a bougé entre la fin du premier et le début du second ; les
+    contenus lus correspondent alors à cet instant.
+
+    Chaque passage ne relit que les fichiers modifiés depuis le précédent : la fenêtre
+    sans écriture nécessaire est celle des parcours, pas celle de la lecture complète.
+    Sinon, un stockage volumineux et actif ne serait jamais sauvegardé.
+
+    Returns:
+        (archive, empreinte, signature), ou None si rien n'a changé depuis
+        `last_signature` (aucun contenu n'est alors relu).
+    """
+    contents: dict = {}
+    before = None
+    deadline = time.monotonic() + _SNAPSHOT_BUDGET
+    passes = 0
+    while passes < _SNAPSHOT_MIN_PASSES or time.monotonic() < deadline:
+        passes += 1
+        try:
+            if before is None:
+                before = _scan(data_dir)
+                if last_signature is not None and _signature(before) == last_signature:
+                    return None
+            _read_changed(data_dir, before, contents)
+            after = _scan(data_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            before = None
+            time.sleep(0.02)
+            continue
+        signature = _signature(before)
+        if _signature(after) == signature:
+            return (*_archive(contents), signature)
+        before = after
+    raise UnstableSnapshot(_archive(contents)[0] if contents else None)
+
+
+def _archive(contents: dict) -> tuple[bytes, str]:
+    """
+    Construit, EN UNE SEULE PASSE et depuis les contenus déjà lus, l'archive tar.gz
+    ET l'empreinte de l'état RÉELLEMENT archivé : elles ne peuvent pas diverger.
 
     Couverture de l'empreinte : fichiers réguliers (contenu haché), répertoires et
-    symlinks (type + cible), énumérés dans l'ordre trié des chemins relatifs
-    (déterministe, indépendant de l'ordre retourné par le filesystem). mtime et
-    permissions sont exclus du HASH (bruit sans signification métier — c'est
-    précisément la source du problème à éliminer) mais restent préservés dans
-    l'archive elle-même via `tarfile` (fidélité de restauration inchangée).
-
-    Toute erreur pendant le parcours (ex. fichier supprimé entre le listing et la
-    lecture — même fenêtre de course que l'implémentation historique, qui itérait
-    puis lisait chaque fichier séparément) se propage : l'appelant doit alors
-    traiter CE cycle comme un échec plutôt que d'utiliser un résultat partiel —
-    aucun skip ne doit jamais être décidé sur une empreinte incomplète.
+    symlinks (type + cible), dans l'ordre trié des chemins relatifs. mtime et
+    permissions sont exclus du HASH (bruit sans signification métier) mais restent
+    préservés dans l'archive (fidélité de restauration).
 
     Returns:
         (archive_bytes, fingerprint_hex)
     """
-    entries = _entries(data_dir)
-
     buf = io.BytesIO()
     hasher = hashlib.sha256()
 
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for path in entries:
-            rel = path.relative_to(data_dir).as_posix()
-            st = path.lstat()
-            mode = st.st_mode
-
-            if stat.S_ISLNK(mode):
-                target = os.readlink(path)
-                info = _make_tarinfo(rel, st, tarfile.SYMTYPE)
-                info.linkname = target
-                tar.addfile(info)
-                kind = b"L"
-                digest = hashlib.sha256(target.encode("utf-8", "surrogateescape")).digest()
-            elif stat.S_ISDIR(mode):
-                info = _make_tarinfo(rel, st, tarfile.DIRTYPE)
-                tar.addfile(info)
+        for rel, (_, st, content) in sorted(contents.items()):
+            if content is None:
+                tar.addfile(_make_tarinfo(rel, st, tarfile.DIRTYPE))
                 kind = b"D"
                 digest = b"\x00" * 32
-            elif stat.S_ISREG(mode):
-                # Ouvre le fichier UNE SEULE fois : le contenu ARCHIVÉ et les
-                # métadonnées du TarInfo viennent du MÊME descripteur ouvert
-                # (fstat sur le fd, jamais un re-stat par CHEMIN). Ferme la
-                # divergence trouvée en revue de diff : l'ancienne version
-                # appelait `tar.gettarinfo(str(path), ...)` — qui refait son
-                # propre stat du CHEMIN — PUIS `path.read_bytes()` — une
-                # TROISIÈME observation par chemin. Si l'entité changeait de
-                # type entre ces observations séparées (ex. remplacée par un
-                # symlink), l'archive et l'empreinte pouvaient être construites
-                # à partir d'états DIFFÉRENTS de la même entrée.
-                with path.open("rb") as fh:
-                    content = fh.read()
-                    fstat_result = os.fstat(fh.fileno())
-                info = _make_tarinfo(rel, fstat_result, tarfile.REGTYPE)
+            elif isinstance(content, str):
+                info = _make_tarinfo(rel, st, tarfile.SYMTYPE)
+                info.linkname = content
+                tar.addfile(info)
+                kind = b"L"
+                digest = hashlib.sha256(content.encode("utf-8", "surrogateescape")).digest()
+            else:
+                info = _make_tarinfo(rel, st, tarfile.REGTYPE)
                 info.size = len(content)
                 tar.addfile(info, io.BytesIO(content))
                 kind = b"F"
                 digest = hashlib.sha256(content).digest()
-            else:
-                # device/fifo/socket : hors périmètre du file backend OpenBao.
-                # Ignoré de l'archive ET de l'empreinte — comportement identique
-                # des deux côtés, ne peut pas causer de divergence.
-                continue
 
             rel_bytes = rel.encode("utf-8", "surrogateescape")
             # Longueur préfixée : anti-collision de concaténation (ex. "ab"+"c"
@@ -588,8 +579,7 @@ def _snapshot_and_archive(data_dir: Path) -> tuple[bytes, str]:
             hasher.update(kind)
             hasher.update(digest)
 
-    buf.seek(0)
-    return buf.read(), hasher.hexdigest()
+    return buf.getvalue(), hasher.hexdigest()
 
 
 def _make_tarinfo(rel: str, st: os.stat_result, tar_type: bytes) -> tarfile.TarInfo:
@@ -597,7 +587,7 @@ def _make_tarinfo(rel: str, st: os.stat_result, tar_type: bytes) -> tarfile.TarI
     Construit un `TarInfo` directement depuis un `stat_result` DÉJÀ obtenu —
     jamais via `tarfile.gettarinfo(chemin, ...)`, qui refait son propre
     stat/lstat DU CHEMIN (une source de divergence si l'entité change entre
-    temps — cf. `_snapshot_and_archive`). Pour un fichier régulier, `st` doit
+    temps — cf. `_read_changed`). Pour un fichier régulier, `st` doit
     venir d'un `os.fstat()` sur le DESCRIPTEUR déjà ouvert pour la lecture du
     contenu (pas un stat par chemin séparé) : garantit que métadonnées
     archivées et contenu haché proviennent de la même observation.
@@ -764,7 +754,7 @@ async def _upload_to_s3_locked(settings, data_dir: Path,
 
     # PUT confirmé réussi : la référence devient l'empreinte du snapshot
     # RÉELLEMENT envoyé (construit dans la même passe que l'archive — jamais une
-    # empreinte lue séparément, cf. `_snapshot_and_archive`).
+    # empreinte lue séparément, cf. `_archive`).
     _last_uploaded_fingerprint = fingerprint
     _last_signature = signature
     _s3_state_uncertain = False

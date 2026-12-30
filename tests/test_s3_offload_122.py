@@ -203,7 +203,7 @@ def test_upload_reste_reactif_pendant_une_compression_lente(coffre, monkeypatch)
     boucle avant même qu'un octet parte vers S3.
     """
     barriere = Barriere(retour=(b"archive", "empreinte"))
-    monkeypatch.setattr(s3_sync, "_snapshot_and_archive", barriere)
+    monkeypatch.setattr(s3_sync, "_archive", barriere)
     monkeypatch.setattr(s3_sync, "_put_archive_blocking", lambda *a: None)
 
     async def scenario():

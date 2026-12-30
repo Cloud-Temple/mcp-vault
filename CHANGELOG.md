@@ -26,6 +26,11 @@
   sauvegarde.
 - La sauvegarde distante n’est jamais remplacée par un état lu pendant une
   modification. Son âge figure dans `system_health` (`backup`).
+- Un coffre volumineux et actif reste sauvegardé : seuls les fichiers modifiés
+  pendant la lecture sont relus. Mesuré à 3 000 secrets et 4 écritures par
+  seconde. À 20 écritures par seconde, la plupart des essais sont reportés au
+  cycle suivant ; après 15 minutes sans sauvegarde confirmée, une copie
+  incertaine est gardée à part.
 
 ### Isolation des coffres
 

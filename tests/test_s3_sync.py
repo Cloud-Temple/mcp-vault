@@ -17,7 +17,7 @@ cycle, 6000+ versions et 600+ Mo accumulés en quelques jours, même sans aucune
   sans modification ⇒ exactement 1 PUT (le premier établit la référence). Toute
   modification (octet changé, fichier ajouté, fichier supprimé) déclenche un
   nouveau PUT.
-- **Empreinte construite dans la MÊME passe que l'archive** (`_snapshot_and_archive`)
+- **Empreinte construite dans la MÊME passe que l'archive** (`_archive`)
   — élimine par construction la fenêtre TOCTOU identifiée en revue de plan (une
   empreinte lue AVANT l'archive pouvait diverger du contenu réellement envoyé).
   Il n'existe plus de lecture séparée à faire diverger : ces tests portent donc
@@ -407,7 +407,7 @@ class TestRestartAndRestoreSafety:
 
 class TestFingerprintSensitivity:
     def _fp(self, data_dir):
-        _, fingerprint = s3_sync._snapshot_and_archive(data_dir)
+        _, fingerprint, _ = s3_sync._stable_snapshot(data_dir, None)
         return fingerprint
 
     def test_deterministic_across_calls(self, tmp_path):
@@ -465,7 +465,7 @@ class TestFingerprintSensitivity:
         """L'archive produite reste fidèle (restaurable) même si l'empreinte, elle,
         ignore mtime/permissions — les deux ne portent pas sur les mêmes axes."""
         _write(tmp_path, "core/data.db", b"contenu-a-restaurer")
-        archive_bytes, _ = s3_sync._snapshot_and_archive(tmp_path)
+        archive_bytes, _, _ = s3_sync._stable_snapshot(tmp_path, None)
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
             member = tar.getmember("core/data.db")
             extracted = tar.extractfile(member).read()
@@ -574,12 +574,14 @@ class TestPerEntrySingleObservation:
         self, tmp_path, monkeypatch
     ):
         _write(tmp_path, "a.db", b"contenu")
-        real_lstat = Path.lstat
+        real_lstat = os.lstat
+        stats_par_chemin = []
         sentinel_mtime = 111111.0
 
-        def fake_lstat(self, *a, **kw):
-            result = real_lstat(self, *a, **kw)
-            if self.name == "a.db":
+        def fake_lstat(path, *a, **kw):
+            result = real_lstat(path, *a, **kw)
+            if os.path.basename(path) == "a.db":
+                stats_par_chemin.append(path)
                 # Simule un stat PAR CHEMIN qui observerait un état DIFFÉRENT
                 # de celui du descripteur ouvert ensuite pour la lecture (un
                 # mtime impossible, facilement détectable) — reproduit
@@ -592,8 +594,9 @@ class TestPerEntrySingleObservation:
                 ))
             return result
 
-        monkeypatch.setattr(Path, "lstat", fake_lstat)
-        archive_bytes, _ = s3_sync._snapshot_and_archive(tmp_path)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        archive_bytes, _, _ = s3_sync._stable_snapshot(tmp_path, None)
+        assert stats_par_chemin, "stat par chemin jamais simulé : test sans objet"
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
             member = tar.getmember("a.db")
 
@@ -616,7 +619,7 @@ class TestPerEntrySingleObservation:
             return real_gettarinfo(self, *a, **kw)
 
         monkeypatch.setattr(tarfile.TarFile, "gettarinfo", spy)
-        s3_sync._snapshot_and_archive(tmp_path)
+        s3_sync._stable_snapshot(tmp_path, None)
         assert calls == [], "gettarinfo() ne doit plus être appelée (TarInfo construit depuis un stat déjà obtenu)"
 
 
