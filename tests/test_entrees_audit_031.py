@@ -91,6 +91,24 @@ async def test_champ_de_mauvais_type_est_un_400(rest, chemin, corps):
     assert status == 400
 
 
+@pytest.mark.parametrize("chemin, corps, champs, primitive", [
+    ("/admin/api/vaults/web/ssh/setup", {"role_name": "ops"}, ("role_name", "allowed_users", "default_user", "ttl"),
+     "mcp_vault.vault.ssh_ca.setup_ssh_ca_generic"),
+    ("/admin/api/vaults/web/ssh/sign", {"role_name": "ops", "public_key": "ssh-ed25519 A"},
+     ("role_name", "public_key", "ttl"), "mcp_vault.vault.ssh_ca.sign_ssh_key_generic"),
+    ("/admin/api/vaults", {"vault_id": "web"}, ("vault_id", "description"), "mcp_vault.vault.spaces.create_space"),
+    ("/admin/api/pki/ca/rotate", {}, ("overlap_ttl",), "mcp_vault.vault.pki_ca.rotate_intermediate"),
+])
+async def test_null_n_est_pas_une_absence(rest, chemin, corps, champs, primitive):
+    """`allowed_users: null` devenait `*` : le rôle SSH s'ouvrait à tous, root compris."""
+    with patch(primitive, AsyncMock(return_value={"status": "ok"})) as action:
+        for champ in champs:
+            assert (await rest("POST", chemin, {**corps, champ: None}))[0] == 400, champ
+        action.assert_not_called()
+        await rest("POST", chemin, corps)
+        action.assert_called_once()
+
+
 async def test_corps_trop_gros_est_un_413(rest):
     status, _ = await rest("POST", "/admin/api/vaults", b'"' + b"x" * (api._MAX_BODY_SIZE + 1))
     assert status == 413
@@ -135,6 +153,25 @@ async def test_chaque_action_rest_laisse_une_trace_et_une_seule(rest, journal, m
         assert lignes[0]["vault_id"] == "web"
     disque = journal._jsonl_path.read_text()
     assert "VALEUR-SECRETE" not in disque and "CLE-PRIVEE" not in disque
+
+
+@pytest.mark.parametrize("erreur", [ConnectionError, asyncio.CancelledError])
+async def test_action_tracee_meme_si_la_reponse_ne_part_pas(journal, erreur):
+    """Le client coupe après la suppression : l'effet a eu lieu, le journal doit le dire."""
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message):
+        raise erreur()
+
+    with patch.object(api, "_get_token_info", return_value=dict(ADMIN)), \
+            patch("mcp_vault.vault.spaces.delete_space", AsyncMock(return_value={"status": "deleted"})) as action, \
+            pytest.raises(erreur):
+        await api.handle_admin_api({"type": "http", "method": "DELETE", "path": "/admin/api/vaults/web",
+                                    "query_string": b"", "headers": [], "client": ("192.0.2.1", 1)},
+                                   receive, send, MagicMock())
+    action.assert_called_once()
+    assert [(e["tool"], e["vault_id"], e["client"]) for e in journal._buffer] == [("vault_delete", "web", "admin")]
 
 
 async def test_creation_de_jeton_une_seule_trace_succes_comme_echec(rest, journal):
@@ -185,6 +222,43 @@ def test_rechargement_du_journal_par_la_fin(journal, monkeypatch):
     relu = audit.AuditStore(journal._jsonl_path)
     relu.load_recent()
     assert [e["detail"] for e in relu._buffer] == [str(i) for i in range(30, 40)]
+
+
+@pytest.mark.parametrize("fin", ["\n", ""])
+def test_un_gros_journal_n_est_pas_lu_en_entier(journal, monkeypatch, fin):
+    """Journal d'avant la rotation : plusieurs Gio possibles, relus à chaque démarrage."""
+    lignes = [json.dumps({"tool": "vault_info", "status": "ok", "detail": f"{i} " + "é" * 200}) for i in range(20000)]
+    journal._jsonl_path.write_text("\n".join(lignes) + fin, encoding="utf-8")
+    taille, lus = journal._jsonl_path.stat().st_size, []
+
+    class Compteur:
+        def __init__(self, fichier):
+            self._f = fichier
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self._f.close()
+
+        def __getattr__(self, nom):
+            return getattr(self._f, nom)
+
+        def read(self, *args):
+            bloc = self._f.read(*args)
+            lus.append(len(bloc))
+            return bloc
+
+        def __iter__(self):
+            for ligne in self._f:
+                lus.append(len(ligne.encode()) if isinstance(ligne, str) else len(ligne))
+                yield ligne
+
+    monkeypatch.setattr(audit, "open", lambda *a, **o: Compteur(open(*a, **o)), raising=False)
+    journal.load_recent()
+    attendues = [str(i) for i in range(20000 - journal.BUFFER_SIZE, 20000)]
+    assert [e["detail"].split()[0] for e in journal._buffer] == attendues
+    assert 0 < sum(lus) < taille / 2, f"{sum(lus)} octets lus sur {taille}"
 
 
 def test_rotation_du_journal_sans_perte(journal, monkeypatch):

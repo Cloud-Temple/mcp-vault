@@ -202,8 +202,12 @@ async function generatePasswordFor(fieldId, button) {
     const el = document.getElementById(fieldId);
     if (!el) return;
     if (button) button.disabled = true;
-    const result = await api('/generate-password');
-    if (button) button.disabled = false;
+    let result;
+    try {
+        result = await api('/generate-password');
+    } finally {
+        if (button) button.disabled = false;
+    }
     if (!result.password) { alert(`Génération impossible : ${result.message || 'réponse vide'}`); return; }
     el.value = result.password;
     el.type = 'text';                                 // l'utilisateur voit ce qu'il enregistre
@@ -220,6 +224,7 @@ function resetVaultsView() {
 
 function backToVaults() {
     resetVaultsView();
+    newView();
     return loadVaults();
 }
 
@@ -263,6 +268,7 @@ async function loadVaults() {
 /* ─── Fiche d'un coffre ─── */
 async function selectVault(vaultId) {
     _selectedVault = vaultId;
+    newView();
     const page = document.getElementById('page-vaults');
     if (page) page.innerHTML = '<div id="vaultDetail"></div>';
     const el = document.getElementById('vaultDetail');
@@ -517,12 +523,13 @@ async function doCreateVault() {
     const vaultId = document.getElementById('cvVaultId').value.trim();
     const description = document.getElementById('cvDescription').value.trim();
     if (!vaultId) { alert('L’identifiant du coffre est requis'); return; }
+    const here = viewMarker();
     const result = await api('/vaults', { method: 'POST', body: JSON.stringify({ vault_id: vaultId, description }) });
     if (result.status !== 'created') { alert(`Création refusée : ${result.message || 'réponse inattendue'}`); return; }
     closeModal('modalCreateVault');
     document.getElementById('cvVaultId').value = '';
     document.getElementById('cvDescription').value = '';
-    return selectVault(vaultId);
+    if (here()) return selectVault(vaultId);
 }
 
 function promptUpdateVault(vaultId) {
@@ -534,17 +541,19 @@ function promptUpdateVault(vaultId) {
 async function doUpdateVault() {
     const vaultId = document.getElementById('uvVaultId').value;
     const description = document.getElementById('uvDescription').value.trim();
+    const here = viewMarker();
     const result = await api(`/vaults/${encodeURIComponent(vaultId)}`, { method: 'PUT', body: JSON.stringify({ description }) });
     if (result.status === 'error') { alert(`Modification refusée : ${result.message || 'réponse inattendue'}`); return; }
     closeModal('modalUpdateVault');
-    return selectVault(vaultId);
+    if (here()) return selectVault(vaultId);
 }
 
 async function promptDeleteVault(vaultId) {
     if (!confirm(`Supprimer le coffre « ${vaultId} » et TOUS ses secrets ?\n\nCette action est irréversible.`)) return;
+    const here = viewMarker();
     const result = await api(`/vaults/${encodeURIComponent(vaultId)}`, { method: 'DELETE' });
     if (result.status === 'error') { alert(`Suppression refusée : ${result.message || 'réponse inattendue'}`); return; }
-    return backToVaults();
+    if (here()) return backToVaults();
 }
 
 /* ─── Secrets : écrire, supprimer ─── */
@@ -584,6 +593,7 @@ async function doWriteSecret() {
         if (Object.keys(data).length === 0) { alert('Remplissez au moins un champ'); return; }
     }
 
+    const here = viewMarker();
     const send = createOnly => api(`/vaults/${encodeURIComponent(vaultId)}/secrets`, {
         method: 'POST', body: JSON.stringify({ path, type, data, create_only: createOnly }),
     });
@@ -597,14 +607,15 @@ async function doWriteSecret() {
     // En cas d'échec, la fenêtre reste ouverte : la saisie n'est pas perdue.
     if (result.status !== 'ok') { alert(`Écriture refusée : ${result.message || 'réponse inattendue'}`); return; }
     closeModal('modalWriteSecret');
-    return selectVault(vaultId);
+    if (here()) return selectVault(vaultId);
 }
 
 async function promptDeleteSecret(vaultId, path) {
     if (!confirm(`Supprimer le secret « ${path} » ?\n\nCette action est irréversible.`)) return;
+    const here = viewMarker();
     const result = await api(secretUrl(vaultId, path), { method: 'DELETE' });
     if (result.status === 'error') { alert(`Suppression refusée : ${result.message || 'réponse inattendue'}`); return; }
-    return selectVault(vaultId);
+    if (here()) return selectVault(vaultId);
 }
 
 /* ═══ Autorité de certification SSH ═══ */
@@ -623,6 +634,7 @@ async function doSshSetup() {
     const allowedUsers = document.getElementById('ssAllowedUsers').value.trim();
     if (!roleName) { alert('Le nom du rôle est requis'); return; }
     if (!allowedUsers) { alert('Indiquez les utilisateurs autorisés (« * » les autorise tous, root compris).'); return; }
+    const here = viewMarker();
     const data = await api(`/vaults/${encodeURIComponent(vaultId)}/ssh/setup`, {
         method: 'POST', body: JSON.stringify({
             role_name: roleName,
@@ -633,7 +645,7 @@ async function doSshSetup() {
     });
     if (data.status !== 'ok') { alert(`Configuration refusée : ${data.message || 'réponse inattendue'}`); return; }
     closeModal('modalSshSetup');
-    return selectVault(vaultId);
+    if (here()) return selectVault(vaultId);
 }
 
 async function promptSshSign(vaultId) {

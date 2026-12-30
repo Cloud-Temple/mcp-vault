@@ -106,10 +106,33 @@ function copyFrom(id, button) {
     if (source) return copyText(source.textContent, button);
 }
 
+/* Résultat affiché une seule fois : valeurs injectées par `.value`, jamais par innerHTML. Elle
+   ne se ferme que par son bouton : Échap ferait perdre une clé non copiée. */
+function showOnce(title, banners, fields) {
+    const ov = document.createElement('dialog');
+    ov.className = 'modal modal-lg';
+    ov.innerHTML = `<h2 data-titre></h2>
+        ${banners.map(b => `<div class="${b[0]}" data-banniere></div>`).join('')}
+        ${fields.map(() => '<label data-libelle></label><textarea class="mono-textarea" rows="6" readonly data-pem></textarea><button type="button" class="small" data-copie>Copier</button>').join('')}
+        <div class="modal-actions"><button type="button" class="primary" data-fermer>Fermer</button></div>`;
+    ov.dataset.ephemeral = '1';
+    ov.querySelector('[data-titre]').textContent = title;
+    ov.querySelectorAll('[data-banniere]').forEach((el, i) => { el.textContent = banners[i][1]; });
+    ov.querySelectorAll('[data-libelle]').forEach((el, i) => { el.textContent = fields[i][0]; });
+    ov.querySelectorAll('[data-pem]').forEach((el, i) => { el.value = fields[i][1] || ''; });
+    ov.querySelectorAll('[data-copie]').forEach((el, i) => { el.addEventListener('click', () => copyText(fields[i][1] || '', el)); });
+    ov.querySelector('[data-fermer]').addEventListener('click', () => ov.close());
+    ov.addEventListener('cancel', event => event.preventDefault());
+    ov.addEventListener('close', () => ov.remove());
+    document.body.appendChild(ov);
+    ov.showModal();
+    return ov;
+}
+
 /* Export pour les tests Node ; ignoré dans le navigateur. */
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         badge, emptyState, errorState, apiFailure, panel, searchBox, filterTable,
-        setStatus, setHeading, openModal, closeModal, copyText, copyBlock, copyFrom,
+        setStatus, setHeading, openModal, closeModal, copyText, copyBlock, copyFrom, showOnce,
     };
 }

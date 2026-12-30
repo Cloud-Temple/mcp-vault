@@ -211,16 +211,32 @@ class AuditStore:
                 os.replace(self._archive(number), self._archive(number + 1))
         os.replace(self._jsonl_path, self._archive(1))
 
+    @staticmethod
+    def _tail(path: Path, count: int) -> list[str]:
+        """Dernières lignes d'un fichier, lu par blocs DEPUIS LA FIN : un journal ancien
+        peut peser plusieurs Gio et serait sinon parcouru à chaque démarrage."""
+        if count <= 0 or not path.exists():
+            return []
+        blocks, newlines = [], 0
+        with open(path, "rb") as f:
+            position = f.seek(0, os.SEEK_END)
+            while position > 0 and newlines <= count:
+                size = min(65536, position)
+                position -= size
+                f.seek(position)
+                blocks.append(f.read(size))
+                newlines += blocks[-1].count(b"\n")
+        lines = b"".join(reversed(blocks)).split(b"\n")
+        if position > 0:
+            lines = lines[1:]  # première ligne coupée
+        return [line.decode("utf-8", "replace") for line in lines if line.strip()][-count:]
+
     def load_recent(self):
         """Charge les dernières entrées depuis le fichier JSONL."""
-        lines = collections.deque(maxlen=self.BUFFER_SIZE)
         try:
-            # L'archive la plus récente d'abord : juste après une rotation, le fichier
-            # courant est presque vide.
-            for path in (self._archive(1), self._jsonl_path):
-                if path.exists():
-                    with open(path, "r", encoding="utf-8", errors="replace") as f:
-                        lines.extend(f)
+            lines = self._tail(self._jsonl_path, self.BUFFER_SIZE)
+            # Juste après une rotation, le fichier courant est presque vide.
+            lines = self._tail(self._archive(1), self.BUFFER_SIZE - len(lines)) + lines
             for line in lines:
                 line = line.strip()
                 if line:

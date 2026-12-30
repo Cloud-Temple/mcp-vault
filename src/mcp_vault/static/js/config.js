@@ -18,7 +18,17 @@ const STATE = {
     currentPage: 'dashboard',
     activityTimer: null,
     requests: null,          // AbortController de la session ouverte
+    view: 0,                 // change à chaque écran, coffre ou policy ouvert
 };
+
+/* Une réponse arrivée après un changement d'écran ne doit plus rien écrire. api()
+   écarte ainsi toute LECTURE tardive ; après une écriture, l'écran appelant le
+   vérifie lui-même : `const here = viewMarker(); … if (here()) …`. */
+function newView() { STATE.view++; }
+function viewMarker() {
+    const view = STATE.view;
+    return () => STATE.view === view;
+}
 
 function isAdmin() { return STATE.perms.includes('admin'); }
 function canWrite() { return isAdmin() || STATE.perms.includes('write'); }
@@ -47,5 +57,5 @@ function fmtDate(iso) {
 
 /* Export pour les tests Node ; ignoré dans le navigateur. */
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { API, STATE, isAdmin, canWrite, esc, act, fmtDate };
+    module.exports = { API, STATE, newView, viewMarker, isAdmin, canWrite, esc, act, fmtDate };
 }

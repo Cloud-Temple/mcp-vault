@@ -103,7 +103,7 @@ async def _handle_authenticated_admin(scope, receive, send, mcp):
             body = await _read_body(receive)
         except BodyTooLarge as e:
             await _json_response(send, 413, {"status": "error", "error_type": "invalid_request", "message": str(e)})
-            return _audit_rest(scope, trace)
+            return None
         except ClientDisconnected:
             return None
 
@@ -113,8 +113,12 @@ async def _handle_authenticated_admin(scope, receive, send, mcp):
         from ..storage.audit_http import audited_response
         await audited_response(scope, replay, send,
             lambda sc, rc, sd: _handle_admin_routes(sc, rc, sd, mcp, token_info))
-        _audit_rest(scope, trace)
+    except BaseException:
+        trace["code"] = trace["code"] or 500  # interrompu avant toute réponse
+        raise
     finally:
+        # Même si l'envoi échoue : l'action, elle, a pu avoir lieu.
+        _audit_rest(scope, trace)
         rest_trace.reset(ctx_trace)
         current_token_info.reset(ctx_token)
 
@@ -1739,9 +1743,11 @@ def _json_object(body) -> dict:
     return data
 
 
-def _text(data: dict, name: str, default: str = "") -> str:
-    value = data.get(name)
-    if value is None:
+def _text(data: dict, name: str, default: str = "", *, null_is_absent: bool = False) -> str:
+    """`null` est refusé : confondu avec l'absence, `allowed_users: null` ouvrait le rôle
+    SSH à tous les utilisateurs (`*`)."""
+    value = data.get(name, default)
+    if value is None and null_is_absent:
         return default
     if not isinstance(value, str):
         raise InvalidBody(f"`{name}` doit être une chaîne")
@@ -1843,10 +1849,11 @@ async def _api_pki_issue(send, body):
     """
     from ..vault.pki_ca import issue_certificate
     data = _json_object(body)
-    common_name = _text(data, "common_name").strip()
-    ttl = (_text(data, "ttl") or "720h").strip()
-    alt_names = _text(data, "alt_names").strip()
-    ip_sans = _text(data, "ip_sans").strip()
+    # `null` accepté ici comme avant : aucun de ces défauts n'élargit un droit.
+    common_name = _text(data, "common_name", null_is_absent=True).strip()
+    ttl = (_text(data, "ttl", null_is_absent=True) or "720h").strip()
+    alt_names = _text(data, "alt_names", null_is_absent=True).strip()
+    ip_sans = _text(data, "ip_sans", null_is_absent=True).strip()
     if not common_name:
         return await _json_response(send, 400, {"status": "error", "message": "common_name requis"})
     result = await issue_certificate(common_name, ttl, alt_names, ip_sans)

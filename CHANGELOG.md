@@ -12,6 +12,8 @@
 - Le jeton n’est plus conservé après fermeture de l’onglet ou inactivité.
 - Une panne ou un refus n’est plus affiché comme une liste vide. Remplacer un
   secret existant demande une confirmation.
+- Une réponse tardive ne modifie plus l’écran ni le formulaire ouvert depuis.
+- La permission de chemin `delete`, que le serveur refusait, n’est plus proposée.
 
 ### Ne jamais perdre un coffre
 
@@ -19,6 +21,7 @@
   si leur présence est incertaine. Il les écrasait.
 - Si les clés n’ont pas pu être sauvegardées, le coffre ne s’ouvre pas. Il
   acceptait des secrets perdus au premier redémarrage.
+- La migration des clés d’une v0.1 ne remplace jamais des clés déjà déposées.
 - Un « 404 » d’un intermédiaire réseau n’est plus pris pour une absence de
   sauvegarde.
 - La sauvegarde distante n’est jamais remplacée par un état lu pendant une
@@ -28,6 +31,7 @@
 
 - Un coffre absent n’est plus accessible à tous. Un tiers pouvait préparer
   l’autorité SSH d’un nom libre, dont le futur propriétaire héritait.
+- Une autorité SSH dont le coffre n’existe pas ne signe plus.
 - `vault_update` pendant une panne n’attribue plus le coffre à son auteur.
 - `vault_delete` ne peut plus atteindre l’autorité PKI racine.
 - Un rôle PKI contenant `../` ne permet plus de savoir si un secret existe.
@@ -39,8 +43,11 @@
 - Un en-tête `Authorization` non ASCII donne un 401, plus une erreur 500.
 - API admin : corps illisible ou champ du mauvais type en 400, corps trop gros
   en 413. Un JSON tronqué lançait une rotation de l’autorité PKI.
-- Chaque action REST est journalisée (#225). `pki_sign_csr` journalise le
-  numéro de série et le refus de policy (#231).
+- API admin : `null` est refusé (400) pour un champ texte, sauf à l’émission PKI.
+  `allowed_users: null` ouvrait le rôle SSH à tous les utilisateurs.
+- Chaque action REST est journalisée (#225), même si le client coupe avant la
+  réponse. `pki_sign_csr` journalise le numéro de série et le refus de policy
+  (#231).
 - Les refus anonymes sont regroupés par motif et par minute.
 - Un chemin d’URL ne peut plus forger de lignes dans le journal d’accès (#80).
 - Façade ACME publique : corps limité à 64 Kio, méthodes fermées.
@@ -52,6 +59,7 @@
 - L’inventaire des certificats est borné à 1000 lignes par page, aussi par MCP,
   et ne bloque plus les autres requêtes.
 - La sauvegarde ne relit rien si rien n’a changé.
+- Au démarrage, seule la fin du journal d’audit est lue.
 
 ### À vérifier avant la mise à jour
 

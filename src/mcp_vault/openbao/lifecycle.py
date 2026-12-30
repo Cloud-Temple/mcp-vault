@@ -289,21 +289,32 @@ def _check_and_migrate_legacy_keys() -> Optional[dict]:
     # 1. Charger les clés en clair
     init_data = json.loads(legacy_path.read_text())
 
-    # 2. Chiffrer et uploader sur S3
+    # 2. Chiffrer et uploader sur S3, sauf si des clés y sont déjà. La lecture préalable
+    #    protège aussi les stockages sans écriture conditionnelle.
     try:
-        _upload_encrypted_keys_to_s3(init_data)
-    except KeysAlreadyPresent:
-        # Les clés déjà déposées sont-elles les nôtres (migration interrompue avant
-        # la suppression du fichier) ? Sinon, ne rien choisir à la place de l'exploitant.
-        if (_download_encrypted_keys_from_s3() or {}).get("keys") != init_data.get("keys"):
-            raise UnsealKeysUnrecoverable(
-                "Migration refusée : le stockage S3 contient déjà un AUTRE jeu de clés que "
-                "le fichier local historique. Rien n'a été modifié ni supprimé. ⚠️ NE PAS "
-                "supprimer l'un ou l'autre : identifier d'abord lequel ouvre ce coffre.")
+        try:
+            deposited = _download_encrypted_keys_from_s3()
+            if deposited is None:
+                _upload_encrypted_keys_to_s3(init_data)
+                deposited = init_data
+        except KeysAlreadyPresent:  # déposées par un autre entre la lecture et l'écriture
+            deposited = _download_encrypted_keys_from_s3() or {}
+    except ValueError as e:  # objet présent mais indéchiffrable
+        raise UnsealKeysUnrecoverable(
+            "Migration refusée : le stockage S3 contient déjà des clés que ADMIN_BOOTSTRAP_KEY "
+            "ne déchiffre pas. Rien n'a été modifié ni supprimé.") from e
     except Exception as e:
         logger.error(f"❌ Échec migration vers S3 : {e}")
         logger.error("   Les clés en clair sont conservées localement (fallback)")
         return init_data  # On retourne quand même les clés pour ne pas bloquer
+
+    # Migration interrompue avant la suppression du fichier : mêmes clés, on termine.
+    # Autres clés : ne rien choisir à la place de l'exploitant.
+    if deposited.get("keys") != init_data.get("keys"):
+        raise UnsealKeysUnrecoverable(
+            "Migration refusée : le stockage S3 contient déjà un AUTRE jeu de clés que "
+            "le fichier local historique. Rien n'a été modifié ni supprimé. ⚠️ NE PAS "
+            "supprimer l'un ou l'autre : identifier d'abord lequel ouvre ce coffre.")
 
     # 3. Supprimer le fichier local en clair
     legacy_path.unlink()

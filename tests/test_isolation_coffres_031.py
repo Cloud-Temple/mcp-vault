@@ -65,6 +65,24 @@ async def test_creation_refusee_si_une_ca_orpheline_attend(coffres):
     assert resultat["status"] == "error" and "bastion" not in coffres.montages()
 
 
+async def test_ca_orpheline_ne_signe_plus(coffres):
+    """CA créée avant la v0.31.0 sans coffre : un jeton portant ce nom la faisait signer."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    cle = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
+    porteur = {"client_name": "eve", "auth_type": "token", "permissions": ["read", "write"],
+               "allowed_resources": ["bastion"]}
+    signer = {"vault_id": "bastion", "role_name": "ops", "public_key": cle}
+    with admin():
+        assert (await server.vault_create(vault_id="bastion"))["status"] == "created"
+        assert (await server.ssh_ca_setup(vault_id="bastion", **ROLE))["status"] == "ok"
+    with auth_context(porteur):
+        assert (await server.ssh_sign_key(**signer))["status"] == "ok", "témoin : le coffre existe"
+        coffres.sys.disable_secrets_engine(path="bastion")
+        resultat = await server.ssh_sign_key(**signer)
+    assert resultat["status"] == "error" and "signed_key" not in resultat
+
+
 async def test_nom_reserve_aux_ca_ssh_refuse(coffres):
     """Le coffre `ssh-ca-bob` occupait la CA de `bob`, puis disparaissait avec lui."""
     with identite("eve"):

@@ -62,6 +62,7 @@ function navigate(page) {
     if (!target || (target.admin && !isAdmin())) return;
     if (STATE.activityTimer) { clearInterval(STATE.activityTimer); STATE.activityTimer = null; }
     resetViews();
+    newView();
     STATE.currentPage = page;
     document.querySelectorAll('[data-page]').forEach(el => {
         const current = el.id === `page-${page}`;

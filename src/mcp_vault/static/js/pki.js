@@ -19,6 +19,7 @@ async function loadPki(offset) {
     page.innerHTML = '<div class="loading">Chargement…</div>';
     _pki.offset = Number.isInteger(offset) && offset >= 0 ? offset : 0;
 
+    newView();                                        // une page demandée avant celle-ci est périmée
     const status = await api('/pki/status');
     _pki.status = status;
 
@@ -336,10 +337,11 @@ async function doPkiSetup() {
         if (!confirm(message)) return;
     }
 
+    const here = viewMarker();
     const result = await api('/pki/setup', { method: 'POST', body: JSON.stringify(built.body) });
     if (result.status === 'ok') {
         closeModal('modalPkiSetup');
-        loadPki();
+        if (here()) return loadPki();
     } else {
         alert('Erreur : ' + (result.message || '—'));
     }
@@ -350,9 +352,10 @@ async function pkiRevokeAt(index) {
     const cert = _pki.certs[index];
     if (!cert || cert.revoked) return;
     if (!confirm(`Révoquer le certificat ${cert.serial} ?`)) return;
+    const here = viewMarker();
     const result = await api(`/pki/certs/${encodeURIComponent(cert.serial)}/revoke`, { method: 'POST', body: '{}' });
-    if (result.status === 'ok') loadPki(_pki.offset);
-    else _pkiShowError('Erreur révocation : ' + (result.message || 'échec'));
+    if (result.status !== 'ok') _pkiShowError('Erreur révocation : ' + (result.message || 'échec'));
+    else if (here()) return loadPki(_pki.offset);
 }
 
 function openPkiRotate() {
@@ -361,9 +364,11 @@ function openPkiRotate() {
 }
 
 async function doPkiRotate() {
+    const here = viewMarker();
     const result = await api('/pki/ca/rotate', { method: 'POST', body: JSON.stringify(pkiRotateBody(_field('pkiRotateIntTtl'))) });
     if (result.status === 'ok') {
         closeModal('modalPkiRotate');
+        if (!here()) return;
         await loadPki();      // avant le message : le chargement réécrit la page
         _pkiShowError('Rotation effectuée. Nouvel émetteur : ' + (result.new_issuer_id || '?'), 'info');
     } else {
@@ -393,6 +398,7 @@ async function doPkiSignCsr() {
     const usage = _field('pkiSignCsrUsage') || 'server';
     if (!csr) { alert('Collez la CSR (PEM).'); return; }
     const body = usage === 'server' ? { csr } : { csr, usage };
+    const here = viewMarker();
     const result = await api('/pki/sign-csr', { method: 'POST', body: JSON.stringify(body) });
     if (result.status === 'ok' && !pkiUsageApplique(result, usage)) {
         alert(`Le serveur n'a pas appliqué l'usage « ${usage} » : version antérieure à 0.30.0 ? Certificat non affiché.`);
@@ -401,7 +407,7 @@ async function doPkiSignCsr() {
     if (result.status === 'ok') {
         closeModal('modalPkiSignCsr');
         _pkiShowSignedCsr(result);
-        loadPki(_pki.offset);
+        if (here()) return loadPki(_pki.offset);
     } else {
         alert('Signature refusée : ' + (result.message || '—'));
     }
@@ -426,54 +432,37 @@ async function doPkiIssue(button) {
     if (!cn) { alert('Common Name requis'); return; }
 
     if (button) button.disabled = true;
-    const result = await api('/pki/issue', {
-        method: 'POST',
-        body: JSON.stringify({ common_name: cn, ttl, alt_names: altNames, ip_sans: ipSans }),
-    });
-    if (button) button.disabled = false;
+    const here = viewMarker();
+    let result;
+    try {
+        result = await api('/pki/issue', {
+            method: 'POST',
+            body: JSON.stringify({ common_name: cn, ttl, alt_names: altNames, ip_sans: ipSans }),
+        });
+    } finally {
+        // Session expirée comprise : la fenêtre reste dans la page après reconnexion.
+        if (button) button.disabled = false;
+    }
 
     if (result.status === 'ok') {
         closeModal('modalPkiIssue');
         _pkiShowIssuedCert(result);
-        loadPki();
+        if (here()) return loadPki();
     } else {
         alert('Erreur : ' + (result.message || '—'));
     }
 }
 
-/* Fenêtre de résultat : PEM injectés par `.value`, jamais par innerHTML. Elle
-   ne se ferme que par son bouton : Échap ferait perdre une clé non copiée. */
-function _pkiResultOverlay(title, banners, fields) {
-    const ov = document.createElement('dialog');
-    ov.className = 'modal modal-lg';
-    ov.innerHTML = `<h2 data-titre></h2>
-        ${banners.map(b => `<div class="${b[0]}" data-banniere></div>`).join('')}
-        ${fields.map(() => '<label data-libelle></label><textarea class="mono-textarea" rows="6" readonly data-pem></textarea><button type="button" class="small" data-copie>Copier</button>').join('')}
-        <div class="modal-actions"><button type="button" class="primary" data-fermer>Fermer</button></div>`;
-    ov.dataset.ephemeral = '1';
-    ov.querySelector('[data-titre]').textContent = title;
-    ov.querySelectorAll('[data-banniere]').forEach((el, i) => { el.textContent = banners[i][1]; });
-    ov.querySelectorAll('[data-libelle]').forEach((el, i) => { el.textContent = fields[i][0]; });
-    ov.querySelectorAll('[data-pem]').forEach((el, i) => { el.value = fields[i][1] || ''; });
-    ov.querySelectorAll('[data-copie]').forEach((el, i) => { el.addEventListener('click', () => copyText(fields[i][1] || '', el)); });
-    ov.querySelector('[data-fermer]').addEventListener('click', () => ov.close());
-    ov.addEventListener('cancel', event => event.preventDefault());
-    ov.addEventListener('close', () => ov.remove());
-    document.body.appendChild(ov);
-    ov.showModal();
-    return ov;
-}
-
 /* Clé privée affichée UNE FOIS — jamais copiée automatiquement. */
 function _pkiShowIssuedCert(result) {
-    _pkiResultOverlay(`Certificat émis — ${result.common_name || '?'}`, [
+    showOnce(`Certificat émis — ${result.common_name || '?'}`, [
         ['success-banner', `Serial : ${result.serial_number || '?'} — expire : ${String(result.expiration || '?')}`],
         ['warning-banner', "Clé privée affichée une seule fois. Copiez-la et stockez-la maintenant : elle n'est ni conservée par le serveur, ni récupérable ensuite."],
     ], [['Clé privée', result.private_key], ['Certificat', result.certificate], ['Chaîne CA', result.ca_chain]]);
 }
 
 function _pkiShowSignedCsr(result) {
-    _pkiResultOverlay(`CSR signée — ${result.dns_name || '?'} (${PKI_USAGE_LABELS[result.usage || 'server']})`, [
+    showOnce(`CSR signée — ${result.dns_name || '?'} (${PKI_USAGE_LABELS[result.usage || 'server']})`, [
         ['success-banner', `Serial : ${result.serial_number || '?'} — expire : ${result.not_after || '?'}`],
         ['help-text', 'Installez le certificat et la chaîne sur le serveur ; les clients ne gardent que la racine. La clé privée est restée chez vous.'],
     ], [['Certificat', result.certificate], ['Chaîne intermédiaire (sans la racine)', result.ca_chain]]);

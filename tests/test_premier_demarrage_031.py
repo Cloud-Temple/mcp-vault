@@ -187,9 +187,12 @@ async def test_volume_restaure_demarre_malgre_les_cles_presentes(s3, coffre_vier
     assert (await ouverture.initialize_vault())["status"] == "already_initialized"
 
 
+@pytest.mark.parametrize("conditionnel", [True, False])
 @pytest.mark.parametrize("memes_cles", [True, False])
-def test_migration_legacy_n_ecrase_pas_d_autres_cles(s3, coffre_vierge, tmp_path, memes_cles):
+def test_migration_legacy_n_ecrase_pas_d_autres_cles(s3, coffre_vierge, tmp_path, memes_cles, conditionnel):
+    """Y compris sur un stockage déclaré sans écriture conditionnelle."""
     import json
+    coffre_vierge.reglages.s3_conditional_writes = conditionnel
     legacy = {"root_token": "R", "keys": ["K"]}
     ouverture._upload_encrypted_keys_to_s3(legacy if memes_cles else {"root_token": "X", "keys": ["AUTRE"]})
     avant, fichier = s3.objets[CLE], tmp_path / "init_keys.json"
@@ -200,6 +203,28 @@ def test_migration_legacy_n_ecrase_pas_d_autres_cles(s3, coffre_vierge, tmp_path
         with pytest.raises(ouverture.UnsealKeysUnrecoverable):
             ouverture._check_and_migrate_legacy_keys()
     assert s3.objets[CLE] == avant and fichier.exists() is not memes_cles
+
+
+@pytest.mark.parametrize("obstacle", ["panne", "indechiffrable"])
+def test_migration_legacy_garde_le_fichier_sans_preuve(s3, coffre_vierge, tmp_path, obstacle):
+    coffre_vierge.reglages.s3_conditional_writes = False
+    s3.objets[CLE] = b"CLES-D-UNE-AUTRE-INSTANCE"
+    fichier = tmp_path / "init_keys.json"
+    fichier.write_text('{"root_token": "R", "keys": ["K"]}')
+    if obstacle == "panne":
+        s3.get = (503, b"")
+        assert ouverture._check_and_migrate_legacy_keys()["keys"] == ["K"]
+    else:
+        with pytest.raises(ouverture.UnsealKeysUnrecoverable):
+            ouverture._check_and_migrate_legacy_keys()
+    assert s3.objets[CLE] == b"CLES-D-UNE-AUTRE-INSTANCE" and fichier.exists()
+
+
+def test_migration_legacy_nominale(s3, coffre_vierge, tmp_path):
+    fichier = tmp_path / "init_keys.json"
+    fichier.write_text('{"root_token": "R", "keys": ["K"]}')
+    assert ouverture._check_and_migrate_legacy_keys()["keys"] == ["K"]
+    assert ouverture._download_encrypted_keys_from_s3()["keys"] == ["K"] and not fichier.exists()
 
 
 async def test_premier_demarrage_normal(s3, coffre_vierge):

@@ -11,6 +11,7 @@ const IDLE_LOCK_MS = 15 * 60 * 1000;
 async function api(endpoint, opts = {}) {
     const session = STATE.requests;
     const signal = session ? session.signal : undefined;
+    const here = viewMarker();
     let reply;
     try {
         reply = await fetch(`${API}${endpoint}`, {
@@ -36,6 +37,7 @@ async function api(endpoint, opts = {}) {
         logout('Jeton expiré ou révoqué : reconnectez-vous.');
         throw new DOMException('Session fermée', 'AbortError');
     }
+    if ((opts.method || 'GET') === 'GET' && !here()) throw new DOMException('Écran quitté', 'AbortError');
     return data;
 }
 
@@ -84,6 +86,7 @@ async function doLogin(token) {
 function logout(message = '') {
     if (STATE.requests) STATE.requests.abort();
     STATE.requests = null;
+    newView();
     STATE.token = '';
     STATE.perms = [];
     STATE.clientName = '';

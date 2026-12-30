@@ -15,18 +15,26 @@ function resetPoliciesView() { _selectedPolicy = null; }
 
 function backToPolicies() {
     resetPoliciesView();
+    newView();
     return loadPolicies();
 }
 
 /* Depuis un autre écran (liste des jetons). */
 async function openPolicy(policyId) {
-    await navigate('policies');
-    return selectPolicy(policyId);
+    const loading = navigate('policies');
+    const here = viewMarker();
+    await loading;
+    if (here()) return selectPolicy(policyId);
+}
+
+/* La liste ne porte que des décomptes (`allowed_tools_count`), le détail les listes. */
+function policyCount(policy, name) {
+    return policy[`${name}_count`] ?? (policy[name] || []).length;
 }
 
 function policyMode(policy) {
-    const allowed = (policy.allowed_tools || []).length;
-    const denied = (policy.denied_tools || []).length;
+    const allowed = policyCount(policy, 'allowed_tools');
+    const denied = policyCount(policy, 'denied_tools');
     if (allowed && denied) return badge(`${allowed} autorisé(s), ${denied} refusé(s)`, 'info');
     if (allowed) return badge(`${allowed} outil(s) autorisé(s), le reste refusé`, 'ok');
     if (denied) return badge(`${denied} outil(s) refusé(s), le reste autorisé`, 'warn');
@@ -46,7 +54,7 @@ async function loadPolicies() {
         <td><button type="button" class="link" ${act('selectPolicy', p.policy_id)}>${esc(p.policy_id)}</button></td>
         <td>${esc(p.description || '—')}</td>
         <td>${policyMode(p)}</td>
-        <td class="num">${(p.path_rules || []).length || '—'}</td></tr>`).join('');
+        <td class="num">${policyCount(p, 'path_rules') || '—'}</td></tr>`).join('');
     const body = policies.length ? `<div class="tablewrap"><table id="policiesTable">
             <thead><tr><th scope="col">Policy</th><th scope="col">Description</th><th scope="col">Outils</th><th scope="col" class="num">Règles de chemin</th></tr></thead>
             <tbody>${rows}</tbody></table></div>
@@ -60,6 +68,7 @@ async function loadPolicies() {
 
 async function selectPolicy(policyId) {
     _selectedPolicy = policyId;
+    newView();
     const el = document.getElementById('page-policies');
     setHeading(policyId, [{ label: 'Policies', action: 'backToPolicies' }, { label: policyId }]);
     el.innerHTML = '<div class="loading">Chargement…</div>';
@@ -145,8 +154,7 @@ function addPathRule() {
                 <input type="text" id="pr_vault_${n}" placeholder="production-* ou *"></div>
             <div class="form-group"><span class="label">Permissions</span><div class="checkbox-group">
                 <label class="check"><input type="checkbox" id="pr_perm_read_${n}" checked> read</label>
-                <label class="check"><input type="checkbox" id="pr_perm_write_${n}"> write</label>
-                <label class="check"><input type="checkbox" id="pr_perm_delete_${n}"> delete</label></div></div>
+                <label class="check"><input type="checkbox" id="pr_perm_write_${n}"> write (écrire et supprimer)</label></div></div>
         </div>
         <div class="form-group"><label for="pr_paths_${n}">Chemins autorisés</label>
             <input type="text" id="pr_paths_${n}" placeholder="shared/*, config/public/*">
@@ -165,7 +173,7 @@ function _collectPathRules() {
     for (const form of document.querySelectorAll('#cpPathRulesContainer .path-rule-form')) {
         const n = form.id.replace('pathRule_', '');
         const pattern = document.getElementById(`pr_vault_${n}`).value.trim();
-        const permissions = ['read', 'write', 'delete'].filter(p => document.getElementById(`pr_perm_${p}_${n}`).checked);
+        const permissions = ['read', 'write'].filter(p => document.getElementById(`pr_perm_${p}_${n}`).checked);
         if (!pattern) { alert('Chaque règle de chemin doit nommer les coffres concernés (« * » pour tous).'); return null; }
         rules.push({
             vault_pattern: pattern,
@@ -189,6 +197,7 @@ async function doCreatePolicy() {
     }
     const rules = _collectPathRules();
     if (rules === null) return;
+    const here = viewMarker();
     const data = await api('/policies', { method: 'POST', body: JSON.stringify({
         policy_id: policyId,
         description: document.getElementById('cpDescription').value.trim(),
@@ -198,32 +207,36 @@ async function doCreatePolicy() {
     }) });
     if (data.status !== 'created') { alert(`Création refusée : ${data.message || 'réponse inattendue'}`); return; }
     closeModal('modalCreatePolicy');
-    return selectPolicy(policyId);
+    if (here()) return selectPolicy(policyId);
 }
 
 async function deletePolicy(policyId) {
     if (!confirm(`Supprimer la policy « ${policyId} » ?\n\nLes jetons qui l’utilisent encore seront BLOQUÉS : le serveur refuse un jeton dont la policy est introuvable.`)) return;
+    const here = viewMarker();
     const data = await api(`/policies/${encodeURIComponent(policyId)}`, { method: 'DELETE' });
     if (data.status !== 'deleted') { alert(`Suppression refusée : ${data.message || 'réponse inattendue'}`); return; }
-    return backToPolicies();
+    if (here()) return backToPolicies();
 }
 
-/* Remplit le choix de policy d'un jeton. `false` si la liste est illisible : ouvrir
-   le formulaire laisserait croire qu'aucune policy n'est affectée. */
-async function loadPolicyOptions(selectId, selected) {
+/* Policies proposées à un jeton. `null` si la liste est illisible : ouvrir le
+   formulaire laisserait croire qu'aucune policy n'est affectée. */
+async function readPolicies() {
     const data = await api('/policies');
-    if (data.status !== 'ok') { alert(`Policies illisibles : ${data.message || 'réponse inattendue'}`); return false; }
-    const policies = data.policies || [];
+    if (data.status === 'ok') return data.policies || [];
+    alert(`Policies illisibles : ${data.message || 'réponse inattendue'}`);
+    return null;
+}
+
+function fillPolicyOptions(selectId, policies, selected) {
     const options = policies.map(p => [p.policy_id, p.description ? `${p.policy_id} (${p.description})` : p.policy_id]);
     if (selected && !policies.some(p => p.policy_id === selected)) options.push([selected, `${selected} (introuvable)`]);
     const select = document.getElementById(selectId);
     select.innerHTML = '<option value="">— Aucune policy —</option>' +
         options.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join('');
     select.value = selected;
-    return true;
 }
 
 /* Export pour les tests Node ; ignoré dans le navigateur. */
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { loadPolicies, selectPolicy, doCreatePolicy, deletePolicy, loadPolicyOptions, resetPoliciesView };
+    module.exports = { loadPolicies, selectPolicy, doCreatePolicy, deletePolicy, readPolicies, fillPolicyOptions, resetPoliciesView };
 }

@@ -34,6 +34,17 @@ function makeWorld() {
         addEventListener() {}, querySelector: () => null, querySelectorAll: () => [],
         showModal() { this.open = true; }, close() { this.open = false; },
     });
+    // Fenêtre créée à la volée (showOnce) : un nœud par attribut data-… présent.
+    const shown = [];
+    const makeDialog = () => {
+        const dialog = make('');
+        const nodes = {};
+        dialog.querySelectorAll = (sel) => nodes[sel] = nodes[sel]
+            || Array.from({ length: dialog.innerHTML.split(sel.slice(1, -1)).length - 1 }, () => make(''));
+        dialog.querySelector = (sel) => dialog.querySelectorAll(sel)[0];
+        dialog.remove = () => {};
+        return dialog;
+    };
     const get = (id) => { if (!elements.has(id)) elements.set(id, make(id)); return elements.get(id); };
     const pages = ['dashboard', 'vaults', 'pki', 'tokens', 'policies', 'activity'].map(p => get(`page-${p}`));
     const storage = { writes: [], setItem(...a) { this.writes.push(a); }, getItem: () => null, removeItem() {} };
@@ -43,7 +54,7 @@ function makeWorld() {
         navigator: { clipboard: { writeText: async () => {} } }, window: { addEventListener() {} },
         alerts: [], confirms: [], confirmAnswer: true,
         document: {
-            hidden: false, getElementById: get, createElement: () => make(''),
+            hidden: false, getElementById: get, createElement: makeDialog, body: { appendChild: (el) => shown.push(el) },
             addEventListener: (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); },
             querySelectorAll: (sel) => sel === '[data-page]' ? pages
                 : sel === '#app input, #app textarea, dialog input, dialog textarea' ? [get('wsPath'), get('sgPublicKey')]
@@ -54,10 +65,30 @@ function makeWorld() {
     world.confirm = (m) => { world.confirms.push(m); return world.confirmAnswer; };
     vm.createContext(world);
     scripts.forEach((name, i) => vm.runInContext(sources[i], world, { filename: name }));
-    return { world, get, pages, storage, evaluate: (code) => vm.runInContext(code, world) };
+    return { world, get, pages, storage, shown, evaluate: (code) => vm.runInContext(code, world) };
 }
 const tick = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
+/* Réponses retenues : le test choisit l'ordre d'arrivée. */
+function held(world) {
+    const pending = [];
+    world.fetch = (url, o = {}) => new Promise(resolve => pending.push({ url, method: o.method || 'GET', body: o.body, resolve }));
+    const answer = async (match, body, status, last = false) => {
+        const found = r => `${r.method} ${r.url}`.includes(match);
+        const i = last ? pending.findLastIndex(found) : pending.findIndex(found);
+        assert.ok(i >= 0, `requête absente : ${match} parmi ${pending.map(r => `${r.method} ${r.url}`)}`);
+        const [request] = pending.splice(i, 1);
+        request.resolve(reply(body, status));
+        await tick();
+        return request;
+    };
+    answer.last = (match, body, status) => answer(match, body, status, true);
+    return answer;
+}
 const reply = (body, status = 200) => ({ status, json: async () => body });
+
+/* Une promesse jamais résolue termine Node en SILENCE avec le code 0 : l'échec est la
+   valeur de départ, seul le passage par la dernière ligne la lève. */
+process.exitCode = 1;
 
 (async () => {
     /* 1. Rien en ligne : la CSP refuserait ces éléments, l'écran serait muet. */
@@ -193,5 +224,128 @@ const reply = (body, status = 200) => ({ status, json: async () => body });
     const query = new URLSearchParams(evaluate(`auditQuery({ status: 'denied', client: 'a@b', minutes: 5 }, ${now})`));
     assert.deepStrictEqual(Object.fromEntries(query), { limit: '200', status: 'denied', client: 'a@b', since: '2026-12-30T09:55:00.000Z' });
 
+    /* 8. Réponses tardives : elles n'écrivent rien chez un autre. */
+    const start = (perms = "['admin']") => {
+        const w = makeWorld();
+        w.evaluate(`STATE.perms = ${perms}; STATE.requests = new AbortController();`);
+        return { ...w, answer: held(w.world), policies: [{ policy_id: 'pol-a' }, { policy_id: 'pol-b' }] };
+    };
+    {
+        // Deux jetons ouverts coup sur coup, réponses dans l'ordre inverse.
+        const w = start();
+        const token = (n) => ({ client_name: n, hash_prefix: `hash-${n}`, permissions: ['read'], policy_id: `pol-${n}` });
+        w.world.navigate('tokens');
+        await w.answer('/tokens', { status: 'ok', tokens: [token('a'), token('b')] });
+        const modal = w.get('modalEditToken');
+        const a = w.world.run(() => w.world.openEditTokenAt(0));
+        const b = w.world.run(() => w.world.openEditTokenAt(1));
+        assert.ok(!modal.open, 'formulaire ouvert avant d\'être complet');
+        await w.answer.last('/policies', { status: 'ok', policies: w.policies });
+        await w.answer('/policies', { status: 'ok', policies: w.policies });
+        await Promise.all([a, b]);
+        assert.strictEqual(w.get('etHashPrefix').value, 'hash-b');
+        assert.strictEqual(w.get('etPolicy').value, 'pol-b', 'policy de A dans le formulaire de B');
+        const saving = w.world.doUpdateToken();
+        const sent = await w.answer('PUT', { status: 'updated' });
+        assert.ok(sent.url.endsWith('/tokens/hash-b') && JSON.parse(sent.body).policy_id === 'pol-b', sent.body);
+        await w.answer('/tokens', { status: 'ok', tokens: [] });
+        await saving;
+    }
+    {
+        // Policy demandée depuis les jetons, puis l'utilisateur part ailleurs.
+        const w = start();
+        w.world.run(() => w.world.openPolicy('pol-a'));
+        w.world.navigate('vaults');
+        await w.answer('/policies', { status: 'ok', policies: w.policies });
+        assert.strictEqual(w.get('pageTitle').textContent, 'Coffres', 'titre d\'un autre écran');
+        assert.strictEqual(w.get('page-policies').innerHTML, '');
+        // Et sans départ, la policy demandée s'ouvre bien.
+        const again = w.world.run(() => w.world.openPolicy('pol-a'));
+        await w.answer('/admin/api/policies', { status: 'ok', policies: w.policies });
+        await w.answer('/policies/pol-a', { status: 'ok', denied_tools: ['x'] });
+        await again;
+        assert.strictEqual(w.get('pageTitle').textContent, 'pol-a');
+        assert.ok(w.get('page-policies').innerHTML.includes('1 outil(s) refusé(s)'));
+    }
+    {
+        // Suppression confirmée après un changement d'écran : aucun retour forcé.
+        const w = start();
+        w.world.run(() => w.world.promptDeleteVault('v'));
+        w.world.navigate('tokens');
+        await w.answer('DELETE', { status: 'deleted' });
+        assert.strictEqual(w.get('pageTitle').textContent, 'Jetons d’accès');
+        assert.strictEqual(w.get('page-vaults').innerHTML, '');
+    }
+    {
+        // Le journal affiché correspond toujours aux filtres affichés.
+        const w = start();
+        w.world.navigate('activity');
+        const filtering = w.world.setAuditFilter('status', 'denied');
+        const entry = (client) => ({ status: 'ok', entries: [{ ts: '', tool: 't', client, status: 'denied' }] });
+        await w.answer('status=denied', entry('REFUS'));
+        await w.answer('/audit?limit=200', entry('TOUT'));
+        await filtering;
+        const results = w.get('auditResults').innerHTML;
+        assert.ok(results.includes('REFUS') && !results.includes('TOUT'), results);
+        // Un rafraîchissement automatique ne double pas une lecture déjà en cours.
+        const one = w.world.loadActivity();
+        await w.world.loadActivity();
+        await w.answer('/audit', entry('SUITE'));
+        await one;
+        await assert.rejects(w.answer('/audit', {}), /requête absente/);
+        assert.ok(w.get('auditResults').innerHTML.includes('SUITE'));
+    }
+
+    /* 9. Un jeton créé n'est jamais perdu, même si l'écran a changé. */
+    {
+        const w = start();
+        w.get('ctName').value = 'agent'; w.get('ctExpires').value = '90'; w.get('ctPermRead').checked = true;
+        w.world.navigate('tokens');
+        w.world.run(() => w.world.doCreateToken());
+        w.world.navigate('vaults');
+        await w.answer('POST', { status: 'created', raw_token: 'JETON-UNIQUE' });
+        assert.strictEqual(w.shown.length, 1);
+        assert.strictEqual(w.shown[0].querySelector('[data-pem]').value, 'JETON-UNIQUE');
+        assert.ok(!w.shown[0].innerHTML.includes('JETON-UNIQUE') && w.get('pageTitle').textContent === 'Coffres');
+    }
+
+    /* 10. L'inventaire dit la vérité sur les restrictions (décomptes du serveur). */
+    {
+        const w = start();
+        w.world.navigate('policies');
+        await w.answer('/policies', { status: 'ok', policies: [
+            { policy_id: 'p1', allowed_tools_count: 3, denied_tools_count: 0, path_rules_count: 2 },
+            { policy_id: 'p2', allowed_tools_count: 0, denied_tools_count: 0, path_rules_count: 0 }] });
+        const [, first, second] = w.get('page-policies').innerHTML.split('<tr>').slice(1);
+        assert.ok(first.includes('3 outil(s) autorisé(s)') && first.includes('>2</td>'), `inventaire : ${first}`);
+        assert.ok(second.includes('Aucune restriction'), second);
+    }
+
+    /* 11. Le formulaire ne propose que les permissions de chemin acceptées par le serveur. */
+    {
+        const w = start();
+        const accepted = fs.readFileSync(path.join(racine, 'src', 'mcp_vault', 'auth', 'policies.py'), 'utf8')
+            .match(/_VALID_PERMISSIONS = frozenset\(\{([^}]*)\}\)/)[1].match(/[a-z]+/g);
+        let form = '';
+        w.get('cpPathRulesContainer').insertAdjacentHTML = (_, text) => { form += text; };
+        w.world.addPathRule();
+        const offered = [...form.matchAll(/id="pr_perm_([a-z]+)_0"/g)].map(m => m[1]);
+        assert.ok(offered.length >= 2 && offered.every(p => accepted.includes(p)), `${offered} / ${accepted}`);
+    }
+
+    /* 12. Session expirée pendant une émission : le bouton resservira après reconnexion. */
+    {
+        const w = start();
+        w.evaluate("STATE.clientName = 'moi'");
+        w.get('pkiIssueCn').value = 'a.example.test';
+        const button = { disabled: false };
+        const issuing = w.world.run(() => w.world.doPkiIssue(button));
+        assert.strictEqual(button.disabled, true);
+        await w.answer('/pki/issue', { status: 'error' }, 401);
+        await issuing;
+        assert.strictEqual(button.disabled, false, 'bouton Générer bloqué après reconnexion');
+    }
+
+    process.exitCode = 0;
     console.log('console_socle_contract : OK');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -38,7 +38,7 @@ async function loadTokens() {
             <tbody>${rows}</tbody></table></div>
             <footer class="tablefooter"><span><span id="tokensTableCount">${_tokens.length}</span> jeton(s)</span></footer>`
         : emptyState('Aucun jeton configuré.');
-    el.innerHTML = '<div id="newTokenResult"></div>' + panel('Inventaire', body,
+    el.innerHTML = panel('Inventaire', body,
         (_tokens.length ? searchBox('tokensTable', 'Rechercher un jeton') : '') +
         (_tokens.some(t => t.revoked) ? `<button type="button" ${act('purgeRevokedTokens')}>Purger les révoqués</button>` : '') +
         `<button type="button" class="primary" ${act('openCreateTokenModal')}>Nouveau jeton</button>`);
@@ -65,13 +65,26 @@ function confirmPermissions(permissions) {
     return confirm('Ce jeton combine « wrap » avec d’autres permissions : il pourra LIRE ou MODIFIER les secrets, pas seulement les transmettre.\n\nPour un broker JIT, utilisez « wrap » SEUL.\n\nEnregistrer quand même ?');
 }
 
+/* Dernière ouverture demandée. Une réponse tardive remplissait sinon le formulaire
+   d'un AUTRE jeton : l'enregistrer lui retirait sa policy. */
+let _tokenFormRequest = 0;
+
+async function policiesForLatestForm() {
+    const request = ++_tokenFormRequest;
+    const policies = await readPolicies();
+    return request === _tokenFormRequest ? policies : null;
+}
+
 async function openCreateTokenModal() {
+    const policies = await policiesForLatestForm();
+    if (!policies) return;
     document.getElementById('ctName').value = '';
     document.getElementById('ctEmail').value = '';
     document.getElementById('ctExpires').value = '90';
     document.getElementById('ctVaults').value = '';
     for (const [permission, id] of TOKEN_PERMISSIONS) document.getElementById(`ct${id}`).checked = permission === 'read';
-    if (await loadPolicyOptions('ctPolicy', '')) openModal('modalCreateToken');
+    fillPolicyOptions('ctPolicy', policies, '');
+    openModal('modalCreateToken');
 }
 
 async function doCreateToken() {
@@ -89,29 +102,30 @@ async function doCreateToken() {
 
     const body = { ...form, client_name: clientName, email: document.getElementById('ctEmail').value.trim(), expires_in_days: expiresDays };
     if (!body.policy_id) delete body.policy_id;
+    const here = viewMarker();
     const data = await api('/tokens', { method: 'POST', body: JSON.stringify(body) });
     if (data.status !== 'created') { alert(`Création refusée : ${data.message || 'réponse inattendue'}`); return; }
     closeModal('modalCreateToken');
-    await loadTokens();                               // avant l'affichage : la liste réécrit la page
-
-    if (data.status === 'created' && data.raw_token) {
-        const el = document.getElementById('newTokenResult');
-        el.innerHTML = panel(`Jeton créé pour ${clientName}`, `<div class="panel-body">
-            <div class="warning-banner">Ce jeton ne sera affiché qu’<strong>une seule fois</strong>. Copiez-le maintenant.</div>
-            ${copyBlock('newTokenValue', data.raw_token)}
-            <p class="help-text">Expire : ${data.expires_at ? esc(fmtDate(data.expires_at)) : 'jamais'}${body.policy_id ? ` · Policy : ${esc(body.policy_id)}` : ''}</p></div>`);
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    // Dans une fenêtre, pas dans la page : un changement d'écran l'effacerait alors
+    // que le serveur ne le redonnera jamais.
+    if (data.status === 'created' && data.raw_token) showOnce(`Jeton créé pour ${clientName}`, [
+        ['warning-banner', 'Ce jeton ne sera affiché qu’une seule fois. Copiez-le maintenant.'],
+        ['success-banner', `Expire : ${data.expires_at ? fmtDate(data.expires_at) : 'jamais'}${body.policy_id ? ` · Policy : ${body.policy_id}` : ''}`],
+    ], [['Jeton', data.raw_token]]);
+    if (here()) return loadTokens();
 }
 
 async function openEditTokenAt(index) {
     const token = _tokens[index];
     if (!token) return;
+    const policies = await policiesForLatestForm();
+    if (!policies) return;
     document.getElementById('etHashPrefix').value = token.hash_prefix;
     document.getElementById('etClient').textContent = token.client_name;
     for (const [permission, id] of TOKEN_PERMISSIONS) document.getElementById(`et${id}`).checked = (token.permissions || []).includes(permission);
     document.getElementById('etVaults').value = (token.allowed_resources || []).join(', ');
-    if (await loadPolicyOptions('etPolicy', token.policy_id || '')) openModal('modalEditToken');
+    fillPolicyOptions('etPolicy', policies, token.policy_id || '');
+    openModal('modalEditToken');
 }
 
 async function doUpdateToken() {
@@ -119,19 +133,21 @@ async function doUpdateToken() {
     if (!confirmPermissions(form.permissions)) return;
     // policy_id toujours envoyé : "" retire la policy.
     const hashPrefix = document.getElementById('etHashPrefix').value;
+    const here = viewMarker();
     const data = await api(`/tokens/${encodeURIComponent(hashPrefix)}`, { method: 'PUT', body: JSON.stringify(form) });
     if (data.status !== 'updated') { alert(`Modification refusée : ${data.message || 'réponse inattendue'}`); return; }
     closeModal('modalEditToken');
-    return loadTokens();
+    if (here()) return loadTokens();
 }
 
 async function revokeToken(index) {
     const token = _tokens[index];
     if (!token) return;
     if (!confirm(`Révoquer le jeton de « ${token.client_name} » (${token.hash_prefix}…) ?\n\nSes connexions seront refusées.`)) return;
+    const here = viewMarker();
     const data = await api(`/tokens/${encodeURIComponent(token.hash_prefix)}`, { method: 'DELETE' });
     if (data.status === 'error') { alert(`Révocation NON effectuée : ${data.message || 'réponse inattendue'}`); return; }
-    return loadTokens();
+    if (here()) return loadTokens();
 }
 
 async function purgeRevokedTokens() {
@@ -142,9 +158,10 @@ async function purgeRevokedTokens() {
     const days = preview.older_than_days ?? 30;
     if (count === 0) { alert(`Aucun jeton révoqué depuis plus de ${days} jours.`); return; }
     if (!confirm(`Purger DÉFINITIVEMENT ${count} jeton(s) révoqué(s) depuis plus de ${days} jours ?\n\nCette action est irréversible.`)) return;
+    const here = viewMarker();
     const result = await api('/tokens/purge', { method: 'POST', body: JSON.stringify({ dry_run: false }) });
     if (result.status !== 'ok') { alert(`Purge non effectuée : ${result.message || 'stockage indisponible'}`); return; }
-    return loadTokens();
+    if (here()) return loadTokens();
 }
 
 /* Export pour les tests Node ; ignoré dans le navigateur. */

@@ -54,6 +54,16 @@ def _ssh_mount_point(vault_id: str) -> str:
     return f"{SSH_MOUNT_PREFIX}{vault_id}"
 
 
+async def _mounts_of_vault(client, vault_id: str) -> tuple[dict, Optional[dict]]:
+    """Table des montages, et une erreur si `vault_id` n'est pas un coffre existant."""
+    mounts = await bao_step(lambda: client.sys.list_mounted_secrets_engines())
+    mounts = mounts.get("data", mounts)
+    if (mounts.get(f"{vault_id}/") or {}).get("type") == "kv":
+        return mounts, None
+    return mounts, {"status": "error", "error_type": "not_found",
+                    "message": f"Le coffre '{vault_id}' n'existe pas : le créer d'abord"}
+
+
 def _ca_public_key(client, mount_point: str) -> str:
     """Clé publique de la CA, ou "" si elle n'est pas encore générée (400 d'OpenBao)."""
     try:
@@ -97,11 +107,9 @@ async def _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user
     try:
         # 0. Une CA n'existe qu'attachée à un coffre : sinon le futur propriétaire de ce
         #    nom hériterait d'une CA préparée par un tiers.
-        mounts = await bao_step(lambda: client.sys.list_mounted_secrets_engines())
-        mounts = mounts.get("data", mounts)
-        if (mounts.get(f"{vault_id}/") or {}).get("type") != "kv":
-            return {"status": "error", "error_type": "not_found",
-                    "message": f"Le coffre '{vault_id}' n'existe pas : le créer d'abord"}
+        mounts, missing = await _mounts_of_vault(client, vault_id)
+        if missing:
+            return missing
         if (mounts.get(f"{mount_point}/") or {"type": "ssh"}).get("type") != "ssh":
             return {"status": "error", "error_type": "invalid_request",
                     "message": f"'{mount_point}' est un coffre : la CA SSH de '{vault_id}' est impossible"}
@@ -172,6 +180,10 @@ async def sign_ssh_key(vault_id: str, role_name: str, public_key: str,
     mount_point = _ssh_mount_point(vault_id)
 
     try:
+        # Une CA orpheline, antérieure à la v0.31.0, ne signe plus.
+        _, missing = await _mounts_of_vault(client, vault_id)
+        if missing:
+            return missing
         payload = {"public_key": public_key, "ttl": ttl}
         if key_id:
             payload["key_id"] = key_id
