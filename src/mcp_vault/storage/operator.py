@@ -269,9 +269,9 @@ async def handle_operator(scope, receive, send):
         return await _json_response(
             send, 403, {"status": "error", "message": "Action opérateur refusée"}
         )
-    raw = dict(scope.get("headers",[])).get(b"authorization",b"").decode("latin-1")
-    key = raw[7:] if raw.startswith("Bearer ") else ""
-    if not key or not hmac.compare_digest(key,s.admin_bootstrap_key):
+    from ..auth.bearer import bearer_token, same_secret
+    key = bearer_token(scope)
+    if not key or not same_secret(key,s.admin_bootstrap_key):
         return await _json_response(send,401,{"status":"error","message":"Authentification requise"})
     name = scope.get("path","").removeprefix(_OPERATOR_PREFIX)
     expected = "GET" if name=="status" or name.startswith("installation-result/") else "POST"

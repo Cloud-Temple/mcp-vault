@@ -65,6 +65,11 @@ def test_actual_api_token_create_never_sends_raw_token_before_closure(terminal_e
 
     asyncio.run(exercise())
 
+def _corps_vide():
+    """Requête ASGI sans corps : il est lu avant l'autorisation depuis la v0.31.0."""
+    return AsyncMock(return_value={'type': 'http.request', 'body': b'', 'more_body': False})
+
+
 
 def test_actual_api_permission_denial_has_no_business_dispatch():
     async def exercise():
@@ -79,7 +84,7 @@ def test_actual_api_permission_denial_has_no_business_dispatch():
              patch.object(audit_call, 'make_call', return_value=SimpleNamespace(call_id='fixed')), \
              patch.object(audit_call, 'admit', AsyncMock()), patch.object(audit_call, 'append', close):
             await api._handle_authenticated_admin({'path': '/admin/api/tokens', 'method': 'POST'},
-                AsyncMock(), AsyncMock(side_effect=sent.append), None)
+                _corps_vide(), AsyncMock(side_effect=sent.append), None)
         assert close.call_args.args[1:] == ('public_terminal', 'denied')
         assert sent[0]['status'] == 403
         store.acreate.assert_not_called()
@@ -118,7 +123,7 @@ def test_dispatchable_aliases_have_no_business_effect_when_audit_admission_fails
              patch.object(audit_call, 'admit', AsyncMock(side_effect=MetadataUnavailable('offline'))), \
              patch.object(api, '_handle_admin_routes', AsyncMock()) as business:
             send = AsyncMock()
-            await api._handle_authenticated_admin({'method': method, 'path': path}, AsyncMock(), send, None)
+            await api._handle_authenticated_admin({'method': method, 'path': path}, _corps_vide(), send, None)
         business.assert_not_awaited()
         assert send.call_args_list[0].args[0]['status'] == 503
 
@@ -140,7 +145,7 @@ def test_actual_pki_http200_error_never_becomes_confirmed_business(terminal_erro
              patch.object(audit_call, 'admit', AsyncMock()), patch.object(audit_call, 'append', terminal), \
              patch.object(pki_ca, 'list_issued_certs', AsyncMock(return_value={'status': 'error', 'message': 'PKI unavailable'})):
             await api._handle_authenticated_admin({'method': 'GET', 'path': '/admin/api/pki/certs'},
-                AsyncMock(), AsyncMock(side_effect=sent.append), None)
+                _corps_vide(), AsyncMock(side_effect=sent.append), None)
         assert terminal.call_args.args[1:] == ('public_terminal', 'unknown')
         body = json.loads(sent[1]['body'])
         if terminal_error:

@@ -723,8 +723,8 @@ async def setup_pki_ca(lab_mode: bool = True,
             logger.error("❌ Setup PKI CA refusé (%s) : %s", e.error_type, e)
             return {"status": "error", "error_type": e.error_type, "message": str(e)}
         except Exception as e:
-            logger.error(f"❌ Erreur setup PKI CA : {e}")
-            return {"status": "error", "message": str(e)}
+            logger.error(f"❌ Erreur setup PKI CA : {type(e).__name__}")
+            return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def get_ca_root_pem() -> dict:
@@ -748,8 +748,8 @@ async def get_ca_root_pem() -> dict:
             "usage": "Ajouter dans le trust store des clients httpx et Caddyfile (trusted_ca_file / acme_ca_root)",
         }
     except Exception as e:
-        logger.error(f"❌ Erreur lecture CA racine : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur lecture CA racine : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def get_pki_status() -> dict:
@@ -822,8 +822,8 @@ async def get_pki_status() -> dict:
             "crl_url": f"{base}/pki/ca/crl.pem",
         }
     except Exception as e:
-        logger.error(f"❌ Erreur status PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur status PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def list_pki_roles() -> dict:
@@ -843,8 +843,8 @@ async def list_pki_roles() -> dict:
         msg = str(e).lower()
         if "404" in msg or "no entries" in msg:
             return {"status": "ok", "roles": [], "count": 0}
-        logger.error(f"❌ Erreur liste rôles PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur liste rôles PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def get_pki_role_info(role_name: str) -> dict:
@@ -883,8 +883,8 @@ async def get_pki_role_info(role_name: str) -> dict:
             "key_bits": data.get("key_bits", 0),
         }
     except Exception as e:
-        logger.error(f"❌ Erreur info rôle PKI '{role_name}' : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur info rôle PKI '{role_name}' : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
@@ -947,8 +947,8 @@ async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
         msg = str(e).lower()
         if "404" in msg or "no entries" in msg:
             return {"status": "ok", "total": 0, "offset": offset, "limit": limit, "certs": []}
-        logger.error(f"❌ Erreur inventaire certs PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur inventaire certs PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 def _ensure_manual_role(client, allowed_domains: list, max_ttl: str) -> None:
@@ -1465,8 +1465,8 @@ async def revoke_cert(serial_number: str) -> dict:
             "s3_sync_ok": sync_ok,
         }
     except Exception as e:
-        logger.error(f"❌ Erreur révocation cert {serial_number} : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur révocation cert {serial_number} : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}
 
 
 async def rotate_intermediate(keep_old_issuer: bool = True,
@@ -1518,7 +1518,7 @@ async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl:
                 await bao_step(lambda: client.delete(f"{_INT_MOUNT}/issuer/{old_default_id}"))
                 logger.info(f"🗑️ Ancien issuer supprimé : {old_default_id}")
             except Exception as e:
-                logger.warning(f"⚠️ Impossible de supprimer l'ancien issuer {old_default_id} : {e}")
+                logger.warning(f"⚠️ Impossible de supprimer l'ancien issuer {old_default_id} : {type(e).__name__}")
 
         from ..s3_sync import upload_to_s3
         sync_ok = await upload_to_s3()
@@ -1545,5 +1545,5 @@ async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl:
         logger.error("❌ Rotation intermédiaire refusée (%s) : %s", e.error_type, e)
         return {"status": "error", "error_type": e.error_type, "message": str(e)}
     except Exception as e:
-        logger.error(f"❌ Erreur rotation intermédiaire PKI : {e}")
-        return {"status": "error", "message": str(e)}
+        logger.error(f"❌ Erreur rotation intermédiaire PKI : {type(e).__name__}")
+        return {"status": "error", "message": "Erreur backend OpenBao"}

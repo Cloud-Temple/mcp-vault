@@ -1,11 +1,11 @@
 """Faits frais par requête, partagés entre les deux résolutions bearer."""
 
 import hashlib
-import hmac
 import logging
 import re
 import time
 
+from ..auth.bearer import bearer_token, same_secret
 from ..config import get_settings
 from .postgres import connection, MetadataUnavailable, offload, request_facts
 from .stores import view
@@ -64,7 +64,7 @@ async def admit(raw_token):
     s = get_settings()
     if not raw_token or len(raw_token)>8192:
         raise PermissionError("Bearer absent ou hors borne")
-    if hmac.compare_digest(raw_token, s.admin_bootstrap_key):
+    if same_secret(raw_token, s.admin_bootstrap_key):
         # Comme en S3 : la clé ne dépend d'aucune ligne PG, même si son hash y figure.
         return {"token":view("token",[]),"policy":view("policy",[]),"binding":view("binding",[]),
                 "owners":{},"actor_hash":None,"actor_revision":None,"policy_revisions":{}}
@@ -203,8 +203,7 @@ def request_target(*, ssh=False, creating=False):
 
 async def admitted_call(scope, receive, send, fn):
     import json
-    raw = dict(scope.get("headers",[])).get(b"authorization",b"").decode("latin-1")
-    raw = raw[7:] if raw.startswith("Bearer ") else ""
+    raw = bearer_token(scope)
     try:
         facts = await admit(raw)
     except (PermissionError,MetadataUnavailable) as exc:

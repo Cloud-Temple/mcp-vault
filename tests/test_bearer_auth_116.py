@@ -278,35 +278,33 @@ class TestNonDivulgationDuJetonRefuse:
     """Un jeton invalide ici est souvent un jeton VALIDE ailleurs (mauvais
     environnement, copier-coller). Le journaliser le divulguerait."""
 
-    def test_sentinelle_absente_de_l_audit_et_des_logs(self, capfd):
-        appels = []
+    @pytest.fixture
+    def journal(self, tmp_path, monkeypatch):
+        """Vrai journal : la preuve porte sur ce qui atteint le disque."""
+        from mcp_vault import audit
+        magasin = audit.AuditStore(tmp_path / "audit.jsonl")
+        monkeypatch.setattr(audit, "_audit_store", magasin)
+        return tmp_path / "audit.jsonl"
 
-        def _capture(*args, **kwargs):
-            appels.append((args, kwargs))
-
+    def test_sentinelle_absente_de_l_audit_et_des_logs(self, capfd, journal):
         h = Harnais("bearer")
-        with patch("mcp_vault.audit.log_audit", side_effect=_capture):
-            events = h.appel(token=SENTINELLE, store=None)
+        events = h.appel(token=SENTINELLE, store=None)
 
         assert h.statut(events) == 401
-        assert appels, "le refus n'a produit aucun enregistrement d'audit"
-
-        trace_audit = json.dumps(appels, default=str)
-        assert SENTINELLE not in trace_audit, "le jeton refusé apparaît dans l'audit"
+        ecrit = journal.read_text()
+        assert "invalid_token" in ecrit, "le refus n'a produit aucun enregistrement d'audit"
+        assert SENTINELLE not in ecrit, "le jeton refusé apparaît dans l'audit"
 
         sortie, erreur = capfd.readouterr()
         assert SENTINELLE not in sortie and SENTINELLE not in erreur, (
             "le jeton refusé apparaît dans les logs"
         )
 
-    def test_le_refus_est_bien_audite_avec_un_motif_ferme(self):
-        appels = []
-        h = Harnais("bearer")
-        with patch("mcp_vault.audit.log_audit",
-                   side_effect=lambda *a, **k: appels.append(k)):
-            h.appel(token=None)
-        motifs = " ".join(str(k.get("detail", "")) for k in appels)
-        assert "missing_token" in motifs or "invalid_token" in motifs
+    def test_le_refus_est_bien_audite_avec_un_motif_ferme(self, journal):
+        Harnais("bearer").appel(token=None)
+        entree = json.loads(journal.read_text())
+        assert (entree["tool"], entree["status"], entree["detail"]) == (
+            "bearer_auth", "denied", "reason=missing_token")
 
 
 # =============================================================================

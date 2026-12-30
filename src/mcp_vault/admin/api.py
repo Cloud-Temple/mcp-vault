@@ -11,17 +11,17 @@ Routage depuis AdminMiddleware pour /admin/api/*.
 """
 
 import hashlib
-import hmac
 import json
 import platform
 from pathlib import Path
 
 from ..config import get_settings
+from ..auth.bearer import bearer_token, same_secret
 from ..auth.context import current_token_info, check_policy, check_path_policy, can_read_vault_content
 from ..vault_ids import is_valid_vault_id
 from ..auth.token_store import get_token_store, TokenStore
 from ..auth.middleware import get_activity_log
-from ..audit import log_audit
+from ..audit import log_anonymous_refusal, log_audit, rest_trace
 
 # Limite maximale de taille du body HTTP (10 MB)
 _MAX_BODY_SIZE = 10 * 1024 * 1024
@@ -79,6 +79,7 @@ async def _handle_authenticated_admin(scope, receive, send, mcp):
             from ..storage.audit_pg import record_auth_denial
             if not await record_auth_denial('bearer_auth'):
                 return await _json_response(send, 503, {"status": "error", "error_type": "audit_unavailable"})
+        log_anonymous_refusal("bearer_auth", "invalid_token" if token else "missing_token")
         return await _json_response(send, 401, {"status": "error", "message": "Valid token required"})
 
     # Défense en profondeur (#69, reco red team) : l'Admin API est bearer/bootstrap-only.
@@ -93,15 +94,58 @@ async def _handle_authenticated_admin(scope, receive, send, mcp):
     # le client_name via get_current_client_name() au lieu de "anonymous".
     # Même pattern que AuthMiddleware._validate_token() → current_token_info.set()
     ctx_token = current_token_info.set(token_info)
+    trace = {"written": False, "failed": False, "code": 0}
+    ctx_trace = rest_trace.set(trace)
     try:
+        # Le corps est lu EN ENTIER avant tout contrôle d'accès : attendre le réseau entre
+        # l'autorisation et l'action laissait le temps de changer le coffre de mains.
+        try:
+            body = await _read_body(receive)
+        except BodyTooLarge as e:
+            await _json_response(send, 413, {"status": "error", "error_type": "invalid_request", "message": str(e)})
+            return _audit_rest(scope, trace)
+        except ClientDisconnected:
+            return None
+
+        async def replay():
+            return {"type": "http.request", "body": body, "more_body": False}
+
         from ..storage.audit_http import audited_response
-        return await audited_response(scope, receive, send,
+        await audited_response(scope, replay, send,
             lambda sc, rc, sd: _handle_admin_routes(sc, rc, sd, mcp, token_info))
+        _audit_rest(scope, trace)
     finally:
+        rest_trace.reset(ctx_trace)
         current_token_info.reset(ctx_token)
 
 
+def _audit_rest(scope, trace):
+    """Trace l'action REST si son traitement ne l'a pas déjà fait (issue #225).
+
+    L'outil et le coffre viennent de la même table que l'audit PostgreSQL. Aucun contenu
+    de requête ni de réponse : seulement le code HTTP.
+    """
+    from .. import audit
+    from ..storage.audit_http import route
+    selected = route(scope)
+    if trace["written"] or selected is None or not trace["code"]:
+        return
+    tool, vault_id = selected
+    code = trace["code"]
+    status = "denied" if code in (401, 403) else "error" if code >= 400 or trace["failed"] else "ok"
+    audit.log_audit(tool, status, vault_id, f"REST http={code}")
+
+
 async def _handle_admin_routes(scope, receive, send, mcp, token_info):
+    """Routage interne ; un corps ou un champ invalide est un 400, jamais une erreur 500."""
+    try:
+        return await _dispatch_admin_route(scope, receive, send, mcp, token_info)
+    except InvalidBody as e:
+        return await _json_response(send, 400, {
+            "status": "error", "error_type": "invalid_input", "message": str(e)})
+
+
+async def _dispatch_admin_route(scope, receive, send, mcp, token_info):
     """Routage interne des routes admin (appelé avec ContextVar injecté)."""
     path = scope.get("path", "")
     method = scope.get("method", "GET")
@@ -765,10 +809,7 @@ async def _api_purge_revoked_tokens(send, body):
     store = get_token_store()
     if not store:
         return await _json_response(send, 400, {"status": "error", "message": "S3 non configuré"})
-    try:
-        data = json.loads(body) if body else {}
-    except (json.JSONDecodeError, ValueError):
-        return await _json_response(send, 400, {"status": "error", "message": "JSON invalide"})
+    data = _json_object(body)
 
     older_than_days = data.get("older_than_days", 30)
     # bool est sous-classe de int → rejeter explicitement True/False.
@@ -810,9 +851,9 @@ async def _api_purge_revoked_tokens(send, body):
 async def _api_create_vault(send, body, token_info):
     """POST /admin/api/vaults — Créer un vault."""
     from ..vault.spaces import create_space
-    data = json.loads(body) if body else {}
-    vault_id = data.get("vault_id", "").strip()
-    description = data.get("description", "")
+    data = _json_object(body)
+    vault_id = _text(data, "vault_id").strip()
+    description = _text(data, "description")
     if not vault_id:
         return await _json_response(send, 400, {"status": "error", "message": "vault_id requis"})
     if getattr(get_settings(), "metadata_backend", "s3") == "postgres":
@@ -836,8 +877,8 @@ async def _api_create_vault(send, body, token_info):
 async def _api_update_vault(send, vault_id, body):
     """PUT /admin/api/vaults/{vault_id} — Modifier un vault."""
     from ..vault.spaces import update_space
-    data = json.loads(body) if body else {}
-    description = data.get("description", "")
+    data = _json_object(body)
+    description = _text(data, "description")
     result = await update_space(vault_id, description)
     status = 200 if result.get("status") != "error" else 400
     await _json_response(send, status, result)
@@ -1112,12 +1153,8 @@ async def _api_audit(send, scope):
         return await _json_response(send, 200, {"status": "ok", "entries": [], "count": 0})
 
     # Parser les query params
-    qs = scope.get("query_string", b"").decode()
-    params = {}
-    for param in qs.split("&"):
-        if "=" in param:
-            k, v = param.split("=", 1)
-            params[k] = v
+    from urllib.parse import parse_qsl
+    params = dict(parse_qsl(scope.get("query_string", b"").decode("utf-8", "replace")))
 
     # SÉCURITÉ V3-12 : validation numérique du paramètre limit
     try:
@@ -1125,15 +1162,18 @@ async def _api_audit(send, scope):
     except (ValueError, TypeError):
         limit = 100
 
-    entries = store.get_entries(
-        limit=limit,
-        client=params.get("client", ""),
-        vault_id=params.get("vault_id", ""),
-        tool=params.get("tool", ""),
-        category=params.get("category", ""),
-        status=params.get("status", ""),
-        since=params.get("since", ""),
-    )
+    try:
+        entries = store.get_entries(
+            limit=limit,
+            client=params.get("client", ""),
+            vault_id=params.get("vault_id", ""),
+            tool=params.get("tool", ""),
+            category=params.get("category", ""),
+            status=params.get("status", ""),
+            since=params.get("since", ""),
+        )
+    except ValueError:
+        raise InvalidBody("`since` doit être une date ISO 8601") from None
     stats = store.get_stats()
 
     await _json_response(send, 200, {
@@ -1382,10 +1422,7 @@ async def _api_purge_mission_bindings(send, body):
     if not store:
         return await _json_response(send, 400, {"status": "error",
                 "message": "Mission Binding Store non configuré"})
-    try:
-        data = json.loads(body) if body else {}
-    except (json.JSONDecodeError, ValueError):
-        return await _json_response(send, 400, {"status": "error", "message": "JSON invalide"})
+    data = _json_object(body)
 
     older_than_days = data.get("older_than_days", 30)
     if (isinstance(older_than_days, bool) or not isinstance(older_than_days, int)
@@ -1426,8 +1463,8 @@ async def _api_purge_mission_bindings(send, body):
 async def _api_ssh_setup(send, vault_id, body):
     """POST /admin/api/vaults/{vault_id}/ssh/setup — Configurer SSH CA + rôle."""
     from ..vault.ssh_ca import setup_ssh_ca_generic
-    data = json.loads(body) if body else {}
-    role_name = data.get("role_name", "").strip()
+    data = _json_object(body)
+    role_name = _text(data, "role_name").strip()
     if not role_name:
         return await _json_response(send, 400, {"status": "error", "message": "role_name requis"})
     # setup_ssh_ca_generic() applique le garde de réservation opérateur JIT en
@@ -1437,9 +1474,9 @@ async def _api_ssh_setup(send, vault_id, body):
     result = await setup_ssh_ca_generic(
         vault_id=vault_id,
         role_name=role_name,
-        allowed_users=data.get("allowed_users", "*"),
-        default_user=data.get("default_user", "ubuntu"),
-        ttl=data.get("ttl", "30m"),
+        allowed_users=_text(data, "allowed_users", "*"),
+        default_user=_text(data, "default_user", "ubuntu"),
+        ttl=_text(data, "ttl", "30m"),
     )
     await _json_response(send, _generic_ssh_http_status(result), result)
 
@@ -1499,9 +1536,9 @@ async def _api_ssh_operator_access(send, body):
 async def _api_ssh_sign(send, vault_id, body):
     """POST /admin/api/vaults/{vault_id}/ssh/sign — Signer une clé publique SSH."""
     from ..vault.ssh_ca import sign_ssh_key_generic
-    data = json.loads(body) if body else {}
-    public_key = data.get("public_key", "").strip()
-    role_name = data.get("role_name", "").strip()
+    data = _json_object(body)
+    public_key = _text(data, "public_key").strip()
+    role_name = _text(data, "role_name").strip()
     if not public_key:
         return await _json_response(send, 400, {"status": "error", "message": "public_key requis"})
     if not role_name:
@@ -1512,7 +1549,7 @@ async def _api_ssh_sign(send, vault_id, body):
         vault_id=vault_id,
         role_name=role_name,
         public_key=public_key,
-        ttl=data.get("ttl", "30m"),
+        ttl=_text(data, "ttl", "30m"),
     )
     await _json_response(send, _generic_ssh_http_status(result), result)
 
@@ -1547,11 +1584,7 @@ async def _api_ssh_role_info(send, vault_id, role_name):
 
 def _extract_admin_token(scope) -> str:
     """Extrait le Bearer token depuis les headers."""
-    headers = dict(scope.get("headers", []))
-    auth = headers.get(b"authorization", b"").decode()
-    if auth.startswith("Bearer "):
-        return auth[7:]
-    return ""
+    return bearer_token(scope)
 
 
 def _is_admin(token: str) -> bool:
@@ -1560,7 +1593,7 @@ def _is_admin(token: str) -> bool:
         return False
     settings = get_settings()
     # Comparaison constant-time contre timing attacks
-    if hmac.compare_digest(token, settings.admin_bootstrap_key):
+    if same_secret(token, settings.admin_bootstrap_key):
         return True
     store = get_token_store()
     if store:
@@ -1577,7 +1610,7 @@ def _get_token_info(token: str) -> dict | None:
         return None
     settings = get_settings()
     # Bootstrap key = admin total (comparaison constant-time contre timing attacks)
-    if hmac.compare_digest(token, settings.admin_bootstrap_key):
+    if same_secret(token, settings.admin_bootstrap_key):
         return {
             "client_name": "admin",
             "permissions": ["read", "write", "admin"],
@@ -1662,6 +1695,18 @@ def _check_vault_access(token_info: dict, vault_id: str, *, creating: bool = Fal
     return None
 
 
+class BodyTooLarge(ValueError):
+    """Corps au-delà de _MAX_BODY_SIZE (413)."""
+
+
+class ClientDisconnected(Exception):
+    """Requête abandonnée par l'appelant avant la fin de son corps : rien n'est exécuté."""
+
+
+class InvalidBody(ValueError):
+    """Corps JSON illisible ou champ de mauvais type (400)."""
+
+
 async def _read_body(receive) -> bytes:
     """
     Lit le body complet d'une requête ASGI.
@@ -1669,15 +1714,38 @@ async def _read_body(receive) -> bytes:
     SÉCURITÉ : limite la taille à _MAX_BODY_SIZE (10 MB) pour
     prévenir les attaques OOM (Out Of Memory).
     """
-    body = b""
+    body = bytearray()
     while True:
         message = await receive()
+        if message.get("type") == "http.disconnect":
+            raise ClientDisconnected()
         body += message.get("body", b"")
         if len(body) > _MAX_BODY_SIZE:
-            raise ValueError(f"Body trop volumineux (>{_MAX_BODY_SIZE // (1024*1024)} MB)")
+            raise BodyTooLarge(f"Corps trop volumineux (>{_MAX_BODY_SIZE // (1024*1024)} MB)")
         if not message.get("more_body", False):
             break
-    return body
+    return bytes(body)
+
+
+def _json_object(body) -> dict:
+    """Corps JSON, qui doit être un objet. Vide = {}. Jamais de valeur par défaut sur un
+    corps illisible : `/pki/ca/rotate` lançait une rotation sur un JSON tronqué."""
+    try:
+        data = json.loads(body) if body else {}
+    except ValueError:  # JSON ou encodage
+        raise InvalidBody("Corps JSON illisible") from None
+    if not isinstance(data, dict):
+        raise InvalidBody("Corps JSON attendu : un objet")
+    return data
+
+
+def _text(data: dict, name: str, default: str = "") -> str:
+    value = data.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise InvalidBody(f"`{name}` doit être une chaîne")
+    return value
 
 
 async def _json_response(send, status, data):
@@ -1689,6 +1757,10 @@ async def _json_response(send, status, data):
     """
     if isinstance(data,dict) and data.get("error_type") in {"storage_unavailable", "outcome_unknown", "metadata_incomplete", "backend_unavailable"}:
         status = 503
+    trace = rest_trace.get()
+    if trace is not None:
+        trace["code"] = status
+        trace["failed"] = isinstance(data, dict) and data.get("status") == "error"
     body = json.dumps(data, default=str).encode()
     await send({
         "type": "http.response.start",
@@ -1717,18 +1789,7 @@ async def _api_pki_status(send):
 async def _api_pki_setup(send, body):
     """Configurer la PKI. Le mode est explicite et ACME actif exige des domaines."""
     from ..vault.pki_ca import setup_pki_ca
-    try:
-        data = json.loads(body) if body else {}
-    except json.JSONDecodeError:
-        return await _json_response(send, 400, {
-            "status": "error", "error_type": "invalid_input",
-            "message": "Corps JSON illisible.",
-        })
-    if not isinstance(data, dict):
-        return await _json_response(send, 400, {
-            "status": "error", "error_type": "invalid_input",
-            "message": "Corps JSON attendu : un objet.",
-        })
+    data = _json_object(body)
 
     if not isinstance(data.get("lab_mode"), bool):
         return await _json_response(send, 400, {
@@ -1781,14 +1842,11 @@ async def _api_pki_issue(send, body):
     La réponse contient la clé privée (one-shot). Pas d'audit de la clé.
     """
     from ..vault.pki_ca import issue_certificate
-    try:
-        data = json.loads(body) if body else {}
-    except json.JSONDecodeError:
-        data = {}
-    common_name = (data.get("common_name") or "").strip()
-    ttl = (data.get("ttl") or "720h").strip()
-    alt_names = (data.get("alt_names") or "").strip()
-    ip_sans = (data.get("ip_sans") or "").strip()
+    data = _json_object(body)
+    common_name = _text(data, "common_name").strip()
+    ttl = (_text(data, "ttl") or "720h").strip()
+    alt_names = _text(data, "alt_names").strip()
+    ip_sans = _text(data, "ip_sans").strip()
     if not common_name:
         return await _json_response(send, 400, {"status": "error", "message": "common_name requis"})
     result = await issue_certificate(common_name, ttl, alt_names, ip_sans)
@@ -1883,19 +1941,19 @@ async def _api_pki_revoke_cert(send, serial):
 async def _api_pki_rotate(send, body):
     """POST /admin/api/pki/ca/rotate — Rotation de la CA intermédiaire (admin)."""
     from ..vault.pki_ca import rotate_intermediate
-    try:
-        data = json.loads(body) if body else {}
-    except json.JSONDecodeError:
-        data = {}
-    int_ttl = data.get("int_ttl") if isinstance(data, dict) else None
+    data = _json_object(body)
+    int_ttl = data.get("int_ttl")
     if int_ttl is not None and not isinstance(int_ttl, str):
         return await _json_response(send, 400, {
             "status": "error", "error_type": "invalid_input",
             "message": "`int_ttl` est une chaîne (ex. 8760h).",
         })
+    keep_old_issuer = data.get("keep_old_issuer", True)
+    if not isinstance(keep_old_issuer, bool):
+        raise InvalidBody("`keep_old_issuer` doit être un booléen")
     result = await rotate_intermediate(
-        keep_old_issuer=data.get("keep_old_issuer", True),
-        overlap_ttl=data.get("overlap_ttl", "48h"),
+        keep_old_issuer=keep_old_issuer,
+        overlap_ttl=_text(data, "overlap_ttl", "48h"),
         int_ttl=int_ttl,
     )
     await _json_response(send, 200 if result.get("status") == "ok" else 500, result)

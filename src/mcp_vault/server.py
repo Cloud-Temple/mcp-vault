@@ -1788,7 +1788,8 @@ async def pki_sign_csr(csr: str,
     # Audit : ni le certificat ni la chaîne — seulement l'usage, le nom et le serial.
     audit_result = {k: v for k, v in result.items() if k not in ("certificate", "ca_chain")}
     _r("pki_sign_csr", audit_result,
-       detail=f"usage={usage} dns={str(result.get('dns_name', ''))[:64]}")
+       detail=f"usage={usage} dns={str(result.get('dns_name', ''))[:64]} "
+              f"serial={str(result.get('serial_number', ''))[:64]}")
     return result
 
 
@@ -1959,10 +1960,14 @@ async def audit_log(limit: int = 50, client: str = "", vault_id: str = "",
     if not store:
         return {"status": "error", "message": "Audit Store non initialisé"}
 
-    entries = store.get_entries(
-        limit=limit, client=client, vault_id=vault_id,
-        tool=tool, category=category, status=status, since=since,
-    )
+    try:
+        entries = store.get_entries(
+            limit=limit, client=client, vault_id=vault_id,
+            tool=tool, category=category, status=status, since=since,
+        )
+    except ValueError:
+        return {"status": "error", "error_type": "invalid_input",
+                "message": "`since` doit être une date ISO 8601"}
     stats = store.get_stats()
 
     return {

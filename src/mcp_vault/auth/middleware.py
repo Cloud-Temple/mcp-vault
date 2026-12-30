@@ -7,7 +7,6 @@ Pile d'exécution (ordre) :
 """
 
 import functools
-import hmac
 import json
 import logging
 import sys
@@ -15,6 +14,7 @@ import time
 import hashlib
 import collections
 from typing import Optional
+from .bearer import bearer_token, same_secret
 from .context import current_token_info
 from .token_store import get_token_store
 from ..config import get_settings
@@ -322,7 +322,7 @@ class AuthMiddleware:
 
         # Bootstrap key admin : testée en constant-time AVANT tout dispatch JWT
         # (break-glass — jamais routée vers la validation JWT).
-        if hmac.compare_digest(token, settings.admin_bootstrap_key):
+        if same_secret(token, settings.admin_bootstrap_key):
             return {
                 "auth_type": "bootstrap",
                 "client_name": "admin",
@@ -485,6 +485,10 @@ class AuthMiddleware:
         for key in ("mission_id", "tenant_id", "jti", "issuer_decision_id"):
             if claims_ctx.get(key):
                 detail_parts.append(f"{key}={_san(str(claims_ctx[key]))}")
+        if not claims_ctx:
+            # Aucune identité vérifiée : refus agrégé, sinon un anonyme remplit le journal.
+            from ..audit import log_anonymous_refusal
+            return log_anonymous_refusal("mission_pep", _san(reason), " ".join(detail_parts))
         client = (f"mission:{_san(str(claims_ctx['tenant_id']))}"
                   if claims_ctx.get("tenant_id") else "?")
         try:
@@ -503,13 +507,8 @@ class AuthMiddleware:
         l'audit, les logs ou la réponse. Un jeton invalide est souvent un jeton
         VALIDE d'un autre environnement — le journaliser le divulguerait.
         """
-        try:
-            from ..audit import log_audit
-            log_audit("bearer_auth", "denied", detail=f"reason={reason}",
-                      client_name="?")
-        except Exception:
-            pass
-        print(f"🛡️  Bearer deny: reason={reason}", file=sys.stderr)
+        from ..audit import log_anonymous_refusal
+        log_anonymous_refusal("bearer_auth", reason)
 
     @staticmethod
     async def _deny_response(scope, send, status):
@@ -543,11 +542,7 @@ class AuthMiddleware:
         l'historique navigateur, les proxies et les outils de monitoring.
         Seul le header Authorization: Bearer <token> est accepté.
         """
-        headers = dict(scope.get("headers", []))
-        auth = headers.get(b"authorization", b"").decode()
-        if auth.startswith("Bearer "):
-            return auth[7:]
-        return None
+        return bearer_token(scope) or None
 
     def _validate_token(self, token: str) -> Optional[dict]:
         """
@@ -560,7 +555,7 @@ class AuthMiddleware:
         settings = get_settings()
 
         # Bootstrap key → admin total (comparaison constant-time contre timing attacks)
-        if hmac.compare_digest(token, settings.admin_bootstrap_key):
+        if same_secret(token, settings.admin_bootstrap_key):
             return {
                 "auth_type": "bootstrap",
                 "client_name": "admin",

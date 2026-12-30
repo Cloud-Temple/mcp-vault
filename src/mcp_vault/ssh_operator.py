@@ -573,7 +573,7 @@ async def request_operator_ssh_access(profile_id: str, public_key: str,
     max_reason = settings.ssh_operator_jit_max_reason_chars
     max_public_key = settings.ssh_operator_jit_max_public_key_chars
     if not reason or len(reason) > max_reason or any(
-        ord(char) < 0x20 or ord(char) == 0x7F for char in reason
+        ord(char) < 0x20 or ord(char) == 0x7F or 0xD800 <= ord(char) <= 0xDFFF for char in reason
     ):
         return _audit_denial(client_name, profile_id, "Motif d'accès invalide", "invalid_request")
     if not isinstance(public_key, str) or len(public_key) > max_public_key:
