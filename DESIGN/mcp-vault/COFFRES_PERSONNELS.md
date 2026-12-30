@@ -3,12 +3,12 @@
 > **Statut** : proposition pour la 0.40.0, **non validée, rien n'est développé**.
 > **Décidé par le pilote** : chiffrement sur le poste avec clé de recouvrement d'entreprise ; accès par
 > code d'invitation d'abord, SSO en option ; prévoir une PKI multi-domaine.
-> **À décider** : section 9.
+> **À décider** : section 10.
 
 ## 1. Ce qui est construit
 
 Chaque personne a son coffre. Un client pour macOS, Windows et Linux l'ouvre, le tient à jour hors
-connexion et fait le lien avec MCP Vault. Le serveur stocke et synchronise, sans pouvoir lire.
+connexion et fait le lien avec MCP Vault. Le serveur stocke et synchronise, sans détenir de quoi lire.
 
 Il y aura donc **deux sortes de coffres**, à ne pas confondre :
 
@@ -17,7 +17,7 @@ Il y aura donc **deux sortes de coffres**, à ne pas confondre :
 | Pour qui | Agents, missions, applications | Une personne |
 | Qui peut lire | Le serveur, puis tout jeton autorisé | Les postes de la personne, ou le séquestre |
 | Un agent distant peut lire | Oui, selon sa policy | **Non, c'est impossible par construction** |
-| Un administrateur peut lire | Oui | Non |
+| Un administrateur peut lire | Oui | Pas par ce seul rôle. S'il est aussi porteur du séquestre, il peut participer à une récupération (§4) |
 
 Conséquence : pour confier un secret personnel à un agent distant, il faut le **copier** dans un coffre de
 service. Le client le propose, dit clairement que le serveur pourra lire cette copie, et la trace.
@@ -55,6 +55,38 @@ ajouté depuis un poste déjà ouvert, sans administrateur.
 **SSO.** OpenID Connect, code d'autorisation avec PKCE dans le navigateur du système. La personne est
 reconnue par `(émetteur, sub)`, jamais par son adresse, qui peut être réattribuée. Le SSO **ouvre la
 session, il ne déchiffre pas** : le mot de passe maître reste demandé. Sinon, qui contrôle le SSO lit tout.
+
+### Départ d'une personne
+
+| Étape | Effet | Qui décide |
+|---|---|---|
+| **Suspension** (le jour même) | Jetons de tous ses appareils et invitations révoqués, SSO refusé, plus de synchronisation. Rien n'est effacé, réversible | Administrateur |
+| **Récupération** (si besoin) | Procédure du séquestre sur le coffre entier ; les porteurs n'en extraient que les fiches professionnelles nécessaires | Deux approbateurs (§4) |
+| **Rotation** | Liste des identifiants professionnels à changer chez leur émetteur, copies en coffre de service comprises. Chacun a un responsable et un état | Responsable de la personne |
+| **Clôture** (proposition : 90 jours) | Coffre et clés effacés selon les délais du §6. `principal_id` reste réservé, l'audit est conservé | Automatique, sauf gel motivé |
+
+Fermer le compte n'efface ni la mémoire de la personne, ni un poste gardé hors ligne : seule la rotation
+retire réellement l'accès. Les copies en coffre de service ne sont pas supprimées, un agent peut en dépendre.
+Le serveur ne connaît pas le contenu : la liste de rotation vient du client avant le départ, ou de la
+récupération.
+
+### Rattachement : instance, tenant d'entreprise, tenant Mission
+
+Trois notions, à fixer avant le premier schéma car elles entrent dans les clés de la base :
+
+| Notion | Aujourd'hui | Dans ce projet |
+|---|---|---|
+| `instance_id` | Une installation de MCP Vault, première colonne de toutes les clés PostgreSQL | Inchangée |
+| `tenant_id` | Vient du jeton Mission ; désigne à qui on délègue un périmètre de coffres | Inchangé, sans rapport avec les personnes |
+| `org_id` | N'existe pas | **Nouveau** : une entreprise dans une instance, identifiant aléatoire et définitif |
+
+- Une personne, un coffre personnel et une autorité PKI appartiennent à **une** organisation, dès leur
+  création et pour toujours. Changer d'organisation, c'est créer une nouvelle personne.
+- Clés : `(instance_id, org_id, …)`. Chaque organisation a son propre séquestre.
+- `org_id` et `tenant_id` ne sont **jamais** déduits l'un de l'autre. Si un lien devient utile, ce sera une
+  table explicite, écrite par un administrateur.
+- L'existant (jetons, coffres de service, PKI actuelle) va dans une organisation par défaut, sans changement
+  de comportement.
 
 ## 4. Clés et séquestre
 
@@ -100,14 +132,73 @@ Position proposée : **PostgreSQL**, profil qui existe déjà.
 Conséquence à accepter : les coffres personnels exigent le profil PostgreSQL. Une instance en S3 garde
 toutes les fonctions actuelles, sans eux.
 
+### Sauvegarde : à construire, elle n'existe pas
+
+PostgreSQL ne porte aujourd'hui que des métadonnées, et `docs/postgres-metadata.md` précise qu'aucune
+sauvegarde globale n'est fournie. Avec ce projet, perdre la base, c'est perdre les coffres.
+
+| | Proposition, à valider avec l'exploitation |
+|---|---|
+| Contenu | Fiches chiffrées, clés enveloppées, personnes, appareils, marqueurs de suppression, audit, dans une même sauvegarde cohérente |
+| Perte admissible | 5 minutes (archivage continu des journaux PostgreSQL) |
+| Délai de reprise | 4 heures |
+| Conservation | 35 jours |
+| Emplacement | Autre zone que la base ; chiffrée ; droits distincts de ceux de l'exploitation courante |
+
+Ordre de restauration, écritures fermées :
+
+1. OpenBao et ses clés, puis PostgreSQL.
+2. Révocations et suppressions postérieures à la sauvegarde rejouées depuis le journal exporté à part :
+   sinon un appareil révoqué redevient valable.
+3. Contrôle : comptes, révisions, lecture d'un coffre témoin.
+4. Réouverture sous une **nouvelle époque** (§6), pour que les clients renvoient ce que la base a perdu.
+
+Condition de livraison : une restauration réussie depuis un environnement vide, chronométrée, puis refaite
+deux fois par an.
+
 ## 6. Synchronisation
 
 - Copie locale chiffrée : le coffre s'ouvre sans réseau.
-- Écriture avec la révision attendue. En cas de conflit, **les deux versions sont gardées** et la personne
-  choisit. Jamais d'écrasement silencieux.
-- Suppression : 30 jours en corbeille, puis effacement réel, y compris des clés.
 - Appareil révoqué : plus de synchronisation et nouvelles clés de coffre. Ce qu'il avait déjà lu doit être
   considéré comme connu : le client propose la liste des mots de passe à changer.
+
+### Contrat d'écriture
+
+Chaque écriture porte `mutation_id` (UUID créé par le client, gardé jusqu'à l'accusé), `item_id`,
+`parent_revision` et le contenu chiffré. Le serveur décide dans une seule transaction :
+
+| Cas | Réponse du serveur |
+|---|---|
+| `parent_revision` est la révision courante | Nouvelle révision |
+| `mutation_id` déjà appliqué, même contenu | Résultat d'origine, rien n'est réécrit. **C'est le cas « écriture réussie, réponse perdue »** |
+| `mutation_id` déjà vu, contenu différent | Refus : erreur du client |
+| `parent_revision` dépassée | Version gardée comme **branche** de la fiche, avec son parent et son appareil |
+
+- La fiche garde sa révision courante ; les branches s'y ajoutent, 10 au plus. Au-delà, l'écriture est
+  refusée et reste sur le poste, signalée.
+- La personne choisit ou fusionne. La résolution est une écriture ordinaire, qui nomme la révision courante
+  **et** les branches qu'elle remplace. Si l'une a changé entre-temps, elle est refusée et rejouée.
+- Modification contre suppression : la modification gagne et la fiche revient, signalée comme conflit.
+- Les `mutation_id` appliqués sont conservés 180 jours, comme les marqueurs de suppression.
+
+La révision est attribuée par le serveur, alors que le §4 la lie au chiffrement. Le client chiffre donc avec
+`parent_revision` et `mutation_id`, connus avant l'envoi. **À inclure dans la relecture du cryptologue.**
+
+### Suppression : trois supports, trois délais
+
+| Support | Délai |
+|---|---|
+| Base active | 30 jours en corbeille, puis contenu et clés effacés ; reste un marqueur (identifiant, révision, date) |
+| Sauvegardes | Disparition à leur expiration : 35 jours de plus, soit **65 jours au total** |
+| Postes | À la synchronisation suivante. **Aucune garantie** pour un poste qui ne revient jamais |
+
+- Les marqueurs sont conservés 180 jours. Un poste absent plus longtemps ne peut plus synchroniser par
+  différences : il recharge tout, et ses fiches modifiées hors ligne deviennent des propositions à confirmer.
+  Une fiche supprimée ne revient donc jamais seule.
+- Le serveur annonce une **époque**, changée à chaque restauration. Si elle change, le client compare tout au
+  lieu de signaler une attaque, et renvoie ce qui manque après accord de la personne. Un serveur compromis
+  pourrait en abuser pour masquer un retour en arrière : le changement d'époque est donc toujours affiché, et
+  le client ne remplace jamais de lui-même une révision plus récente qu'il détient.
 
 ## 7. Client
 
@@ -149,29 +240,48 @@ Proposition :
   Avec des domaines emboîtés, la règle du domaine le plus précis s'applique.
 - Tous les noms d'une demande doivent être autorisés, sinon tout est refusé.
 - Autorité par défaut : montages, rôles, outils et adresses de publication actuels, inchangés.
-- Le `tenant` rattache autorités, jetons et personnes. La même notion sert aux deux chantiers : la définir
-  une seule fois.
+- L'organisation (`org_id`, §3) rattache autorités et personnes. Ce n'est pas le `tenant_id` de Mission.
 
 Ordre : plusieurs domaines d'abord, plusieurs autorités ensuite.
 
-## 9. À décider
+## 9. Conformité : ce qui reste à établir
+
+**Aucune conformité n'est affirmée ici.** La qualification d'un hébergement ne couvre pas d'elle-même un
+nouveau service, un logiciel installé sur un poste, ni une procédure de récupération.
+
+| Élément | Question | Responsable proposé |
+|---|---|---|
+| Service (serveur, PostgreSQL, sauvegardes) | Entre-t-il dans un périmètre SecNumCloud ou HDS existant, ou faut-il l'étendre ? | Conformité Cloud Temple |
+| Client et ses mises à jour | Hors du périmètre de l'hébergement ? Qui répond de sa signature et de ses correctifs ? | Produit |
+| Postes des utilisateurs | Exigences minimales : chiffrement du disque, verrouillage, version du système | Client |
+| Séquestre (porteurs, poste isolé) | Procédure, preuves, contrôle périodique | RSSI |
+| Données de santé dans une fiche | Interdites, ou HDS exigé ? Le chiffrement ne dispense pas de la certification | Conformité, DPO |
+| Journal d'audit | Durée de conservation, export | RSSI |
+
+Le périmètre et les responsabilités sont à écrire **avant** le développement.
+
+## 10. À décider
 
 | # | Question | Position proposée |
 |---|---|---|
 | 1 | PostgreSQL exigé pour les coffres personnels ? | Oui |
 | 2 | Combien de porteurs du séquestre, et qui ? | 3 sur 5, dont au moins un hors de l'exploitation |
 | 3 | Domaines sous une autorité, ou une autorité par domaine ? | Selon l'isolation voulue ; commencer par la première |
-| 4 | Le tenant couvre-t-il aussi coffres et CA SSH ? | Oui dans le modèle, appliqué d'abord à la PKI |
+| 4 | L'organisation couvre-t-elle aussi coffres de service et CA SSH ? | Oui dans le modèle, appliquée d'abord aux personnes et à la PKI |
 | 5 | Extension de navigateur dans la 0.40.0 ? | Non, version 3 |
 | 6 | Client dans ce dépôt ou un autre ? | Autre dépôt : cycles de version et de signature distincts |
 | 7 | Quel fournisseur SSO en premier ? | Celui déjà utilisé par Cloud Temple |
+| 8 | Délais : sauvegardes 35 jours, marqueurs 180 jours, clôture 90 jours ? | Oui, à confirmer par l'exploitation et le DPO |
 
-## 10. Avant de développer
+## 11. Avant de développer
 
-1. Décisions de la section 9.
-2. Relecture de la section 4 par un cryptologue, de l'information des salariés par le DPO.
+1. Décisions de la section 10, périmètre de la section 9.
+2. Relecture des sections 4 et 6 par un **cryptologue** : aucune relecture faite à ce jour n'a porté sur la
+   cryptographie. Information des salariés validée par le DPO.
 3. Format des objets publié avec des vecteurs de test, vérifiés par deux implémentations.
 
 Tests d'abus exigés dès le premier lot : clé de séquestre remplacée par le serveur, fiche échangée ou
-rejouée, invitation utilisée deux fois, deux personnes au même nom, appareil révoqué, conflit de
-synchronisation, récupération sans les deux approbateurs.
+rejouée, invitation utilisée deux fois, deux personnes au même nom, appareil révoqué, conflit entre deux
+postes hors ligne, écriture réussie dont la réponse se perd, résolution concurrente, poste absent plus de
+180 jours, appareil révoqué après restauration, personne suspendue, accès d'une organisation à une autre,
+récupération sans les deux approbateurs.
