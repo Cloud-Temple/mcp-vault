@@ -561,6 +561,7 @@ async def _api_health(send, mcp):
     est porté par `availability` et `availability_detail`.
     """
     from ..lifecycle import HEALTH_HEALTHY, availability_status
+    from ..s3_sync import get_backup_status
 
     settings = get_settings()
     version = "dev"
@@ -582,6 +583,7 @@ async def _api_health(send, mcp):
         "tools_count": len(tools),
         "tools": tools,
         "s3_configured": bool(settings.s3_endpoint_url),
+        "backup": get_backup_status(),
     })
 
 

@@ -81,7 +81,7 @@ from typing import Any, Optional
 
 from .async_offload import run_blocking
 from .config import get_settings
-from .s3_client import get_s3_data_client, get_s3_meta_client
+from .s3_client import get_s3_data_client, get_s3_meta_client, objet_absent
 
 logger = logging.getLogger("mcp-vault.s3-sync")
 
@@ -180,6 +180,17 @@ _last_uploaded_fingerprint: Optional[str] = None
 # malgré l'exception locale). Interdit tout skip jusqu'au prochain PUT confirmé.
 _s3_state_uncertain: bool = False
 
+# Signature légère des données du dernier envoi confirmé (v0.31.0) : inchangée, elle
+# évite de relire et compresser tout le stockage à chaque cycle.
+_last_signature: Optional[tuple] = None
+
+# Début de la période sans sauvegarde confirmée, quand les données changent pendant
+# chaque lecture ; None si la dernière sauvegarde est confirmée.
+_unconfirmed_since: Optional[float] = None
+
+_SNAPSHOT_ATTEMPTS = 3
+_UNCERTAIN_COPY_AFTER = 15 * 60  # secondes
+
 
 class RestoreResult(str, Enum):
     """Résultat à 3 états de `download_from_s3` — jamais confondre échec et absence."""
@@ -205,7 +216,9 @@ def _reset_sync_state_for_tests() -> None:
     dans `s3_client.py`).
     """
     global _last_uploaded_fingerprint, _s3_state_uncertain, _last_sync_time
-    global _sync_closed
+    global _sync_closed, _last_signature, _unconfirmed_since
+    _last_signature = None
+    _unconfirmed_since = None
     _last_uploaded_fingerprint = None
     _s3_state_uncertain = False
     _last_sync_time = 0
@@ -218,24 +231,16 @@ def _reset_sync_state_for_tests() -> None:
 
 def _is_confirmed_absent(exc: Exception) -> bool:
     """
-    Vérifie que S3 a EXPLICITEMENT répondu "objet absent" (404/NoSuchKey), par
-    opposition à une erreur ambiguë (réseau, timeout, permission, backend). Seule
-    une absence CONFIRMÉE autorise à traiter un échec de download comme une
-    première exécution légitime — cf. `RestoreResult.CONFIRMED_ABSENT`.
+    S3 a-t-il EXPLICITEMENT répondu « objet absent » ? Seule cette certitude
+    autorise à traiter un échec de téléchargement comme une première exécution
+    (cf. `RestoreResult.CONFIRMED_ABSENT`).
+
+    Règle unique du dépôt (`s3_client.objet_absent`) : code `NoSuchKey`, rien
+    d'autre. Jusqu'à la v0.30.0, un simple « 404 » suffisait : un proxy ou un
+    répartiteur répondant 404 faisait démarrer un coffre vide, qui remplaçait
+    ensuite la sauvegarde valide.
     """
-    response = getattr(exc, "response", None)
-    error_code = None
-    if isinstance(response, dict):
-        error = response.get("Error")
-        if isinstance(error, dict):
-            error_code = error.get("Code")
-    if error_code is not None:
-        return error_code in ("NoSuchKey", "404", "NotFound")
-    # Fallback pour les exceptions sans `.response` structuré (ex. exceptions
-    # spécifiques boto3 comme `s3.exceptions.NoSuchKey`, ou stubs de test) :
-    # correspondance EXACTE sur le nom de la classe, jamais sur le message complet
-    # (qui peut contenir bucket/clé — pas de dépendance à du texte non structuré).
-    return type(exc).__name__ == "NoSuchKey"
+    return objet_absent(exc)
 
 
 # =============================================================================
@@ -269,7 +274,7 @@ def _clear_data_dir_leftovers(data_dir: Path, *, include_staging: bool = False) 
     Toute exception se propage : l'appelant doit alors traiter l'opération
     comme un échec (marqueur laissé en place, fail-closed).
     """
-    skip_names = {_RESTORE_MARKER_FILENAME}
+    skip_names = {_RESTORE_MARKER_FILENAME, "lost+found"}  # lost+found : ext4, appartient à root
     if not include_staging:
         skip_names.add(_RESTORE_STAGING_DIRNAME)
     for leftover in data_dir.iterdir():
@@ -429,6 +434,71 @@ def _download_from_s3_blocking() -> RestoreResult:
 # Empreinte + archive (calcul unifié — cf. docstring module)
 # =============================================================================
 
+class UnstableSnapshot(Exception):
+    """Les données ont changé pendant chacun des essais ; `archive` est incertaine."""
+
+    def __init__(self, archive: Optional[bytes]):
+        super().__init__("données modifiées pendant la sauvegarde")
+        self.archive = archive
+
+
+def _signature(data_dir: Path) -> tuple:
+    """État léger du stockage, sans lire les contenus : chemin, taille, dates, inode.
+
+    Un fichier supprimé pendant le parcours lève `FileNotFoundError` : état instable.
+    """
+    lignes = []
+    for path in _entries(data_dir):
+        st = path.lstat()
+        lignes.append((path.relative_to(data_dir).as_posix(), st.st_mode, st.st_size,
+                       st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
+    return tuple(lignes)
+
+
+def _stable_snapshot(data_dir: Path, last_signature: Optional[tuple]):
+    """Archive dont les données n'ont pas bougé pendant la lecture (v0.31.0).
+
+    OpenBao écrit pendant la sauvegarde : des fichiers lus à des instants différents
+    peuvent former un état qui n'a jamais existé. Signature identique avant et après
+    → état cohérent ; sinon on recommence, `_SNAPSHOT_ATTEMPTS` fois au plus.
+
+    Returns:
+        (archive, empreinte, signature), ou None si rien n'a changé depuis
+        `last_signature` (aucun contenu n'est alors relu).
+    """
+    archive = None
+    for attempt in range(_SNAPSHOT_ATTEMPTS):
+        try:
+            before = _signature(data_dir)
+            if last_signature is not None and before == last_signature:
+                return None
+            archive, fingerprint = _snapshot_and_archive(data_dir)
+            if _signature(data_dir) == before:
+                return archive, fingerprint, before
+        except FileNotFoundError:
+            pass
+        time.sleep(0.2 * (attempt + 1))
+    raise UnstableSnapshot(archive)
+
+
+def _entries(data_dir: Path) -> list[Path]:
+    """Contenu à sauvegarder, dans un ordre déterministe.
+
+    Exclusion défensive du staging ET du marqueur de restauration : ne devraient
+    jamais coexister avec un appel normal (download_from_s3 les retire dans tous ses
+    chemins de sortie), mais un crash EXACTEMENT pendant la promotion pourrait en
+    laisser un résidu. `lost+found` appartient au système de fichiers, pas à OpenBao.
+    """
+    return sorted(
+        (
+            p for p in data_dir.rglob("*")
+            if not {_RESTORE_STAGING_DIRNAME, "lost+found"} & set(p.relative_to(data_dir).parts)
+            and p.name != _RESTORE_MARKER_FILENAME
+        ),
+        key=lambda p: p.relative_to(data_dir).as_posix(),
+    )
+
+
 def _snapshot_and_archive(data_dir: Path) -> tuple[bytes, str]:
     """
     Parcourt `data_dir` de façon déterministe et construit, EN UNE SEULE PASSE,
@@ -462,20 +532,7 @@ def _snapshot_and_archive(data_dir: Path) -> tuple[bytes, str]:
     Returns:
         (archive_bytes, fingerprint_hex)
     """
-    entries = sorted(
-        (
-            p for p in data_dir.rglob("*")
-            # Exclusion défensive du staging ET du marqueur de restauration : ne
-            # devraient jamais coexister avec un appel normal (download_from_s3
-            # les nettoie/retire dans tous ses chemins de sortie), mais un crash
-            # EXACTEMENT pendant la promotion pourrait en laisser un résidu — ni
-            # l'un ni l'autre ne doit jamais être traité comme une donnée
-            # OpenBao réelle.
-            if _RESTORE_STAGING_DIRNAME not in p.relative_to(data_dir).parts
-            and p.name != _RESTORE_MARKER_FILENAME
-        ),
-        key=lambda p: p.relative_to(data_dir).as_posix(),
-    )
+    entries = _entries(data_dir)
 
     buf = io.BytesIO()
     hasher = hashlib.sha256()
@@ -600,33 +657,83 @@ async def upload_to_s3(skip_if_unchanged: bool = False) -> bool:
         return await _upload_to_s3_locked(settings, data_dir, skip_if_unchanged)
 
 
-def _put_archive_blocking(settings, archive_bytes: bytes) -> None:
+def _put_archive_blocking(settings, archive_bytes: bytes, key: str = "") -> None:
     """PUT S3 de l'archive — bloquant, destiné à `run_blocking`."""
     s3 = get_s3_data_client()  # PUT = SigV2
     s3.put_object(
         Bucket=settings.s3_bucket_name,
-        Key=_s3_key(),
+        Key=key or _s3_key(),
         Body=archive_bytes,
         ContentType="application/gzip",
     )
+
+
+async def _keep_uncertain_copy(settings, archive: Optional[bytes]) -> None:
+    """Données modifiées pendant tous les essais : la sauvegarde confirmée reste intacte.
+
+    Si plus rien n'est confirmé depuis `_UNCERTAIN_COPY_AFTER`, l'archive incertaine
+    est gardée sous un objet DISTINCT, jamais lu par la restauration automatique.
+    """
+    global _unconfirmed_since
+    now = time.time()
+    if _unconfirmed_since is None:
+        _unconfirmed_since = _last_sync_time or now
+    if archive is None or now - _unconfirmed_since < _UNCERTAIN_COPY_AFTER:
+        logger.warning("⚠️ Sauvegarde reportée : données modifiées pendant la lecture")
+        return
+    key = _s3_key() + ".unconfirmed"
+    try:
+        await run_blocking(_put_archive_blocking, settings, archive, key)
+    except Exception as e:
+        logger.error(f"❌ Aucune sauvegarde confirmée, copie incertaine en échec ({type(e).__name__})")
+        return
+    logger.error("❌ Aucune sauvegarde confirmée depuis %d s ; copie INCERTAINE gardée à part (%s)",
+                 now - _unconfirmed_since, key)
+
+
+def get_backup_status() -> dict:
+    """Dernière fois où le contenu local et la sauvegarde S3 ont été constatés identiques."""
+    if not _last_sync_time:
+        return {"confirmed": False, "last_confirmed_at": None, "age_seconds": None}
+    from datetime import datetime, timezone
+    return {
+        "confirmed": not _s3_state_uncertain and _unconfirmed_since is None,
+        "last_confirmed_at": datetime.fromtimestamp(
+            _last_sync_time, timezone.utc).isoformat(timespec="seconds"),
+        "age_seconds": int(time.time() - _last_sync_time),
+    }
 
 
 async def _upload_to_s3_locked(settings, data_dir: Path,
                                skip_if_unchanged: bool) -> bool:
     """Corps d'`upload_to_s3`, exécuté sous le verrou de sérialisation."""
     global _last_sync_time, _last_uploaded_fingerprint, _s3_state_uncertain
+    global _last_signature, _unconfirmed_since
 
+    # Raccourci réservé à la boucle périodique : signature inchangée depuis le
+    # dernier envoi confirmé → ni lecture des contenus, ni compression.
+    known = _last_signature if skip_if_unchanged and not _s3_state_uncertain else None
     try:
         # Parcours disque + compression : bloquant et NON borné. Offloadé pour
         # la même raison que le réseau — une archive volumineuse gèle la boucle
         # sans qu'aucun appel S3 ne soit encore parti.
-        archive_bytes, fingerprint = await run_blocking(_snapshot_and_archive, data_dir)
+        snapshot = await run_blocking(_stable_snapshot, data_dir, known)
+    except UnstableSnapshot as e:
+        await _keep_uncertain_copy(settings, e.archive)
+        return False
     except Exception as e:
         # Échec de construction (ex. fichier disparu pendant le parcours) : même
         # profil de risque que l'implémentation historique (qui pouvait lever de
         # la même façon pendant tar.add()). Ce cycle échoue, le suivant retente.
         logger.error(f"❌ Erreur construction archive ({type(e).__name__})")
         return False
+
+    if snapshot is None:
+        logger.debug("⏭️ État inchangé depuis le dernier upload — sync ignorée")
+        _last_sync_time = time.time()
+        _unconfirmed_since = None
+        return True
+    archive_bytes, fingerprint, signature = snapshot
 
     can_skip = (
         skip_if_unchanged
@@ -635,6 +742,9 @@ async def _upload_to_s3_locked(settings, data_dir: Path,
     )
     if can_skip:
         logger.debug("⏭️ État inchangé depuis le dernier upload — sync ignorée")
+        _last_signature = signature
+        _last_sync_time = time.time()
+        _unconfirmed_since = None
         return True
 
     size_mb = len(archive_bytes) / (1024 * 1024)
@@ -656,8 +766,10 @@ async def _upload_to_s3_locked(settings, data_dir: Path,
     # RÉELLEMENT envoyé (construit dans la même passe que l'archive — jamais une
     # empreinte lue séparément, cf. `_snapshot_and_archive`).
     _last_uploaded_fingerprint = fingerprint
+    _last_signature = signature
     _s3_state_uncertain = False
     _last_sync_time = time.time()
+    _unconfirmed_since = None
     logger.info(f"✅ Données OpenBao sauvegardées sur S3 ({size_mb:.1f} MB)")
     return True
 

@@ -49,6 +49,8 @@ Effacé au seal/shutdown. Garbage collected au crash.
 
 # Chemin S3 des clés chiffrées (aligné sur DESIGN §5)
 _S3_INIT_KEY = "_init/init_keys.json.enc"
+_S3_PROBE_KEY = "_init/write_probe"
+_KEYS_UPLOAD_ATTEMPTS = 5
 
 
 class UnsealKeysUnrecoverable(RuntimeError):
@@ -66,6 +68,17 @@ class UnsealKeysUnrecoverable(RuntimeError):
     """
 
 
+class VaultInitRefused(UnsealKeysUnrecoverable):
+    """Premier démarrage refusé pour ne perdre aucun jeu de clés (v0.31.0).
+
+    Même traitement que son parent : échec bruyant, le service ne démarre pas.
+    """
+
+
+class KeysAlreadyPresent(RuntimeError):
+    """L'emplacement des clés contient un autre jeu de clés ; il n'a pas été touché."""
+
+
 def _openbao_data_exists() -> bool:
     """Le file backend OpenBao contient-il des données ? (issue #121)
 
@@ -78,7 +91,7 @@ def _openbao_data_exists() -> bool:
     # Artefacts qui ne constituent PAS des données de coffre (cohérent avec le
     # durcissement de `_check_local_data_status` côté s3_sync).
     _ARTEFACTS = {".gitkeep", ".DS_Store", ".s3_sync_restore_staging",
-                  ".s3_sync_restore_in_progress"}
+                  ".s3_sync_restore_in_progress", "lost+found"}
     try:
         data_dir = Path(get_settings().openbao_data_dir)
         if not data_dir.exists():
@@ -95,33 +108,116 @@ _LEGACY_INIT_FILE = "init_keys.json"
 # Opérations S3 pour les clés chiffrées
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _put_if_absent(s3, key: str, body: bytes) -> None:
+    """PUT refusé (412) si l'objet existe, sauf déclaration contraire de l'exploitant."""
+    settings = get_settings()
+    condition = {"IfNoneMatch": "*"} if settings.s3_conditional_writes else {}
+    s3.put_object(Bucket=settings.s3_bucket_name, Key=key, Body=body,
+                  ContentType="application/octet-stream", **condition)
+
+
+def _check_keys_storage_ready() -> None:
+    """Contrôles faits AVANT de créer la moindre clé (v0.31.0).
+
+    1. Aucun jeu de clés ne doit exister : l'écraser rendrait inouvrable le coffre
+       auquel il appartient (deux instances sur un même bucket). Une panne n'est
+       pas une absence : elle refuse aussi.
+    2. Le stockage doit accepter une écriture ET honorer `If-None-Match`. Sans cela,
+       deux premiers démarrages simultanés s'écraseraient l'un l'autre.
+    """
+    from ..s3_client import get_s3_data_client
+    settings = get_settings()
+    s3 = get_s3_data_client()
+    try:
+        s3.get_object(Bucket=settings.s3_bucket_name, Key=_S3_INIT_KEY)
+    except Exception as e:
+        if not objet_absent(e):
+            raise VaultInitRefused(
+                "Premier démarrage refusé : impossible de savoir si des clés de coffre "
+                f"existent déjà sur le stockage ({type(e).__name__}). Aucune clé n'a été "
+                "créée. Rétablir l'accès S3 puis relancer.") from e
+    else:
+        raise VaultInitRefused(
+            f"Premier démarrage refusé : des clés de coffre existent déjà ({_S3_INIT_KEY}) "
+            "alors que le coffre local est vierge. Soit ce bucket appartient à une AUTRE "
+            "instance (un bucket par instance), soit les données de ce coffre n'ont pas été "
+            "restaurées. ⚠️ NE PAS supprimer cet objet : il est nécessaire pour ouvrir le "
+            "coffre auquel il appartient.")
+
+    try:
+        s3.put_object(Bucket=settings.s3_bucket_name, Key=_S3_PROBE_KEY, Body=b"probe",
+                      ContentType="application/octet-stream")
+    except Exception as e:
+        raise VaultInitRefused(
+            f"Premier démarrage refusé : écriture impossible sur le stockage S3 "
+            f"({type(e).__name__}). Aucune clé n'a été créée.") from e
+    if not settings.s3_conditional_writes:
+        logger.warning("⚠️ S3_CONDITIONAL_WRITES=false : l'exploitant garantit qu'un seul "
+                       "premier démarrage a lieu à la fois sur ce bucket")
+        return
+    try:
+        _put_if_absent(s3, _S3_PROBE_KEY, b"probe")
+    except Exception as e:
+        if _precondition_failed(e):
+            return  # objet présent, écriture refusée : la condition est honorée
+        cause = f"l'écriture conditionnelle est rejetée ({type(e).__name__})"
+    else:
+        cause = "l'écriture conditionnelle est ignorée"
+    raise VaultInitRefused(
+        f"Premier démarrage refusé : sur ce stockage S3, {cause}. Aucune clé n'a été créée. "
+        "Si un seul premier démarrage a lieu à la fois sur ce bucket, le déclarer avec "
+        "S3_CONDITIONAL_WRITES=false.")
+
+
+def _precondition_failed(error: Exception) -> bool:
+    response = getattr(error, "response", None)
+    if not isinstance(response, dict):
+        return False
+    return (response.get("ResponseMetadata") or {}).get("HTTPStatusCode") == 412
+
+
 def _upload_encrypted_keys_to_s3(init_data: dict) -> bool:
     """
-    Chiffre les clés unseal avec ADMIN_BOOTSTRAP_KEY et les uploade sur S3.
+    Chiffre les clés unseal avec ADMIN_BOOTSTRAP_KEY et les dépose sur S3, sans
+    jamais remplacer un objet existant.
 
-    Args:
-        init_data: Dictionnaire contenant keys, keys_base64, root_token
+    Le MÊME objet chiffré est représenté à chaque essai : après une erreur, y
+    compris un 412, une relecture dit si l'écriture avait en fait réussi (réponse
+    perdue) ou si l'objet appartient à une autre instance.
 
-    Returns:
-        True si l'upload a réussi
+    Raises:
+        KeysAlreadyPresent : un autre jeu de clés occupe l'emplacement.
+        Exception          : dernière erreur après `_KEYS_UPLOAD_ATTEMPTS` essais.
     """
+    import time
+    from ..s3_client import get_s3_data_client
     settings = get_settings()
 
-    # Chiffrer avec AES-256-GCM (clé dérivée de ADMIN_BOOTSTRAP_KEY via PBKDF2)
-    plaintext = json.dumps(init_data)
-    encrypted_b64 = encrypt_with_bootstrap_key(plaintext, settings.admin_bootstrap_key)
-
-    # Upload sur S3
-    from ..s3_client import get_s3_data_client
+    # AES-256-GCM (clé dérivée de ADMIN_BOOTSTRAP_KEY via PBKDF2)
+    body = encrypt_with_bootstrap_key(
+        json.dumps(init_data), settings.admin_bootstrap_key).encode("ascii")
     s3 = get_s3_data_client()
-    s3.put_object(
-        Bucket=settings.s3_bucket_name,
-        Key=_S3_INIT_KEY,
-        Body=encrypted_b64.encode("ascii"),
-        ContentType="application/octet-stream",
-    )
+    for attempt in range(1, _KEYS_UPLOAD_ATTEMPTS + 1):
+        try:
+            _put_if_absent(s3, _S3_INIT_KEY, body)
+            break
+        except Exception as e:
+            logger.warning("⚠️ Dépôt des clés chiffrées : essai %d/%d en échec (%s)",
+                           attempt, _KEYS_UPLOAD_ATTEMPTS, type(e).__name__)
+            try:
+                present = s3.get_object(Bucket=settings.s3_bucket_name,
+                                        Key=_S3_INIT_KEY)["Body"].read()
+            except Exception:
+                present = None  # absent ou illisible : nouvel essai
+            if present == body:
+                break
+            if present is not None:
+                raise KeysAlreadyPresent(_S3_INIT_KEY) from e
+            if attempt == _KEYS_UPLOAD_ATTEMPTS:
+                raise
+            time.sleep(min(2 ** (attempt - 1), 8))
 
-    logger.info(f"🔐 Clés unseal chiffrées uploadées sur S3 ({_S3_INIT_KEY})")
+    logger.info(f"🔐 Clés unseal chiffrées déposées sur S3 ({_S3_INIT_KEY})")
     return True
 
 
@@ -196,6 +292,14 @@ def _check_and_migrate_legacy_keys() -> Optional[dict]:
     # 2. Chiffrer et uploader sur S3
     try:
         _upload_encrypted_keys_to_s3(init_data)
+    except KeysAlreadyPresent:
+        # Les clés déjà déposées sont-elles les nôtres (migration interrompue avant
+        # la suppression du fichier) ? Sinon, ne rien choisir à la place de l'exploitant.
+        if (_download_encrypted_keys_from_s3() or {}).get("keys") != init_data.get("keys"):
+            raise UnsealKeysUnrecoverable(
+                "Migration refusée : le stockage S3 contient déjà un AUTRE jeu de clés que "
+                "le fichier local historique. Rien n'a été modifié ni supprimé. ⚠️ NE PAS "
+                "supprimer l'un ou l'autre : identifier d'abord lequel ouvre ce coffre.")
     except Exception as e:
         logger.error(f"❌ Échec migration vers S3 : {e}")
         logger.error("   Les clés en clair sont conservées localement (fallback)")
@@ -226,6 +330,9 @@ async def initialize_vault() -> dict:
 
     Returns:
         {"status": "initialized", ...} ou {"status": "already_initialized"}
+
+    Raises:
+        VaultInitRefused : clés déjà présentes, stockage inapte ou dépôt en échec.
     """
     global _in_memory_keys
     settings = get_settings()
@@ -234,6 +341,9 @@ async def initialize_vault() -> dict:
     if client.sys.is_initialized():
         logger.info("✅ OpenBao déjà initialisé")
         return {"status": "already_initialized"}
+
+    # Offloadé (issue #122) : lectures et écritures S3 bloquantes.
+    await run_blocking(_check_keys_storage_ready)
 
     logger.info(
         f"🔧 Initialisation OpenBao "
@@ -250,27 +360,20 @@ async def initialize_vault() -> dict:
         "keys_base64": result.get("keys_base64", []),
     }
 
-    # ── Chiffrer et uploader sur S3 (Option C) ──
+    # ── Chiffrer et déposer sur S3 (Option C) ──
     try:
         # Offloadé hors de la boucle d'événements (issue #122) : PUT S3 ET
         # dérivation PBKDF2 (600 000 itérations) sont bloquants — le second
         # gèle la boucle même quand le réseau va bien.
         await run_blocking(_upload_encrypted_keys_to_s3, init_data)
     except Exception as e:
-        # CRITIQUE : si l'upload S3 échoue, on ne peut pas continuer
-        # car on ne sauvegarde PAS en local (invariant Option C)
-        logger.error(f"❌ CRITIQUE — Upload S3 des clés échoué : {e}")
-        logger.error(
-            "   Les clés ne seront PAS persistées ! "
-            "Vérifiez la connectivité S3 et relancez."
-        )
-        # On garde quand même en mémoire pour que cette session fonctionne
-        _in_memory_keys = init_data
-        return {
-            "status": "initialized",
-            "warning": "Clés non persistées sur S3 — session unique",
-            **init_data,
-        }
+        # Un coffre dont les clés ne sont pas sauvegardées ne s'ouvre JAMAIS : il
+        # accepterait des secrets définitivement perdus au premier redémarrage.
+        raise VaultInitRefused(
+            "Premier démarrage interrompu : le coffre vient d'être initialisé mais ses clés "
+            f"n'ont pas pu être sauvegardées sur S3 ({type(e).__name__}). Il n'a JAMAIS été "
+            "ouvert et ne contient aucun secret. Rétablir le stockage S3, puis repartir "
+            "d'un volume de données vierge pour CETTE instance.") from None
 
     # ── Stocker en mémoire uniquement (pas sur disque) ──
     _in_memory_keys = init_data

@@ -177,6 +177,10 @@ class Settings(BaseSettings):
     s3_connect_timeout: int = 5
     s3_read_timeout: int = 30
     s3_max_attempts: int = 2
+    # Premier démarrage : les clés du coffre sont déposées avec `If-None-Match: *`,
+    # pour ne jamais écraser celles d'une autre instance. À `false` seulement si le
+    # stockage ne le prend pas en charge ET qu'un seul premier démarrage a lieu à la fois.
+    s3_conditional_writes: bool = True
 
     # Plafond du pré-drain des connexions ASGI par uvicorn à l'arrêt (issue
     # #110) : au-delà, uvicorn passe à la phase de shutdown du lifespan, où le

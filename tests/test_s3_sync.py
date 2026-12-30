@@ -530,8 +530,10 @@ class TestConfirmedAbsentDetection:
     def test_nosuchkey_client_error_is_confirmed_absent(self):
         assert s3_sync._is_confirmed_absent(_client_error("NoSuchKey", 404)) is True
 
-    def test_404_client_error_is_confirmed_absent(self):
-        assert s3_sync._is_confirmed_absent(_client_error("404", 404)) is True
+    def test_404_sans_nosuchkey_n_est_pas_une_absence(self):
+        """v0.31.0 : inversé. Un 404 sans code S3 vient d'un proxy ou d'un répartiteur ;
+        le croire démarrait un coffre vide, qui remplaçait la sauvegarde valide."""
+        assert s3_sync._is_confirmed_absent(_client_error("404", 404)) is False
 
     def test_access_denied_is_not_confirmed_absent(self):
         assert s3_sync._is_confirmed_absent(_client_error("AccessDenied", 403)) is False

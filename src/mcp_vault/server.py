@@ -157,7 +157,7 @@ async def system_health() -> dict:
         return wrap_err
 
     from .openbao.lifecycle import get_vault_status
-    from .s3_sync import check_s3_connectivity
+    from .s3_sync import check_s3_connectivity, get_backup_status
 
     openbao_ok, openbao_detail = await get_vault_status()
     s3_ok, s3_detail = await check_s3_connectivity()
@@ -179,6 +179,7 @@ async def system_health() -> dict:
             "openbao": {"status": "ok" if openbao_ok else "error", "detail": openbao_detail},
             "s3": {"status": "ok" if s3_ok else "error", "detail": s3_detail},
         },
+        "backup": get_backup_status(),
         "stores": magasins,
         **({"stores_stale": perimes} if perimes else {}),
     }

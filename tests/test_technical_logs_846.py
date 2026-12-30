@@ -68,7 +68,7 @@ def test_dated_rotation_never_persists_arguments_tracebacks_or_third_party(tmp_p
     assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
 
 
-def test_symlink_directory_and_segment_cannot_receive_logs(tmp_path):
+def test_symlink_directory_and_segment_cannot_receive_logs(tmp_path, capsys):
     actual = private_directory(tmp_path / "actual")
     (tmp_path / "linked").symlink_to(actual, target_is_directory=True)
     with pytest.raises(ValueError):
@@ -76,8 +76,10 @@ def test_symlink_directory_and_segment_cannot_receive_logs(tmp_path):
     handler = TechnicalLogHandler(actual, clock=lambda: NOW)
     outside = segment(tmp_path, "outside")
     (actual / "vault-technical-2026-10-16.log").symlink_to(outside)
-    with pytest.raises(OSError):
-        handler.handle(logging.LogRecord("mcp_vault.test", logging.INFO, "", 0, "safe.event", (), None))
+    # v0.31.0 : le refus reste total, mais il est signalé sur stderr au lieu d'interrompre
+    # l'opération métier qui journalise.
+    handler.handle(logging.LogRecord("mcp_vault.test", logging.INFO, "", 0, "safe.event", (), None))
+    assert "OSError" in capsys.readouterr().err
     assert outside.read_text() == "PRESERVED"
 
 

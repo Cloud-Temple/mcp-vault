@@ -1822,13 +1822,14 @@ OPENBAO_CONFIG_DIR=/openbao/config
 S3_CONNECT_TIMEOUT=5
 S3_READ_TIMEOUT=30
 S3_MAX_ATTEMPTS=2
+S3_CONDITIONAL_WRITES=true   # premier démarrage : ne jamais écraser des clés existantes
 UVICORN_GRACEFUL_TIMEOUT=10
 S3_ENDPOINT_URL=https://your-s3-endpoint.example.com
 S3_ACCESS_KEY_ID=your_access_key_here
 S3_SECRET_ACCESS_KEY=your_secret_key_here
 S3_BUCKET_NAME=your-bucket-name
 S3_REGION_NAME=fr1
-VAULT_S3_PREFIX=_storage
+VAULT_S3_PREFIX=_storage     # un bucket par instance : ce préfixe n'isole pas les clés
 VAULT_S3_SYNC_INTERVAL=60
 ```
 

@@ -144,6 +144,7 @@ Utilise `pydantic-settings` pour charger la configuration depuis les variables d
 | `S3_CONNECT_TIMEOUT`     | `5`                       | Plafond de connexion S3 (s) — issue #110 |
 | `S3_READ_TIMEOUT`        | `30`                      | Plafond d'inactivité socket S3 (s) — pas une durée totale de transfert |
 | `S3_MAX_ATTEMPTS`        | `2`                       | Nombre TOTAL de tentatives S3 (`total_max_attempts`, 1 = aucun retry) |
+| `S3_CONDITIONAL_WRITES`  | `true`                    | Premier démarrage : dépôt des clés sans écrasement (`If-None-Match`). `false` seulement si le stockage ne le prend pas en charge et qu'un seul premier démarrage a lieu à la fois |
 | `UVICORN_GRACEFUL_TIMEOUT` | `10`                    | Plafond du pré-drain des connexions à l'arrêt (s) — issue #110 |
 | `S3_REGION_NAME`         | `fr1`                     | Région S3                   |
 | `OPENBAO_ADDR`           | `http://127.0.0.1:8200`   | Adresse OpenBao             |
@@ -151,7 +152,7 @@ Utilise `pydantic-settings` pour charger la configuration depuis les variables d
 | `OPENBAO_THRESHOLD`      | `1`                       | Seuil de déverrouillage     |
 | `OPENBAO_DATA_DIR`       | `/openbao/file`           | Répertoire file backend     |
 | `OPENBAO_CONFIG_DIR`     | `/openbao/config`         | Répertoire config HCL       |
-| `VAULT_S3_PREFIX`        | `_storage`                | Préfixe S3 pour le sync     |
+| `VAULT_S3_PREFIX`        | `_storage`                | Préfixe S3 pour le sync. N'isole PAS deux instances : **un bucket par instance** |
 | `VAULT_S3_SYNC_INTERVAL` | `60`                      | Intervalle sync en secondes |
 | `PKI_BASE_URL`           | *(vide)*                  | Override URL base PKI (ACME directory, CDPs). Utile en test Docker : `http://mcp-vault:8030`. Doit être http(s)://. |
 | `PKI_CSR_DOMAIN`         | *(vide)*                  | Domaine parent de `pki_sign_csr` (#206) : un seul nom DNS, sous-domaine strict. Vide = signature de CSR **désactivée**. Instance DBaaS : `dbaas.cloud-temple.app`. |

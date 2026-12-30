@@ -244,6 +244,8 @@ def test_upload_des_cles_openbao_reste_reactif(coffre, monkeypatch):
     barriere = Barriere(retour=True)
     monkeypatch.setattr(ob_lifecycle, "get_settings", lambda: _settings(coffre))
     monkeypatch.setattr(ob_lifecycle, "_upload_encrypted_keys_to_s3", barriere)
+    # Contrôle du stockage avant initialisation (v0.31.0) : testé à part, sur un vrai S3 local.
+    monkeypatch.setattr(ob_lifecycle, "_check_keys_storage_ready", lambda: None)
 
     client = MagicMock()
     client.sys.is_initialized.return_value = False
