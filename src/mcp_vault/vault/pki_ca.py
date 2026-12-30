@@ -19,6 +19,7 @@ from ..async_offload import run_blocking
 import asyncio
 import logging
 import re
+import ssl
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -74,6 +75,9 @@ _INTERMEDIATE_CRL_CONFIG = {
     "auto_rebuild_grace_period": "72h",
     "disable": False,
 }
+# Créé une fois : chaque client httpx rechargeait sinon tous les certificats racine du
+# système, dans la boucle, à chaque requête anonyme.
+TLS_CONTEXT = ssl.create_default_context()
 # X.509 encode les dates à la seconde : seule tolérance admise au contrôle de durée.
 _VALIDITY_SLACK = timedelta(seconds=1)
 # Format TTL OpenBao (ex : 720h, 30m, 90d) — validation locale.
@@ -304,18 +308,23 @@ def _cert_expiry_iso(pem_text: str) -> str:
     return cert.not_valid_after_utc.isoformat()
 
 
-async def _read_pem_url(path: str) -> str:
+def _http_client() -> httpx.AsyncClient:
+    # Quatre lectures à la fois au plus : le nombre de listes croît à chaque rotation.
+    return httpx.AsyncClient(timeout=10.0, verify=TLS_CONTEXT, limits=httpx.Limits(max_connections=4))
+
+
+async def _read_pem_url(path: str, http_client: Optional[httpx.AsyncClient] = None) -> str:
     """
     Lit un endpoint PKI OpenBao retournant du texte PEM brut (non-JSON).
 
     Les endpoints /ca/pem, /ca_chain, /crl sont unauthenticated dans PKI engine.
     Valide que la réponse est du PEM avant de la retourner (sauf CRL — format DER/PEM distinct).
     """
-    settings = get_settings()
-    url = f"{settings.openbao_addr}/v1/{path}"
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        resp = await client.get(url, follow_redirects=False)
-        resp.raise_for_status()
+    if http_client is None:
+        async with _http_client() as http_client:
+            return await _read_pem_url(path, http_client)
+    resp = await http_client.get(f"{get_settings().openbao_addr}/v1/{path}", follow_redirects=False)
+    resp.raise_for_status()
 
     # Validation minimale : le contenu doit commencer par un header PEM
     text = resp.text
@@ -360,18 +369,18 @@ async def read_published_crls() -> list[str]:
     l'ensemble : l'omettre ferait passer pour valides des certificats révoqués.
     Lectures anonymes, comme la façade publique qui sert le résultat.
     """
-    async with httpx.AsyncClient(timeout=10.0) as http_client:
+    async with _http_client() as http_client:
         response = await http_client.request(
             "LIST", f"{get_settings().openbao_addr}/v1/{_INT_MOUNT}/issuers", follow_redirects=False)
-    response.raise_for_status()
-    issuers = response.json()["data"]["key_info"]
-    # Sans clé : la racine, importée avec la chaîne. Elle ne signe rien dans ce mount.
-    signing = [ref for ref, info in issuers.items() if info["key_id"]]
-    signing.sort(key=lambda ref: not issuers[ref]["is_default"])
-    if not signing:
-        raise ValueError("Aucune autorité intermédiaire ne peut signer de CRL")
-    return list(await asyncio.gather(
-        *(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem") for ref in signing)))
+        response.raise_for_status()
+        issuers = response.json()["data"]["key_info"]
+        # Sans clé : la racine, importée avec la chaîne. Elle ne signe rien dans ce mount.
+        signing = [ref for ref, info in issuers.items() if info["key_id"]]
+        signing.sort(key=lambda ref: not issuers[ref]["is_default"])
+        if not signing:
+            raise ValueError("Aucune autorité intermédiaire ne peut signer de CRL")
+        return list(await asyncio.gather(
+            *(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem", http_client) for ref in signing)))
 
 
 def _authority_key_id(signed) -> Optional[bytes]:
@@ -388,8 +397,10 @@ async def _revocation_is_published(client, serial_number: str) -> bool:
     cert = x509.load_pem_x509_certificate(response["data"]["certificate"].encode())
     for pem in await read_published_crls():
         crl = x509.load_pem_x509_crl(pem.encode())
-        if _authority_key_id(crl) == _authority_key_id(cert):
-            return crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None
+        # Nom ET clé : deux autorités peuvent partager l'un ou l'autre.
+        if (crl.issuer == cert.issuer and _authority_key_id(crl) == _authority_key_id(cert)
+                and crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None):
+            return True
     return False
 
 
@@ -1518,7 +1529,8 @@ async def revoke_cert(serial_number: str) -> dict:
             result["message"] = (
                 "Certificat révoqué, mais sa présence dans la liste publiée n'est pas confirmée : "
                 "les services peuvent l'accepter jusqu'à son expiration. Cause probable : son "
-                "autorité a été supprimée par une rotation antérieure à la v0.31.0.")
+                "autorité a été supprimée par une rotation antérieure à la v0.31.0 ; réimporter "
+                "son certificat dans OpenBao, puis révoquer de nouveau.")
         return result
     except Exception as e:
         logger.error(f"❌ Erreur révocation cert {serial_number} : {type(e).__name__}")
@@ -1573,8 +1585,11 @@ async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl:
         retire = not keep_old_issuer and bool(old_default_id)
         if retire:
             try:
-                await bao_step(lambda: client.write(
-                    f"{_INT_MOUNT}/issuer/{old_default_id}", usage="read-only,crl-signing"))
+                # PATCH : un POST remettrait les autres réglages de l'autorité par défaut.
+                await bao_step(lambda: client.adapter.request(
+                    "patch", f"/v1/{_INT_MOUNT}/issuer/{old_default_id}",
+                    json={"usage": "read-only,crl-signing"},
+                    headers={"Content-Type": "application/merge-patch+json"}))
                 logger.info(f"✅ Ancien issuer retiré de l'émission : {old_default_id}")
             except Exception as e:
                 keep_old_issuer = True

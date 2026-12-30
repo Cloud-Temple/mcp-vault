@@ -24,13 +24,12 @@ Routes interceptées :
 import json
 import logging
 import re
-import ssl
 
 import httpx
 
 from .config import get_settings
 from .vault.pki_ca import (_INT_MOUNT as _PKI_INT_MOUNT, _ROOT_MOUNT as _PKI_ROOT_MOUNT,
-                           RESERVED_CSR_ROLES)
+                           RESERVED_CSR_ROLES, TLS_CONTEXT)
 
 logger = logging.getLogger("mcp-vault.pki-middleware")
 
@@ -67,10 +66,6 @@ _ROLE_ACME_PATH = re.compile(
 
 # Une requête ACME signée pèse quelques Kio. Au-delà, un anonyme remplirait la mémoire.
 _MAX_BODY_BYTES = 64 * 1024
-
-# Créé une fois : chaque client httpx rechargeait sinon tous les certificats racine du
-# système, dans la boucle, à chaque requête anonyme.
-_TLS_CONTEXT = ssl.create_default_context()
 
 
 class PkiMiddleware:
@@ -196,7 +191,8 @@ class PkiMiddleware:
         try:
             body = "".join(pem.strip() + "\n" for pem in await read_published_crls()).encode()
         except httpx.HTTPStatusError as e:
-            if e.response.status_code in (403, 404):  # PKI non configurée : pas une panne
+            # Inventaire refusé : PKI non configurée, pas une panne. Une liste manquante, si.
+            if e.request.method == "LIST" and e.response.status_code in (403, 404):
                 return await self._error(send, e.response.status_code, "PKI not available")
             logger.error("❌ PkiMiddleware : CRL illisible (HTTP %s)", e.response.status_code)
             return await self._error(send, 502, "PKI backend unavailable")
@@ -229,7 +225,7 @@ class PkiMiddleware:
                 req_headers[name] = value_b.decode()
 
         try:
-            async with httpx.AsyncClient(timeout=30.0, verify=_TLS_CONTEXT) as http_client:
+            async with httpx.AsyncClient(timeout=30.0, verify=TLS_CONTEXT) as http_client:
                 resp = await http_client.request(
                     method=method,
                     url=target,

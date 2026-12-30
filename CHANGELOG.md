@@ -86,8 +86,10 @@
   à jour pour les rôles plus courts.
 - **Listes de révocation** : un service qui ne lit que le premier bloc de
   `/pki/ca/crl.pem` doit lire tous les blocs pour voir les anciennes autorités.
-- Les certificats d’une autorité déjà supprimée par `pki rotate --no-keep-old` ne
-  peuvent plus être révoqués publiquement : les remplacer.
+- La révocation d’un certificat dont l’autorité a déjà été supprimée par
+  `pki rotate --no-keep-old` n’est pas publiée (`crl_updated: false`). OpenBao
+  conserve la clé : réimporter le certificat de l’autorité, présent dans la chaîne
+  des certificats émis, puis révoquer de nouveau. Voir `TECHNICAL.md`.
 - `ssh_ca_setup` exige que le coffre existe. Les noms de coffre commençant par
   `ssh-ca-` sont refusés à la création ; ceux qui existent restent utilisables.
 - `vault_create` et `vault_delete` peuvent rendre une erreur là où ils

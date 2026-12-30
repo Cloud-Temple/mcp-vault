@@ -33,8 +33,6 @@ _ROLE_NAME_PATTERN = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$')
 
 # Durée d'un certificat quand l'appelant n'en demande pas, plafonnée par le rôle.
 _DEFAULT_TTL_SECONDS = 1800
-# OpenBao antidate les certificats de 30 s.
-_BACKDATE_SLACK_SECONDS = 60
 
 
 def _role_max_seconds(role: dict) -> int:
@@ -231,6 +229,7 @@ async def sign_ssh_key(vault_id: str, role_name: str, public_key: str,
             if not role:
                 return {"status": "error", "message": f"Rôle SSH '{role_name}' non trouvé"}
             max_seconds = _role_max_seconds(role)
+            backdate = int(role.get("not_before_duration", 30))
         ttl = ttl or f"{min(_DEFAULT_TTL_SECONDS, max_seconds or _DEFAULT_TTL_SECONDS)}s"
         payload = {"public_key": public_key, "ttl": ttl}
         if key_id:
@@ -250,7 +249,8 @@ async def sign_ssh_key(vault_id: str, role_name: str, public_key: str,
         # n'échappe au contrôle. Trop long, il n'est pas remis.
         if max_seconds:
             cert = load_ssh_public_identity(signed_key.strip().encode())
-            if cert.valid_before - cert.valid_after > max_seconds + _BACKDATE_SLACK_SECONDS:
+            # Une seconde : OpenBao lit l'heure deux fois, pour le début puis pour la fin.
+            if cert.valid_before - cert.valid_after - backdate > max_seconds + 1:
                 return _too_long(max_seconds)
         serial = response.get("data", {}).get("serial_number", "")
 
