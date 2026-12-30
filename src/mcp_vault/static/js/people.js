@@ -150,7 +150,7 @@ async function invitePerson(id) {
     showOnce('Invitation', [
         ['help-text', `Valable jusqu’au ${fmtDate(result.expires_at)}, une seule fois. Transmettez le lien par un canal où vous reconnaissez la personne.`],
         ['help-text', `Empreinte de la clé de récupération de ${result.org} : ${result.escrow_fingerprint}. Vérifiez qu’elle est celle de la cérémonie.`],
-    ], [['Lien à ouvrir dans l’application MCP Vault', invitationLink(location.origin, result)]]);
+    ], [['Lien à coller dans l’application MCP Vault', invitationLink(location.origin, result)]]);
 }
 
 const suspendPerson = (id) => confirm('Suspendre cette personne ? Tous ses postes sont retirés immédiatement. Son coffre sera effacé dans 90 jours, sauf rétablissement ou gel.')

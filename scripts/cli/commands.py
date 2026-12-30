@@ -1904,6 +1904,21 @@ for _command,_action in (("status","status"),("install-vault","vault"),
     metadata_group.command(_command)(_metadata_simple(_action))
 
 
+def _metadata_personal(name, help_text):
+    @metadata_group.command(name, help=help_text)
+    @click.confirmation_option(prompt="Confirmer cette action sur les coffres personnels ?")
+    @click.pass_context
+    def command(ctx):
+        if _metadata_request(ctx, name, {"confirm": name}).get("status") != "ok":
+            raise click.ClickException("Action non confirmée")
+
+
+_metadata_personal("personal-schema-init", "Créer une fois le schéma des coffres personnels (v0.40.0).")
+_metadata_personal("personal-reopen", "Rouvrir les coffres personnels après restauration, en rejouant les retraits d'accès.")
+_metadata_personal("personal-reopen-without-proof",
+                   "Rouvrir sans la preuve des retraits : retire TOUS les postes, chaque personne devra être invitée.")
+
+
 @metadata_group.command("install-connections")
 @click.option("--app-file",type=click.Path(exists=True,dir_okay=False),required=True)
 @click.option("--provisioner-file",type=click.Path(exists=True,dir_okay=False),required=True)
