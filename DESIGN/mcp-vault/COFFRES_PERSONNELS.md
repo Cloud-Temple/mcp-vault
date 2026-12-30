@@ -109,9 +109,11 @@ clé publique du séquestre ─ chiffre aussi la clé du coffre
 5), et ne touche **jamais** le serveur. Une récupération :
 
 1. demande motivée et deux approbateurs distincts, enregistrés par le serveur ;
-2. remise du seul coffre visé, chiffré, à durée limitée, avec un événement d'audit ;
+2. remise du seul coffre visé, chiffré, avec un événement d'audit ; le **téléchargement** expire en 24 h ;
 3. déchiffrement sur un poste isolé, avec les porteurs ;
-4. la personne est avertie, et son coffre reçoit de nouvelles clés.
+4. effacement de l'export et de tout ce que le poste a produit, le jour même, avec un procès-verbal signé
+   des porteurs. Cet effacement repose sur la procédure : le serveur ne peut pas retirer un fichier remis ;
+5. la personne est avertie, et son coffre reçoit de nouvelles clés.
 
 **Point faible à fermer** : si le serveur choisit la clé publique du séquestre, un serveur compromis y met
 la sienne et lit tout. L'invitation contient donc l'empreinte de cette clé, le client refuse toute autre, et
@@ -148,10 +150,19 @@ sauvegarde globale n'est fournie. Avec ce projet, perdre la base, c'est perdre l
 Ordre de restauration, écritures fermées :
 
 1. OpenBao et ses clés, puis PostgreSQL.
-2. Révocations et suppressions postérieures à la sauvegarde rejouées depuis le journal exporté à part :
-   sinon un appareil révoqué redevient valable.
+2. Rejeu du **journal des retraits** (ci-dessous) : sinon un appareil révoqué redevient valable.
 3. Contrôle : comptes, révisions, lecture d'un coffre témoin.
-4. Réouverture sous une **nouvelle époque** (§6), pour que les clients renvoient ce que la base a perdu.
+4. Réouverture sous une **nouvelle époque** (§6).
+
+**Journal des retraits.** Les cinq minutes de perte admissible ne valent pas pour lui : aucun retrait confirmé
+ne doit être perdu.
+
+- Événements couverts : révocation d'appareil ou d'invitation, suspension, clôture, purge d'une fiche,
+  changement de clés.
+- Il est stocké hors de la base, dans une autre zone. L'événement y est écrit **avant** d'être confirmé à
+  l'appelant. S'il est injoignable, le retrait s'applique tout de suite mais est annoncé « non confirmé ».
+- Les événements portent un numéro continu. Après restauration, si le journal est absent ou a un trou, le
+  service rouvre avec **tous les appareils suspendus** ; chacun est rétabli par la personne ou l'administrateur.
 
 Condition de livraison : une restauration réussie depuis un environnement vide, chronométrée, puis refaite
 deux fois par an.
@@ -173,12 +184,18 @@ Chaque écriture porte `mutation_id` (UUID créé par le client, gardé jusqu'à
 | `mutation_id` déjà appliqué, même contenu | Résultat d'origine, rien n'est réécrit. **C'est le cas « écriture réussie, réponse perdue »** |
 | `mutation_id` déjà vu, contenu différent | Refus : erreur du client |
 | `parent_revision` dépassée | Version gardée comme **branche** de la fiche, avec son parent et son appareil |
+| `parent_revision` inconnue (perdue par une restauration) | Même traitement : branche, jamais un remplacement |
+| Fiche purgée | Refus. Le client propose de la recréer comme **nouvelle** fiche, après confirmation |
+
+Une révision se désigne par le couple (époque, numéro) : la révision 9 d'avant une restauration n'est jamais
+confondue avec la 9 d'après.
 
 - La fiche garde sa révision courante ; les branches s'y ajoutent, 10 au plus. Au-delà, l'écriture est
   refusée et reste sur le poste, signalée.
 - La personne choisit ou fusionne. La résolution est une écriture ordinaire, qui nomme la révision courante
   **et** les branches qu'elle remplace. Si l'une a changé entre-temps, elle est refusée et rejouée.
-- Modification contre suppression : la modification gagne et la fiche revient, signalée comme conflit.
+- Modification contre suppression, fiche encore en corbeille : la modification gagne et la fiche revient,
+  signalée comme conflit. Après la purge, elle ne revient que par une confirmation.
 - Les `mutation_id` appliqués sont conservés 180 jours, comme les marqueurs de suppression.
 
 La révision est attribuée par le serveur, alors que le §4 la lie au chiffrement. Le client chiffre donc avec
@@ -194,11 +211,14 @@ La révision est attribuée par le serveur, alors que le §4 la lie au chiffreme
 
 - Les marqueurs sont conservés 180 jours. Un poste absent plus longtemps ne peut plus synchroniser par
   différences : il recharge tout, et ses fiches modifiées hors ligne deviennent des propositions à confirmer.
-  Une fiche supprimée ne revient donc jamais seule.
+  Une fiche **purgée** ne revient donc jamais sans l'accord de la personne.
 - Le serveur annonce une **époque**, changée à chaque restauration. Si elle change, le client compare tout au
-  lieu de signaler une attaque, et renvoie ce qui manque après accord de la personne. Un serveur compromis
-  pourrait en abuser pour masquer un retour en arrière : le changement d'époque est donc toujours affiché, et
-  le client ne remplace jamais de lui-même une révision plus récente qu'il détient.
+  lieu de signaler une attaque, et propose de renvoyer ce qui manque. C'est une chance de récupération, **pas
+  une garantie** : ce qu'aucun poste n'a gardé est perdu, dans la limite des cinq minutes admises.
+- Un appareil enregistré pendant les minutes perdues est inconnu du serveur : il garde sa copie locale,
+  s'enregistre à nouveau (invitation ou autre poste), puis propose ses modifications.
+- Un serveur compromis pourrait abuser de l'époque pour masquer un retour en arrière : son changement est toujours affiché, et le
+  client ne remplace jamais de lui-même une révision plus récente qu'il détient.
 
 ## 7. Client
 
@@ -283,5 +303,6 @@ Le périmètre et les responsabilités sont à écrire **avant** le développeme
 Tests d'abus exigés dès le premier lot : clé de séquestre remplacée par le serveur, fiche échangée ou
 rejouée, invitation utilisée deux fois, deux personnes au même nom, appareil révoqué, conflit entre deux
 postes hors ligne, écriture réussie dont la réponse se perd, résolution concurrente, poste absent plus de
-180 jours, appareil révoqué après restauration, personne suspendue, accès d'une organisation à une autre,
+180 jours, modification reçue après la purge, parent inconnu après restauration, appareil révoqué puis
+restauration, journal des retraits incomplet, personne suspendue, accès d'une organisation à une autre,
 récupération sans les deux approbateurs.
