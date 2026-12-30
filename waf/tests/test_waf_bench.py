@@ -203,6 +203,63 @@ def test_variante_non_canonique_passe_par_coraza(factice, chemin):
     assert factice() == [], f"{chemin} a atteint le backend sans inspection"
 
 
+# ── 3 bis. Coffres personnels : liste fermée d'adresses, corps chiffrés ─────
+
+FICHE = "/personal/api/v1/items/0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11"
+POSTE = "/personal/api/v1/devices/0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11"
+ADRESSES = [("PUT", FICHE), ("POST", "/personal/api/v1/enroll"), ("PUT", "/personal/api/v1/keys"),
+            ("POST", "/personal/api/v1/rekey"), ("POST", "/personal/api/v1/devices/invitation"),
+            ("DELETE", POSTE), ("GET", "/personal/api/v1/devices"),
+            ("GET", "/personal/api/v1/sync?since=12&epoch=0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11")]
+
+
+@pytest.mark.parametrize("nom", TEMOINS)
+@pytest.mark.parametrize("methode,chemin", ADRESSES)
+def test_personnel_transmis_intact(factice, methode, chemin, nom):
+    corps = None if methode in ("GET", "DELETE") else CHARGES[nom]
+    r = envoyer(methode, chemin, corps)
+    assert r.status == 200, (methode, chemin, r.status, r.body[:200])
+    assert factice() == [complet(methode, chemin, len(corps.encode()) if corps else 0)]
+
+
+@pytest.mark.parametrize("chemin", [
+    "//personal/api/v1/enroll", "/Personal/api/v1/enroll", "/personal/api/v1/enroll/", "/personal/api/v1/enroll;x",
+    "/personal/api/v1/%65nroll", "/personal/api/v1/enroll?x=1", "/personal/api/v1/autre", "/personal/api/v1/items/x",
+    "/personal/api/v1/items/../../../../admin/api/tokens", FICHE + "/../../enroll", FICHE.upper(), FICHE + "%00",
+    "/personal/api/v1/../../../admin/api/tokens", "/personal", "/personal/", "http://localhost/personal/api/v1/enroll",
+])
+def test_personnel_autre_ecriture_inspectee(factice, chemin):
+    r = envoyer("POST", chemin, CHARGES["sqli"])
+    assert r.status in (400, 403), (chemin, r.status)
+    assert factice() == [], f"{chemin} a atteint le backend sans inspection"
+
+
+def test_personnel_parametre_forge_inspecte(factice):
+    r = envoyer("GET", "/personal/api/v1/sync?since=%3Cscript%3Ealert(1)%3C/script%3E")
+    assert r.bloque_waf, r.status
+    assert factice() == []
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("methode,chemin,borne", [("PUT", FICHE, 1 << 20), ("POST", "/personal/api/v1/rekey", 8 << 20)])
+def test_personnel_bornes(factice, methode, chemin, borne, chunked):
+    r = envoyer(methode, chemin, b"x" * borne, chunked=chunked)
+    assert r.status == 200
+    assert factice(vider=True) == [complet(methode, chemin, borne)]
+    try:
+        r = envoyer(methode, chemin, b"x" * (borne + 1), chunked=chunked)
+        assert r.status == 413
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # Refus avant la fin de l'envoi : le backend, lui, dit ce qu'il a reçu.
+    assert all(e["body_len"] <= borne and e["etat"] != "complet" for e in factice()), factice()
+
+
+@pytest.mark.parametrize("methode", ["PATCH", "OPTIONS", "HEAD"])
+def test_personnel_autres_methodes_405(factice, methode):
+    assert envoyer(methode, "/personal/api/v1/enroll").status == 405
+    assert factice() == []
+
+
 # ── 4. Borne de 65 536 octets, aux frontières exactes ───────────────────────
 
 
@@ -367,10 +424,10 @@ def test_structure_de_la_configuration_chargee():
     premiers = [h["handler"] for h in routes[0]["handle"]]
     assert premiers[0] == "rate_limit", premiers
     branches_mcp = [r for r in routes if "orig_uri" in json.dumps(r.get("match", []))]
-    assert len(branches_mcp) == 1, "aiguillage /mcp introuvable ou dupliqué"
+    assert len(branches_mcp) == 2, "aiguillage /mcp ou /personal introuvable ou dupliqué"
     assert routes.index(branches_mcp[0]) > 0
-    assert "waf" not in {h["handler"] for h in _handlers(branches_mcp[0])}
-    autres = [r for r in routes if r is not branches_mcp[0]]
+    assert "waf" not in {h["handler"] for h in _handlers(branches_mcp)}
+    autres = [r for r in routes if r not in branches_mcp]
     assert "waf" in {h["handler"] for h in _handlers(autres)}, "Coraza absent ailleurs"
 
 

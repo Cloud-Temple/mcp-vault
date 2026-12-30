@@ -46,7 +46,7 @@ function makeWorld() {
         return dialog;
     };
     const get = (id) => { if (!elements.has(id)) elements.set(id, make(id)); return elements.get(id); };
-    const pages = ['dashboard', 'vaults', 'pki', 'tokens', 'policies', 'activity'].map(p => get(`page-${p}`));
+    const pages = ['dashboard', 'vaults', 'pki', 'tokens', 'policies', 'people', 'activity'].map(p => get(`page-${p}`));
     const storage = { writes: [], setItem(...a) { this.writes.push(a); }, getItem: () => null, removeItem() {} };
     const world = {
         console, URLSearchParams, AbortController, DOMException, TextEncoder, setTimeout: () => 0, clearTimeout() {},
@@ -459,6 +459,38 @@ process.exitCode = 1;
         assert.ok(affiche({}).includes('premier domaine') && affiche({ pki_rules: [] }).includes('aucune signature'));
         const detail = affiche({ pki_rules: [{ domain: '<img src=x>', usages: ['peer'] }] });
         assert.ok(detail.includes('&lt;img') && !detail.includes('<img') && detail.includes('peer'), detail);
+    }
+
+    /* 12. Coffres personnels : noms hostiles échappés, lien lisible par le client, cérémonie vérifiée. */
+    {
+        const w = start();
+        const ORG = '11111111-1111-4111-8111-111111111111';
+        w.world.navigate('people');
+        await w.answer('/personal/orgs', { status: 'ok', orgs: [{ org_id: ORG, name: '<img src=x>', people: 1, escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'XOJ7-6GNZ-TOE5-NLPE-K7CL' }] });
+        await w.answer('/personal/people', { status: 'ok', people: [{ org_id: ORG, principal_id: 'p1', display_name: '"><script>x</script>', email: '', status: 'active', enrolled: false, devices: 0 }] });
+        const shown = w.get('page-people').innerHTML;
+        assert.ok(shown.includes('XOJ7-6GNZ') && shown.includes('Coffre non créé'), shown);
+        assert.ok(!shown.includes('<img') && !shown.includes('<script'), shown);
+
+        // Une fiche demandée puis quittée ne repeuple pas la liste.
+        w.world.selectPerson('p1').catch(() => {});
+        w.world.navigate('policies');
+        await w.answer('/personal/people/p1', { status: 'ok', person: { display_name: 'TARDIVE', status: 'active' }, devices: [], recoveries: [], events: [] });
+        assert.ok(!w.get('page-people').innerHTML.includes('TARDIVE'));
+
+        const link = new URL(w.world.invitationLink('https://vault.exemple.test:8443', { code: 'ABCDE-F', escrow_fingerprint: 'XOJ7-6GNZ-TOE5-NLPE-K7CL' }));
+        assert.deepStrictEqual([link.protocol, link.host, ...['serveur', 'code', 'sequestre'].map(k => link.searchParams.get(k))],
+            ['mcpvault:', 'rejoindre', 'https://vault.exemple.test:8443', 'ABCDE-F', 'XOJ7-6GNZ-TOE5-NLPE-K7CL']);
+        for (const bad of ['', '{}', 'null', '[]', '1-ABCDEF', '{"escrow_public":"x","fingerprint":"y","threshold":"3","shares":5}']) {
+            assert.strictEqual(typeof w.world.readCeremony(bad), 'string', bad);
+        }
+        assert.strictEqual(w.world.readCeremony('{"escrow_public":"x","fingerprint":"y","threshold":3,"shares":5}').threshold, 3);
+
+        // Fonction désactivée : l'écran le dit, ce n'est pas une liste vide.
+        w.world.navigate('people');
+        await w.answer('/personal/orgs', { status: 'error', error_type: 'not_found' }, 404);
+        await w.answer('/personal/people', { status: 'error', error_type: 'not_found' }, 404);
+        assert.ok(w.get('page-people').innerHTML.includes('ne sont pas activés'));
     }
 
     process.exitCode = 0;

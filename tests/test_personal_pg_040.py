@@ -573,6 +573,8 @@ async def test_parcours_administrateur_complet(banc, administration):
     person = (await alice("POST", ADMIN + "people", {"org_id": org.json["org_id"], "display_name": "Dominique"})).json["principal_id"]
     invitation = (await alice("POST", f"{ADMIN}people/{person}/invitation")).json
     assert invitation["escrow_public"] == escrow
+    assert invitation["escrow_fingerprint"] == org.json["escrow_fingerprint"] == codes.fingerprint(escrow)
+    assert (await alice("GET", ADMIN + "orgs")).json["orgs"][0]["escrow_fingerprint"] == codes.fingerprint(escrow)
     device = await Device(banc.app).ready(invitation["code"])
     await device.put(str(uuid.uuid4()), write())
 
@@ -614,3 +616,14 @@ def test_chaque_route_admin_est_auditee():
     for method, pattern, tool in api.ADMIN_ROUTES:
         path = ADMIN + pattern.replace(api._UUID, str(uuid.uuid4()))
         assert route({"method": method, "path": path}) == (tool, "")
+
+
+@pytest.mark.asyncio
+async def test_un_inconnu_n_occupe_pas_la_memoire_du_changement_de_cle(banc):
+    async def receive():
+        raise AssertionError("corps lu avant d'avoir vérifié le jeton")
+    scope = {"type": "http", "method": "POST", "path": api.PREFIX + "rekey", "query_string": b"",
+             "headers": [(b"authorization", b"Bearer " + b"x" * 43)]}
+    with pytest.raises(Refused) as refusal:
+        await api._device_route(scope, receive)
+    assert refusal.value.status == 401

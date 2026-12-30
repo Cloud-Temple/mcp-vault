@@ -100,6 +100,33 @@
 		}
 	}
 
+	# ── Coffres personnels (v0.40.0) : hors Coraza ────────────────
+	# Même raison que /mcp : les corps sont des contenus chiffrés en base64, sur
+	# lesquels le CRS refuserait au hasard, et qu'il ne peut de toute façon pas
+	# lire. LISTE FERMÉE des adresses de l'API des postes, sur la cible brute ;
+	# toute autre écriture (`//personal`, `%2e`, autre route) passe par Coraza.
+	# Bornes identiques à celles du serveur, qui les applique aussi en lisant.
+	@personal expression `{http.request.orig_uri}.matches("^/personal/api/v1/(?:enroll|keys|rekey|devices|devices/invitation|(?:items|devices)/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|sync\\?[a-z0-9=&-]{1,200})$")`
+	handle @personal {
+		@personal_methods method GET POST PUT DELETE
+		handle @personal_methods {
+			@rekey path /personal/api/v1/rekey
+			request_body @rekey {
+				max_size 8MiB
+			}
+			@not_rekey not path /personal/api/v1/rekey
+			request_body @not_rekey {
+				max_size 1MiB
+			}
+			reverse_proxy mcp-vault:8030 {
+				import mcp_vault_backend_options
+			}
+		}
+		handle {
+			respond 405
+		}
+	}
+
 	# ── Toutes les autres surfaces : WAF Coraza avec OWASP CRS ────
 	handle {
 		coraza_waf {

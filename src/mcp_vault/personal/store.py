@@ -11,6 +11,7 @@ import uuid
 
 from ..config import get_settings
 from ..storage.postgres import MetadataUnavailable, connection, validate_durability
+from . import codes
 
 SCHEMA_VERSION = 1
 MAX_ITEMS = 20_000
@@ -115,7 +116,7 @@ def create_org(actor, name, escrow_public, threshold, shares):
         if not row:
             raise Refused(409, "org_exists", "Une organisation porte déjà ce nom")
         event(conn, "org_created", actor, org_id=org_id, name=name)
-        return {"org_id": org_id, "name": name}
+        return {"org_id": org_id, "name": name, "escrow_fingerprint": codes.fingerprint(escrow_public)}
     return transaction(run)
 
 
@@ -125,7 +126,7 @@ def list_orgs():
             "SELECT o.org_id::text,o.name,o.escrow_public,o.escrow_threshold,o.escrow_shares,"
             " (SELECT count(*) FROM vault_personal.principals p WHERE p.instance_id=o.instance_id AND p.org_id=o.org_id) AS people"
             " FROM vault_personal.orgs o WHERE o.instance_id=%s ORDER BY o.name", (_instance(),)).fetchall()
-        return {"orgs": rows}
+        return {"orgs": [{**r, "escrow_fingerprint": codes.fingerprint(r["escrow_public"])} for r in rows]}
     return transaction(run, durable=False)
 
 
@@ -169,7 +170,6 @@ def list_principals(org_id=None):
 
 
 def _invite(conn, principal_id, created_by, seconds):
-    from . import codes
     code = codes.new_code()
     invitation_id = str(uuid.uuid4())
     row = conn.execute(
@@ -189,7 +189,8 @@ def invite(actor, principal_id):
               invitation_id=result["invitation_id"])
         org = conn.execute("SELECT name,escrow_public FROM vault_personal.orgs WHERE instance_id=%s AND org_id=%s",
                            (_instance(), person["org_id"])).fetchone()
-        return {**result, "org": org["name"], "escrow_public": org["escrow_public"]}
+        return {**result, "org": org["name"], "escrow_public": org["escrow_public"],
+                "escrow_fingerprint": codes.fingerprint(org["escrow_public"])}
     return transaction(run)
 
 
@@ -348,6 +349,10 @@ def for_device(token_hash, operation, *, durable=True, lock=True):
             raise Refused(401, "device_unknown", "Appareil inconnu ou révoqué")
         return operation(conn, meta, device, person)
     return transaction(run, durable=durable)
+
+
+def check_device(token_hash):
+    for_device(token_hash, lambda *_: None, durable=False, lock=False)
 
 
 def touch(token_hash):

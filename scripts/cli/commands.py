@@ -11,11 +11,15 @@ Usage :
 """
 
 import asyncio
+import json
+
 import click
+from rich.markup import escape
+from rich.table import Table
 from . import BASE_URL, TOKEN
 from .client import MCPClient
 from .display import (
-    console, show_error, show_json,
+    console, show_error, show_json, show_success, show_warning,
     show_health_result, show_about_result, show_whoami_result,
     show_vault_result, show_secret_result,
     show_types_result, show_password_result,
@@ -1733,6 +1737,133 @@ def vault_metadata_batch_cmd(ctx,vault_ids,limit,cursor):
         if result.get("status")!="ok":
             raise click.ClickException("Lecture non confirmée")
     asyncio.run(run())
+
+
+# ── Coffres personnels ───────────────────────────────────────────────────────
+
+@cli.group("person")
+def person_group():
+    """Coffres personnels : organisations, personnes, invitations (admin).
+
+    \b
+    Passe par l'API d'administration : ces actions ne sont pas des outils MCP, aucun
+    agent n'y a accès. La récupération d'un coffre se fait dans la console.
+    """
+
+
+def _person_call(ctx, method, path, body=None):
+    import httpx
+    try:
+        reply = httpx.request(method, f"{ctx.obj['url']}/admin/api/personal/{path}", json=body, timeout=30,
+                              headers={"Authorization": f"Bearer {ctx.obj['token']}"})
+        result = reply.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        result = {"status": "error", "message": str(exc)}
+    if result.get("status") != "ok":
+        show_error(result.get("message") or "Réponse inattendue du serveur")
+        raise SystemExit(1)
+    return result
+
+
+def _person_table(title, columns, rows):
+    table = Table(title=title)
+    for column in columns:
+        table.add_column(column)
+    for row in rows:
+        # Noms choisis par des personnes : jamais interprétés comme du balisage.
+        table.add_row(*(escape(str(value if value is not None else "—")) for value in row))
+    console.print(table)
+
+
+@person_group.command("orgs")
+@click.pass_context
+def person_orgs_cmd(ctx):
+    """Organisations et empreinte de leur clé de récupération."""
+    _person_table("Organisations", ("Identifiant", "Nom", "Personnes", "Porteurs", "Empreinte"),
+                  [(o["org_id"], o["name"], o["people"], f"{o['escrow_threshold']} sur {o['escrow_shares']}", o["escrow_fingerprint"])
+                   for o in _person_call(ctx, "GET", "orgs")["orgs"]])
+
+
+@person_group.command("org-create")
+@click.argument("name")
+@click.option("--ceremony", required=True, type=click.File("r", encoding="utf-8"), help="cle-publique.json produit par mcp-vault-sequestre")
+@click.pass_context
+def person_org_create_cmd(ctx, name, ceremony):
+    """Crée une organisation avec sa clé publique de récupération."""
+    try:
+        key = json.load(ceremony)
+        body = {"name": name, "escrow_public": key["escrow_public"], "threshold": key["threshold"], "shares": key["shares"]}
+        expected = key["fingerprint"]
+    except (ValueError, KeyError, TypeError):
+        raise click.ClickException("Ce n'est pas le fichier cle-publique.json de la cérémonie")
+    result = _person_call(ctx, "POST", "orgs", body)
+    if result["escrow_fingerprint"] != expected:
+        raise click.ClickException(f"Le serveur annonce l'empreinte {result['escrow_fingerprint']} au lieu de {expected} : n'invitez personne")
+    show_success(f"Organisation {result['org_id']} créée, clé de récupération {expected}")
+
+
+@person_group.command("list")
+@click.pass_context
+def person_list_cmd(ctx):
+    """Personnes, état et nombre de postes."""
+    _person_table("Personnes", ("Identifiant", "Nom", "Courriel", "État", "Postes", "Vu le"),
+                  [(p["principal_id"], p["display_name"], p["email"], p["status"], p["devices"], p["last_seen_at"])
+                   for p in _person_call(ctx, "GET", "people")["people"]])
+
+
+@person_group.command("add")
+@click.argument("org_id")
+@click.argument("name")
+@click.option("--email", default="")
+@click.pass_context
+def person_add_cmd(ctx, org_id, name, email):
+    """Ajoute une personne ; l'inviter ensuite avec `person invite`."""
+    result = _person_call(ctx, "POST", "people", {"org_id": org_id, "display_name": name, "email": email})
+    show_success(f"Personne {result['principal_id']} ajoutée")
+
+
+@person_group.command("invite")
+@click.argument("principal_id")
+@click.pass_context
+def person_invite_cmd(ctx, principal_id):
+    """Crée un lien d'invitation, valable 24 heures et une seule fois."""
+    from urllib.parse import urlencode
+    result = _person_call(ctx, "POST", f"people/{_person_id(principal_id)}/invitation")
+    # `echo` et non rich : le lien doit rester copiable d'un seul tenant.
+    click.echo("mcpvault://rejoindre?" + urlencode({
+        "serveur": ctx.obj["url"], "code": result["code"], "sequestre": result["escrow_fingerprint"]}))
+    click.echo(f"Expire le {result['expires_at']}. Empreinte de récupération à vérifier : {result['escrow_fingerprint']}", err=True)
+
+
+def _person_id(value):
+    """Un identifiant et rien d'autre : il entre dans l'adresse appelée."""
+    import uuid
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        raise click.BadParameter("identifiant de personne attendu (voir `person list`)")
+
+
+def _person_action(name, help_text, question=None):
+    @person_group.command(name, help=help_text)
+    @click.argument("principal_id")
+    @click.option("--yes", "-y", is_flag=True, help="Ne pas demander de confirmation")
+    @click.pass_context
+    def command(ctx, principal_id, yes):
+        path = f"people/{_person_id(principal_id)}/{name}"
+        if question and not yes:
+            click.confirm(question, abort=True)
+        result = _person_call(ctx, "POST", path)
+        show_success(f"État : {result['person_status']}")
+        if not result["confirmed"]:
+            show_warning("Copie de sécurité hors de la base en attente : vérifier l'état d'OpenBao")
+
+
+_person_action("suspend", "Coupe tous les postes d'une personne. Son coffre est effacé 90 jours plus tard, sauf rétablissement ou gel.",
+               "Retirer immédiatement tous les postes de cette personne ?")
+_person_action("resume", "Rétablit une personne suspendue. Ses postes restent retirés : l'inviter de nouveau.")
+_person_action("close", "Efface définitivement le coffre d'une personne suspendue depuis 90 jours.",
+               "Effacer définitivement ce coffre, sans récupération possible ?")
 
 
 @cli.group("metadata")

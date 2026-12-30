@@ -139,6 +139,8 @@ async def _device_route(scope, receive):
         return await run_blocking(store.put_bundle, who, v.integer(body["expected_version"], "expected_version", 0, 2**31 - 1),
                                   v.bundle(body["bundle"]), None if record is None else v.key_record(record))
     if (method, route) == ("POST", "rekey"):
+        # Jusqu'à 8 Mio : un inconnu est refusé avant d'occuper cette mémoire.
+        await run_blocking(store.check_device, who)
         body = v.exact(await read_json(scope, receive, MAX_REKEY_BODY), ("expected_generation", "key_record", "wrapped"))
         if not isinstance(body["wrapped"], dict):
             v.invalid("wrapped : objet attendu")

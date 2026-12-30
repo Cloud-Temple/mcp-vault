@@ -195,3 +195,11 @@ fn sequestre_reconstitue_par_n_importe_quels_porteurs() {
     assert!(shares::combine(&[parts[0].clone(), parts[1].clone(), foreign[2].clone()], &p.escrow).is_err());
     assert!(shares::split(&p.escrow_private, 1, 5).is_err(), "un seul porteur ne doit jamais suffire");
 }
+
+/// Même vecteur que `tests/test_personal_unit_040.py` : la console et le poste doivent montrer la
+/// même empreinte, sinon la comparaison demandée à la personne ne prouve rien.
+#[test]
+fn empreinte_identique_a_celle_du_serveur() {
+    let public: [u8; 32] = decode("EnV1NZtmuZ+tRo3Z1MmIo1fh3BlNv/WrukDyDmypXig=").unwrap().try_into().unwrap();
+    assert_eq!(fingerprint(&public), "XOJ7-6GNZ-TOE5-NLPE-K7CL");
+}
