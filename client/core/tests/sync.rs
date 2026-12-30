@@ -426,12 +426,15 @@ fn deux_postes_tranchent_le_meme_conflit() {
     a.clean();
     for (post, choice) in [(&a, "choix de A"), (&b, "choix de B")] {
         let seen: Vec<Uuid> = post.branches(id).unwrap().iter().map(|v| v.tag).collect();
+        assert_eq!(post.status().unwrap().conflicts, 1);
         post.resolve(id, login("Banque", choice), false, &seen).unwrap();
+        assert_eq!(post.status().unwrap().conflicts, 0, "le choix vaut avant d'être envoyé");
     }
     a.clean();
     b.clean();
     a.clean();
     for post in [&a, &b] {
+        assert_eq!(post.status().unwrap().conflicts, 1, "deux choix différents redeviennent un conflit");
         assert_eq!(versions(post, id), ["choix de A", "choix de B"], "aucun des deux choix n'est perdu");
     }
 }

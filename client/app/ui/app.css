@@ -90,6 +90,7 @@ select.input { cursor: default; }
 .gate-box { width: min(430px, 100%); }
 .gate-box h2 { font-size: 23px; font-weight: 660; letter-spacing: -.01em; }
 .gate-box > p { margin: 8px 0 26px; color: var(--soft); }
+.key + p { margin: 12px 0 18px; }
 .key { padding: 18px; border: 1px dashed var(--accent); border-radius: var(--radius); background: var(--accent-soft); font-size: 15.5px; line-height: 1.8; word-break: break-word; text-align: center; user-select: text; cursor: text; }
 .unlock { height: 100%; display: grid; place-items: center; padding: 24px;
   background: radial-gradient(700px 460px at 50% -8%, #0b6b5b 0%, transparent 70%), linear-gradient(170deg, var(--nav-1), var(--nav-2)); }
@@ -148,7 +149,7 @@ select.input { cursor: default; }
 .row { position: absolute; left: 8px; right: 8px; height: 58px; display: flex; align-items: center; gap: 12px; padding: 0 10px; border-radius: 11px; }
 .row:hover { background: var(--hover); }
 .row[aria-selected=true] { background: var(--pick); }
-.row > div { flex: 1; min-width: 0; }
+.row > div:not(.tile) { flex: 1; min-width: 0; }
 .row b, .row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row b { font-weight: 560; line-height: 1.35; }
 .row small { color: var(--soft); font-size: 12.5px; }
@@ -175,7 +176,7 @@ select.input { cursor: default; }
 .tools { display: flex; justify-content: flex-end; gap: 4px; min-height: 36px; }
 .tools .btn { min-height: 34px; }
 .head { display: flex; align-items: center; gap: 18px; margin: 8px 0 24px; }
-.head > div { min-width: 0; }
+.head > div:not(.tile) { min-width: 0; }
 .head h1 { font-size: 25px; font-weight: 680; letter-spacing: -.018em; line-height: 1.2; overflow-wrap: anywhere; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .tag { padding: 2px 10px; border-radius: 20px; background: var(--hover); color: var(--soft); font-size: 12px; font-weight: 550; }
@@ -218,6 +219,7 @@ select.input { cursor: default; }
 .title-input:focus { border-color: var(--accent); }
 .gen { margin-top: 10px; padding: 14px; border-radius: 12px; background: var(--hover); }
 .gen output { display: block; min-height: 52px; padding: 13px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); overflow-wrap: anywhere; font-size: 16px; user-select: text; }
+.gen > .opts:last-child { margin-bottom: 0; }
 .gen .opts { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; margin: 14px 0; }
 .gen input[type=range] { flex: 1; min-width: 150px; accent-color: var(--accent); }
 .seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--line); }
@@ -234,7 +236,7 @@ select.input { cursor: default; }
 .pick { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 14px 10px 18px; }
 .pick + .pick, .pick + .group, .group + .group { border-top: 1px solid var(--line); }
 .pick:hover { background: var(--hover); }
-.pick > div { flex: 1; min-width: 0; }
+.pick > div:not(.tile) { flex: 1; min-width: 0; }
 .pick b { display: block; font-weight: 560; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick > svg:last-child { color: var(--faint); }
 .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 14px; }

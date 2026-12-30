@@ -1,5 +1,5 @@
 // Démarrage, ouverture du coffre, cadre et liste.
-import { $, button, h, icon, iconButton, toast } from "./dom.js";
+import { $, button, confirmDialog, h, icon, iconButton, toast } from "./dom.js";
 import { KINDS, S, attempt, copy, invoke, when, whenLocked } from "./state.js";
 import { chooseKind, renderItem, tile } from "./item.js";
 import * as pages from "./pages.js";
@@ -20,7 +20,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme
 function gate(...content) {
   const point = (name, title, text) => h("li", h("span", icon(name)), h("span", h("b", title), h("br"), text));
   app.replaceChildren(h("div.gate",
-    h("section.gate-side", h("h1", "Vos mots de passe, à vous seul."), h("p", "Un coffre chiffré sur vos postes, synchronisé par MCP Vault."),
+    h("section.gate-side", h("h1", "Vos mots de passe, chiffrés sur votre poste."), h("p", "Un coffre personnel, le même sur tous vos postes."),
       h("ul", point("lock", "Chiffré avant l'envoi", "Le serveur garde vos fiches sans pouvoir les lire."), point("device", "Disponible hors ligne", "Le coffre s'ouvre sans réseau et se met à jour ensuite."), point("shield", "Récupération encadrée", "En cas de départ, plusieurs porteurs réunis peuvent l'ouvrir. Vous en êtes averti.")),
       h("footer", "Cloud Temple")),
     h("main.gate-main", h("div.gate-box", content))));
@@ -77,7 +77,7 @@ function create(found) {
   const [notice, check] = escrowNotice(found);
   let timer;
   master.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(async () => (meter.dataset.score = master.value ? await invoke("master_strength", { password: master.value }).catch(() => 0) : ""), 120); });
-  gate(step(`Bonjour ${found.account.display_name}`, "Choisissez votre mot de passe maître. Lui seul ouvre votre coffre : personne ne peut vous le rendre.",
+  gate(step(`Bonjour ${found.account.display_name}`, "Choisissez votre mot de passe maître. Retenez-le : ni l'administrateur ni le serveur ne peuvent vous le redonner.",
     [notice, h("label.field", h("span", "Mot de passe maître, douze caractères au moins"), first, meter), h("label.field", h("span", "Encore une fois"), second)], "Créer mon coffre", async () => {
       check();
       if (master.value !== again.value) throw { message: "Les deux saisies diffèrent" };
@@ -189,7 +189,8 @@ function list() {
   rows.items = items;
   rows.draw = draw;
   const node = h("section.list", h("header", h("div.search", icon("search"), search), S.view !== "trash" && h("button.btn.main", { type: "button", title: "Nouvelle fiche", "aria-label": "Nouvelle fiche", onclick: chooseKind }, icon("plus"))), rows);
-  requestAnimationFrame(draw);
+  draw();
+  requestAnimationFrame(paint);
   return node;
 }
 
@@ -239,14 +240,23 @@ async function render() {
   }
 }
 
-export async function go(view, tag = null) {
+/** Une saisie en cours n'est jamais abandonnée sans accord. */
+export async function leave(action) {
+  if (!S.editing || !S.dirty) return action();
+  confirmDialog("Abandonner la modification ?", "Ce que vous venez de saisir n'est pas enregistré.", "Abandonner", async () => { S.dirty = false; await action(); }, "bad");
+}
+
+export const go = (view, tag = null) => leave(() => open(view, tag));
+export const select = (id) => leave(() => show(id));
+
+async function open(view, tag) {
   S.editing = false;
   Object.assign(S, { view, tag, selected: null });
   await load();
   await render();
 }
 
-export async function select(id) {
+async function show(id) {
   S.editing = false;
   S.selected = id;
   const rows = $(".rows");
@@ -294,6 +304,7 @@ export async function boot() {
   const service = S.app?.service;
   S.app = { ...(await invoke("state")), service };
   applyTheme();
+  S.editing = S.dirty = false;
   $("#layer").replaceChildren();
   if (S.app.stage === "welcome") return welcome();
   if (S.app.stage === "locked") {
@@ -332,7 +343,7 @@ addEventListener("keydown", (e) => {
   const command = e.metaKey || e.ctrlKey;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
   if (command && e.key === "f") { e.preventDefault(); if (PAGES[S.view]) go("all").then(() => $(".search input").focus()); else $(".search input").focus(); }
-  else if (command && e.key === "n" && !S.editing) { e.preventDefault(); chooseKind(); }
+  else if (command && e.key === "n" && !S.editing && S.view !== "trash" && $(".rows")) { e.preventDefault(); chooseKind(); }
   else if (command && e.key === "l") { e.preventDefault(); lock(); }
   else if (command && e.key === ",") { e.preventDefault(); go("settings"); }
   else if (command && e.key === "c" && S.selected && !typing && !String(getSelection())) { e.preventDefault(); copy("copy", { id: S.selected, name: "password" }); }

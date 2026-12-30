@@ -331,7 +331,8 @@ impl Open {
             subtitle: item.subtitle(),
             host: item.host(),
             search: item.search_text(),
-            conflict: row(db, id)?.is_some_and(|r| !r.branches.is_empty()),
+            // Un choix fait hors ligne vaut tout de suite pour la personne, même s'il part plus tard.
+            conflict: row(db, id)?.is_some_and(|r| r.branches.iter().any(|b| !waiting.iter().any(|p| p.resolves.contains(&b.mutation_id)))),
             pending: waiting.iter().any(|p| p.done_seq.is_none()),
             error: waiting.iter().find_map(|p| p.error.clone()),
             kind: item.kind,

@@ -1,7 +1,7 @@
 // Une fiche : lecture, modification, conflit.
 import { $, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
 import { KINDS, LABELS, S, TEMPLATES, attempt, copy, invoke, labelOf, when } from "./state.js";
-import { refresh, renderDetail, select } from "./app.js";
+import { leave, refresh, renderDetail, select } from "./app.js";
 
 export function tile(item, big = false) {
   const text = item.title || "?";
@@ -74,7 +74,7 @@ function totpLine(id, field, index) {
 function plainLine(id, field, index) {
   const isUrl = field.kind === "url";
   return h("div.line", h("div", h("span.label", labelOf(field)), h("div.value.selectable", field.value)),
-    isUrl && iconButton("next", "Ouvrir le site", () => attempt(() => invoke("open_url", { id, index }))),
+    isUrl && iconButton("open", "Ouvrir le site", () => attempt(() => invoke("open_url", { id, index }))),
     iconButton("copy", "Copier " + labelOf(field), () => copy("copy", { id, index })));
 }
 
@@ -133,7 +133,8 @@ async function conflict(id) {
       v.differs.length > 0 && h("p.small", "Diffère : " + v.differs.map((n) => LABELS[n] || n).join(", ")),
       v.item && button("Garder celle-ci", async () => {
         await attempt(() => invoke("resolve", { id, tag: v.tag, seen }), "Version gardée");
-        await refresh(true);
+        await refresh();
+        invoke("sync").then(() => refresh()).catch(() => {});
       }))))));
 }
 
@@ -153,7 +154,9 @@ function copyToService(id, item) {
 
 // ── Modification ─────────────────────────────────────────────────────────────
 
-export function chooseKind() {
+export const chooseKind = () => leave(pickKind);
+
+function pickKind() {
   const close = dialog("Nouvelle fiche", null, h("div.menu", Object.entries(KINDS).map(([kind, k]) =>
     h("button", { type: "button", onclick: () => { close(); create(kind); } }, h("span.tile.t1", icon(k.icon)), h("span", h("b", k.one), h("span.soft.small", k.hint))))), [["Annuler"]]);
 }
@@ -171,6 +174,7 @@ async function edit(id) {
 
 function form(item, save) {
   S.editing = true;
+  S.dirty = false;
   const fresh = !item.title;
   const title = h("input.title-input", { value: item.title, placeholder: "Titre", "aria-label": "Titre", maxlength: 200 });
   const lines = h("div.card");
@@ -189,10 +193,10 @@ function form(item, save) {
       ? h("div.with", input, iconButton("eye", "Afficher", () => (input.type = input.type === "password" ? "text" : "password")))
       : input);
     if (field.name === "password") {
-      const open = h("button.link.small", { type: "button", onclick: () => { open.hidden = true; box.append(generator((text) => { input.value = text; input.type = "text"; })); } }, "Générer un mot de passe");
+      const open = h("button.link.small", { type: "button", onclick: () => { open.hidden = true; box.append(generator((text) => { input.value = text; input.type = "text"; S.dirty = true; })); } }, "Générer un mot de passe");
       box.append(open);
     }
-    const line = h("div.edit-line", h("div", label, box), h("div.side", iconButton("close", "Retirer " + labelOf(field), () => { rows.splice(rows.indexOf(row), 1); line.remove(); })));
+    const line = h("div.edit-line", h("div", label, box), h("div.side", iconButton("close", "Retirer " + labelOf(field), () => { rows.splice(rows.indexOf(row), 1); line.remove(); S.dirty = true; })));
     row.line = line;
     rows.push(row);
     lines.insertBefore(line, foot);
@@ -204,20 +208,20 @@ function form(item, save) {
   lines.append(foot);
   item.fields.forEach((f) => add(f));
 
-  const done = async () => { S.editing = false; };
   const submit = async () => {
     if (!title.value.trim()) { title.focus(); return toast("Donnez un titre à cette fiche", true); }
     const next = { ...item, title: title.value.trim(), notes: notes.value, tags: [...new Set(tags.value.split(",").map((t) => t.trim()).filter(Boolean))],
       fields: rows.map(({ field, input, label }) => ({ ...field, value: input.value, label: field.name ? field.label : label.value.trim() })).filter((f) => f.value !== "") };
     const id = await attempt(() => save(next), "Fiche enregistrée");
     if (id === undefined) return;
-    await done();
+    S.editing = S.dirty = false;
     await refresh();
     await select(id);
     invoke("sync").then(() => refresh()).catch(() => {});
   };
-  const cancel = async () => { await done(); renderDetail(); };
-  const page = h("form.page", { onsubmit: (e) => { e.preventDefault(); submit(); }, onkeydown: (e) => {
+  const cancel = () => leave(() => { S.editing = false; renderDetail(); });
+  const touch = () => (S.dirty = true);
+  const page = h("form.page", { oninput: touch, onsubmit: (e) => { e.preventDefault(); submit(); }, onkeydown: (e) => {
     if (e.key === "Escape") cancel();
     if (e.key === "s" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); }
   } },
@@ -259,5 +263,5 @@ export function generator(use) {
   range.addEventListener("input", () => { recipe.length = Number(range.value); run(); });
   mode(false);
   return h("div.gen", output, meter, h("div.opts", seg, range, size), h("div.opts", option("digits", "Chiffres"), symbols),
-    use ? button("Utiliser", () => use(current), "main") : button("Copier", () => copy("copy_text", { text: current }), "main", "copy"), " ", button("Autre", run, "", "sync"));
+    h("div.opts", use ? button("Utiliser", () => use(current), "main") : button("Copier", () => copy("copy_text", { text: current }), "main", "copy"), button("Autre", run, "", "sync")));
 }
