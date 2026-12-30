@@ -164,7 +164,8 @@ function realEsc(s) {
 
 let fakeDoc = new FakeDocument();
 global.document = fakeDoc;
-global.esc = realEsc;
+// Le VRAI socle de la console (échappement, actions, fragments), pas une copie.
+Object.assign(global, require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static', 'js', 'config.js')), require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static', 'js', 'ui.js')));
 global.fmtDate = () => 'DATE_TEST';
 // Node ≥21 expose déjà un `navigator` global en lecture seule (getter) : on doit
 // redéfinir la propriété (assignation directe lève TypeError) pour injecter notre faux.
@@ -244,6 +245,11 @@ const SENSITIVE_CASES = [
     ['number', 'identity', false],           // ex: un futur champ "number" non lié à une carte
     ['phone', 'identity', false],
     ['address', 'identity', false],
+    // Type libre : fermé par défaut, sauf métadonnées du serveur (v0.31.0)
+    ['valeur', 'custom', true],
+    ['content', 'custom', true],
+    ['_tags', 'custom', false],
+    ['_type', 'custom', false],
 ];
 
 for (const [name, type, expected] of SENSITIVE_CASES) {

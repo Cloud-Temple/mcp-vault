@@ -1067,7 +1067,8 @@ async def _api_audit(send, scope):
     original_send = send
     async def no_store(message):
         if message.get("type") == "http.response.start":
-            message = {**message, "headers": [*message.get("headers", []), (b"cache-control", b"no-store")]}
+            headers = [h for h in message.get("headers", []) if h[0] != b"cache-control"]
+            message = {**message, "headers": [*headers, (b"cache-control", b"no-store")]}
         await original_send(message)
     send = no_store
     if getattr(get_settings(), "metadata_backend", "s3") == "postgres":
@@ -1680,9 +1681,8 @@ async def _json_response(send, status, data):
     """
     Envoie une réponse JSON.
 
-    SÉCURITÉ : CORS restreint — le header Access-Control-Allow-Origin
-    est défini uniquement pour les requêtes same-origin depuis /admin.
-    Les requêtes cross-origin depuis des domaines tiers sont bloquées.
+    SÉCURITÉ : aucun Access-Control-Allow-Origin, donc aucune lecture depuis une
+    autre origine ; `no-store`, car une réponse peut contenir un secret ou un jeton.
     """
     if isinstance(data,dict) and data.get("error_type") in {"storage_unavailable", "outcome_unknown", "metadata_incomplete", "backend_unavailable"}:
         status = 503
@@ -1693,6 +1693,7 @@ async def _json_response(send, status, data):
         "headers": [
             (b"content-type", b"application/json"),
             (b"content-length", str(len(body)).encode()),
+            (b"cache-control", b"no-store"),
         ],
     })
     await send({"type": "http.response.body", "body": body})

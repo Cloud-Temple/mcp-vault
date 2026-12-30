@@ -2825,12 +2825,15 @@ Le Caddyfile injecte les headers de sécurité suivants sur toutes les réponses
 | `X-Frame-Options`               | `DENY`                                                                        | Empêche l'intégration en iframe (clickjacking)|
 | `Referrer-Policy`               | `strict-origin-when-cross-origin`                                             | Limite les informations envoyées au referer   |
 | `X-XSS-Protection`              | `1; mode=block`                                                               | Active le filtre XSS du navigateur (legacy)   |
-| `Content-Security-Policy`       | `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;` | Restreint les sources de contenu |
+| `Content-Security-Policy`       | `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` | Restreint les sources de contenu |
 | `-Server`                       | *(supprimé)*                                                                  | Masque l'identité du serveur Caddy            |
 
-> **Note** : `unsafe-inline` est nécessaire dans `script-src` et `style-src`
-> car la SPA admin utilise du JavaScript et CSS inline. C'est mitigé par le fait
-> que la console admin est protégée par authentification Bearer.
+> **Note (v0.31.0)** : aucun `unsafe-inline`. La console ne contient ni script,
+> ni gestionnaire d'événement, ni style en ligne : chaque bouton déclare une
+> action (`data-action`) résolue dans une liste fermée (`static/js/app.js`).
+> L'application (`admin/middleware.py`) pose la même CSP, pour rester protégée
+> derrière une autre façade. `tests/js/console_socle_contract.test.js` vérifie
+> l'absence de code en ligne et l'égalité des deux politiques.
 
 #### 11.6.6 Configuration réseau et timeouts
 
