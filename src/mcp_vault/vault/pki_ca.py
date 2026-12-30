@@ -25,6 +25,7 @@ from typing import Optional
 
 import httpx
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
@@ -310,7 +311,9 @@ def _cert_expiry_iso(pem_text: str) -> str:
 
 def _http_client() -> httpx.AsyncClient:
     # Quatre lectures à la fois au plus : le nombre de listes croît à chaque rotation.
-    return httpx.AsyncClient(timeout=10.0, verify=TLS_CONTEXT, limits=httpx.Limits(max_connections=4))
+    # Attendre son tour (`pool`) n'est pas une panne : seule chaque lecture est chronométrée.
+    return httpx.AsyncClient(timeout=httpx.Timeout(10.0, pool=None), verify=TLS_CONTEXT,
+                             limits=httpx.Limits(max_connections=4))
 
 
 async def _read_pem_url(path: str, http_client: Optional[httpx.AsyncClient] = None) -> str:
@@ -383,23 +386,32 @@ async def read_published_crls() -> list[str]:
             *(_read_pem_url(f"{_INT_MOUNT}/issuer/{ref}/crl/pem", http_client) for ref in signing)))
 
 
-def _authority_key_id(signed) -> Optional[bytes]:
-    return signed.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value.key_identifier
+def _is_issued_by(cert, authority) -> bool:
+    try:
+        cert.verify_directly_issued_by(authority)
+        return True
+    except (ValueError, TypeError, InvalidSignature):
+        return False
 
 
 async def _revocation_is_published(client, serial_number: str) -> bool:
     """Le certificat figure-t-il dans la liste signée par SA propre autorité ?
 
-    Autorité supprimée : OpenBao range la révocation dans la liste d'une autre autorité,
-    qu'aucun client ne rattache à ce certificat.
+    Contrôle d'un client : signatures vérifiées, pas seulement les noms. Autorité supprimée :
+    OpenBao range la révocation dans la liste d'une autre, qu'aucun client ne rattache à ce
+    certificat.
     """
     response = await bao_step(lambda: client.read(f"{_INT_MOUNT}/cert/{serial_number}"))
     cert = x509.load_pem_x509_certificate(response["data"]["certificate"].encode())
-    for pem in await read_published_crls():
-        crl = x509.load_pem_x509_crl(pem.encode())
-        # Nom ET clé : deux autorités peuvent partager l'un ou l'autre.
-        if (crl.issuer == cert.issuer and _authority_key_id(crl) == _authority_key_id(cert)
-                and crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None):
+    crls = [x509.load_pem_x509_crl(pem.encode()) for pem in await read_published_crls()]
+    listing = [crl for crl in crls if crl.issuer == cert.issuer
+               and crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None]
+    issuers = await bao_step(lambda: client.list(f"{_INT_MOUNT}/issuers"))
+    for ref in issuers["data"]["keys"]:
+        issuer = await bao_step(lambda: client.read(f"{_INT_MOUNT}/issuer/{ref}"))
+        authority = x509.load_pem_x509_certificate(issuer["data"]["certificate"].encode())
+        if _is_issued_by(cert, authority) and any(
+                crl.is_signature_valid(authority.public_key()) for crl in listing):
             return True
     return False
 

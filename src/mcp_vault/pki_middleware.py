@@ -21,6 +21,7 @@ Routes interceptées :
     /pki/ca/crl.pem   → une CRL par autorité intermédiaire, la courante d'abord
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -79,6 +80,7 @@ class PkiMiddleware:
 
     def __init__(self, app):
         self.app = app
+        self._crl_read = None  # lecture des listes en cours, partagée
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -188,8 +190,12 @@ class PkiMiddleware:
 
     async def _published_crls(self, send) -> None:
         from .vault.pki_ca import read_published_crls
+        # Une seule lecture à la fois pour tous les appelants anonymes. Ce n'est pas un cache :
+        # la demande suivante relit. `shield` : un client qui part n'interrompt pas les autres.
+        if self._crl_read is None or self._crl_read.done():
+            self._crl_read = asyncio.create_task(read_published_crls())
         try:
-            body = "".join(pem.strip() + "\n" for pem in await read_published_crls()).encode()
+            body = "".join(pem.strip() + "\n" for pem in await asyncio.shield(self._crl_read)).encode()
         except httpx.HTTPStatusError as e:
             # Inventaire refusé : PKI non configurée, pas une panne. Une liste manquante, si.
             if e.request.method == "LIST" and e.response.status_code in (403, 404):

@@ -5,16 +5,18 @@ indépendant de notre code, dit si le certificat est accepté.
 """
 import asyncio
 import subprocess
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 from cryptography.hazmat.primitives.serialization.ssh import load_ssh_public_identity
 
 from mcp_vault import server
@@ -28,13 +30,19 @@ INT = "_sys_pki_int"
 
 # ── Révocation ──────────────────────────────────────────────────────────────
 
-async def _liste_publiee(attendu=200):
+@asynccontextmanager
+async def _facade():
     async def dehors(scope, receive, send):
         raise AssertionError("la requête a quitté la façade PKI")
     transport = httpx.ASGITransport(app=PkiMiddleware(dehors))
-    async with httpx.AsyncClient(transport=transport, base_url="http://facade") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://facade", timeout=30) as client:
         with patch("mcp_vault.pki_middleware.get_settings", pki_ca.get_settings):
-            reponse = await client.get("/pki/ca/crl.pem")
+            yield client
+
+
+async def _liste_publiee(attendu=200):
+    async with _facade() as client:
+        reponse = await client.get("/pki/ca/crl.pem")
     assert reponse.status_code == attendu, reponse.text
     return reponse
 
@@ -74,6 +82,24 @@ async def test_revocation_effective_apres_rotation(pki, tmp_path, garder):  # no
     for valide in (autre, recent):
         code, detail = _openssl(tmp_path, valide[1], valide[2], liste)
         assert code == 0, detail
+
+
+async def test_revocation_effective_apres_plusieurs_rotations(pki, tmp_path):  # noqa: F811
+    """À partir de la deuxième rotation, toutes nos autorités portent le même nom."""
+    client = pki.bao.client
+    await _setup()
+    emis = [await _emettre(client, "a.example.test")]
+    for _ in range(3):
+        await pki_ca.rotate_intermediate()
+        emis.append(await _emettre(client, "a.example.test"))
+    noms = [x509.load_pem_x509_certificate(certificat.encode()).issuer for _, certificat, _, _ in emis]
+    assert noms[1] == noms[2] == noms[3], "le cas testé n'est plus celui-là"
+    for rang, (serie, certificat, chaine, _) in enumerate(emis):
+        code, detail = _openssl(tmp_path, certificat, chaine, (await _liste_publiee()).text)
+        assert code == 0, (rang, detail)
+        assert (await pki_ca.revoke_cert(serie))["crl_updated"] is True, rang
+        code, detail = _openssl(tmp_path, certificat, chaine, (await _liste_publiee()).text)
+        assert code != 0 and "certificate revoked" in detail, (rang, detail)
 
 
 async def test_un_lecteur_de_la_premiere_liste_voit_l_autorite_courante(pki):  # noqa: F811
@@ -142,29 +168,71 @@ async def test_autorite_supprimee_avant_la_v031(pki, tmp_path):  # noqa: F811
     assert code != 0 and "certificate revoked" in detail, detail
 
 
-async def test_deux_autorites_de_meme_cle_ne_se_confondent_pas(pki):  # noqa: F811
-    """Même clé, noms différents : l'identifiant de clé seul désigne la mauvaise liste."""
+def _autorite(nom, cle, identifiant):
+    maintenant = datetime.now(timezone.utc)
+    sujet = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, nom)])
+    usages = dict.fromkeys(("digital_signature", "content_commitment", "key_encipherment", "data_encipherment",
+                            "key_agreement", "encipher_only", "decipher_only"), False)
+    certificat = (x509.CertificateBuilder().subject_name(sujet).issuer_name(sujet).public_key(cle.public_key())
+                  .serial_number(x509.random_serial_number()).not_valid_before(maintenant - timedelta(hours=1))
+                  .not_valid_after(maintenant + timedelta(days=30))
+                  .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                  .add_extension(x509.KeyUsage(key_cert_sign=True, crl_sign=True, **usages), critical=True)
+                  .add_extension(x509.SubjectKeyIdentifier(identifiant), critical=False).sign(cle, hashes.SHA256()))
+    return certificat.public_bytes(Encoding.PEM).decode()
+
+
+@pytest.mark.parametrize("meme_nom, meme_cle", [(False, True), (True, False)])
+@pytest.mark.parametrize("supprimee", [False, True])
+async def test_crl_updated_dit_la_meme_chose_qu_openssl(pki, tmp_path, meme_nom, meme_cle, supprimee):  # noqa: F811
+    """Autorités importées qui se ressemblent : même clé, ou même nom et même identifiant de clé."""
+    client = pki.bao.client
+    await _setup()
+    await _emettre(client, "a.example.test")  # crée le rôle d'émission
+    cles = [ec.generate_private_key(ec.SECP256R1()) for _ in range(2)]
+    refs, certificats = [], []
+    for i, nom in enumerate(("jumelle", "jumelle" if meme_nom else "autre")):
+        cle = cles[0 if meme_cle else i]
+        certificats.append(_autorite(nom, cle, b"identifiant-recopie."))
+        prive = cle.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+        importe = client.write(f"{INT}/issuers/import/bundle", pem_bundle=prive + certificats[i])
+        refs += importe["data"]["imported_issuers"]
+    assert len(refs) == 2
+    emis = client.write(f"{INT}/issuer/{refs[0]}/issue/manual-servers", common_name="x.example.test",
+                        key_type="rsa", key_bits=2048, ttl="1h")["data"]
+    if supprimee:
+        client.delete(f"{INT}/issuer/{refs[0]}")
+    resultat = await pki_ca.revoke_cert(emis["serial_number"])
+    assert resultat["status"] == "ok", resultat
+    # Liste par liste : entre deux autorités de même nom et même identifiant, OpenSSL prend la
+    # première venue et refuse alors le certificat pour « signature invalide ».
+    fin = "-----END X509 CRL-----\n"
+    listes = [liste + fin for liste in (await _liste_publiee()).text.split(fin) if liste.strip()]
+    revoque = ["certificate revoked" in _openssl(tmp_path, emis["certificate"], certificats[0], liste)[1]
+               for liste in listes]
+    assert len(listes) == (2 if supprimee else 3) and revoque.count(True) == (0 if supprimee else 1), revoque
+    assert resultat["crl_updated"] is any(revoque), resultat
+
+
+@pytest.mark.parametrize("signee_par_l_autorite", [True, False])
+async def test_une_liste_mal_signee_ne_compte_pas(pki, signee_par_l_autorite):  # noqa: F811
     client = pki.bao.client
     await _setup()
     serie, certificat, _, _ = await _emettre(client, "a.example.test")
-    vrai = x509.load_pem_x509_certificate(certificat.encode())
-    cle = rsa.generate_private_key(65537, 2048)
-    maintenant = datetime.now(timezone.utc)
-
-    def liste(nom, *numeros):
-        aki = vrai.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
-        constructeur = (x509.CertificateRevocationListBuilder().issuer_name(nom).last_update(maintenant)
-                        .next_update(maintenant + timedelta(days=1)).add_extension(aki.value, critical=False))
-        for numero in numeros:
-            constructeur = constructeur.add_revoked_certificate(
-                x509.RevokedCertificateBuilder().serial_number(numero).revocation_date(maintenant).build())
-        return constructeur.sign(cle, hashes.SHA256()).public_bytes(Encoding.PEM).decode()
-
-    autre_nom = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "autre")])
-    for listes, attendu in (([liste(autre_nom), liste(vrai.issuer, vrai.serial_number)], True),
-                            ([liste(autre_nom, vrai.serial_number), liste(vrai.issuer)], False)):
-        with patch.object(pki_ca, "read_published_crls", AsyncMock(return_value=listes)):
-            assert await pki_ca._revocation_is_published(client, serie) is attendu
+    vrai, maintenant = x509.load_pem_x509_certificate(certificat.encode()), datetime.now(timezone.utc)
+    if signee_par_l_autorite:
+        assert (await pki_ca.revoke_cert(serie))["crl_updated"] is True
+        listes = await pki_ca.read_published_crls()
+    else:
+        liste = (x509.CertificateRevocationListBuilder().issuer_name(vrai.issuer).last_update(maintenant)
+                 .next_update(maintenant + timedelta(days=1))
+                 .add_extension(vrai.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value, False)
+                 .add_revoked_certificate(x509.RevokedCertificateBuilder().serial_number(vrai.serial_number)
+                                          .revocation_date(maintenant).build())
+                 .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256()))
+        listes = [liste.public_bytes(Encoding.PEM).decode()]
+    with patch.object(pki_ca, "read_published_crls", AsyncMock(return_value=listes)):
+        assert await pki_ca._revocation_is_published(client, serie) is signee_par_l_autorite
 
 
 async def test_ancienne_autorite_expiree_ne_coupe_pas_la_liste(pki):  # noqa: F811
@@ -203,8 +271,9 @@ async def test_liste_incomplete_jamais_publiee(pki, panne):  # noqa: F811
     assert len(touchees) == 1
 
 
-async def test_lecture_anonyme_bornee(pki):  # noqa: F811
-    """Chaque rotation ajoute une liste : un anonyme ne doit pas en tirer un coût démultiplié."""
+@pytest.fixture
+async def neuf_autorites(pki):  # noqa: F811
+    """Neuf listes à publier, et un relais TCP qui compte les connexions réelles vers OpenBao."""
     client = pki.bao.client
     await _setup()
     chaine = client.read("_sys_pki_root/issuer/mcp-vault-root")["data"]["certificate"]
@@ -213,29 +282,66 @@ async def test_lecture_anonyme_bornee(pki):  # noqa: F811
         signe = client.write("_sys_pki_root/issuer/mcp-vault-root/sign-intermediate", csr=csr["data"]["csr"], ttl="1h")
         client.write(f"{INT}/intermediate/set-signed", certificate=signe["data"]["certificate"] + "\n" + chaine)
     client.read(f"{INT}/crl/rotate")
-    ouvertes = []
+    etat = SimpleNamespace(attente=0.05, ouvertes=0, maximum=0, requetes=0)
 
     async def relais(lecture, ecriture):
-        """Compte les connexions réelles vers OpenBao ; assez lent pour qu'elles se chevauchent."""
-        ouvertes.append(1)
+        etat.ouvertes += 1
+        etat.maximum = max(etat.maximum, etat.ouvertes)
         hote, port = pki.bao.addr.removeprefix("http://").split(":")
         vers = await asyncio.open_connection(hote, int(port))
 
-        async def copier(source, but, pause):
+        async def copier(source, but, requete):
             while morceau := await source.read(65536):
-                await asyncio.sleep(pause)
+                if requete:
+                    etat.requetes += 1
+                    await asyncio.sleep(etat.attente)
                 but.write(morceau)
             but.close()
-        await asyncio.gather(copier(lecture, vers[1], 0.05), copier(vers[0], ecriture, 0))
+        await asyncio.gather(copier(lecture, vers[1], True), copier(vers[0], ecriture, False))
+        etat.ouvertes -= 1
 
     serveur = await asyncio.start_server(relais, "127.0.0.1", 0)
     pki.settings.openbao_addr = f"http://127.0.0.1:{serveur.sockets[0].getsockname()[1]}"
+    yield etat
+    serveur.close()
+
+
+async def test_lectures_anonymes_simultanees_mutualisees(neuf_autorites):
+    """Chaque rotation ajoute une liste : un anonyme ne doit pas en tirer un coût démultiplié."""
     with patch("ssl.create_default_context", side_effect=AssertionError("certificats racine relus")), \
             patch("ssl.SSLContext.load_verify_locations", side_effect=AssertionError("certificats racine relus")):
-        reponse = await _liste_publiee()
-    serveur.close()
-    assert reponse.text.count("BEGIN X509 CRL") == 9
-    assert 1 < len(ouvertes) <= 4, "une connexion par liste"
+        async with _facade() as client:
+            reponses = await asyncio.gather(*(client.get("/pki/ca/crl.pem") for _ in range(20)))
+    assert [r.text.count("BEGIN X509 CRL") for r in reponses] == [9] * 20
+    assert 1 < neuf_autorites.maximum <= 4, "la borne ne vaut que par requête"
+    assert neuf_autorites.requetes == 10, "un inventaire et neuf listes pour les vingt appels"
+
+
+async def test_un_client_parti_n_interrompt_pas_les_autres(neuf_autorites):
+    async with _facade() as client:
+        premier = asyncio.create_task(client.get("/pki/ca/crl.pem"))
+        await asyncio.sleep(0.03)
+        second = asyncio.create_task(client.get("/pki/ca/crl.pem"))
+        await asyncio.sleep(0.01)
+        premier.cancel()
+        assert (await second).text.count("BEGIN X509 CRL") == 9
+        assert (await client.get("/pki/ca/crl.pem")).status_code == 200, "la façade doit relire ensuite"
+    assert neuf_autorites.requetes == 20
+
+
+async def test_openbao_lent_mais_dans_les_delais(neuf_autorites, monkeypatch):
+    """Neuf listes, quatre à la fois : attendre son tour n'est pas une panne d'OpenBao.
+
+    Connexions non réutilisées (relais réseau) : sinon httpx relance son délai à chaque
+    connexion libérée et l'attente cumulée ne se voit pas."""
+    neuf_autorites.attente = 0.6
+    creer = httpx.AsyncClient.__init__
+
+    def delai_reduit(self, *args, timeout, limits, **options):  # 10 s ramenées à 1 s
+        creer(self, *args, timeout=httpx.Timeout(1.0, pool=httpx.Timeout(timeout).pool and 1.0),
+              limits=httpx.Limits(max_connections=limits.max_connections, max_keepalive_connections=0), **options)
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", delai_reduit)
+    assert len(await pki_ca.read_published_crls()) == 9
 
 
 async def test_pki_absente_n_est_pas_une_panne(pki):  # noqa: F811
