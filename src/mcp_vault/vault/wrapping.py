@@ -1115,10 +1115,17 @@ async def wrap_secret(
     change. Aucune logique ici, sans quoi il existerait deux comportements dont
     un seul serait couvert par les bancs.
     """
-    return await _offload_registre(
-        _wrap_secret_blocking, True, vault_id, secret_path, mission_id, operation_id,
-        ttl_seconds=ttl_seconds, tenant_id=tenant_id, expected_aud=expected_aud,
-    )
+    # Pris sans suspension depuis l'autorisation : sinon le coffre pourrait être supprimé
+    # puis recréé par un autre pendant l'attente du thread, et son secret livré ici.
+    from .usage import VaultBusy, in_use
+    try:
+        with in_use(vault_id):
+            return await _offload_registre(
+                _wrap_secret_blocking, True, vault_id, secret_path, mission_id, operation_id,
+                ttl_seconds=ttl_seconds, tenant_id=tenant_id, expected_aud=expected_aud,
+            )
+    except VaultBusy as e:
+        return {"status": "error", "error_type": "backend_unavailable", "message": str(e)}
 
 
 # ── Sélection défensive & visibilité du registre (issue #115) ────────────────

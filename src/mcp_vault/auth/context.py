@@ -16,7 +16,7 @@ from ..vault_ids import is_valid_vault_id
 current_token_info: ContextVar[Optional[dict]] = ContextVar("current_token_info", default=None)
 
 
-def check_access(resource_id: str) -> Optional[dict]:
+def check_access(resource_id: str, *, creating: bool = False) -> Optional[dict]:
     """
     Vérifie que le token courant a accès à la ressource (vault).
 
@@ -30,6 +30,8 @@ def check_access(resource_id: str) -> Optional[dict]:
 
     Args:
         resource_id: ID du vault à vérifier
+        creating: réservé à la création d'un coffre. Seul cas où un coffre ABSENT est
+            accessible à un token sans périmètre explicite.
 
     Returns:
         None si OK, dict {"status": "error", ...} si refusé
@@ -121,7 +123,7 @@ def check_access(resource_id: str) -> Optional[dict]:
             "message": f"Accès refusé à '{resource_id}' (identité incomplète)",
         }
     from ..vault.spaces import check_vault_owner
-    if not check_vault_owner(resource_id, client_name):
+    if not check_vault_owner(resource_id, client_name, creating=creating):
         return {
             "status": "error",
             "error_type": "access_denied",

@@ -822,7 +822,7 @@ async def _api_create_vault(send, body, token_info):
             return await _json_response(send,403,error)
         from ..storage.postgres import request_facts
         request_facts.get()["creating"] = vault_id
-    access_err = _check_vault_access(token_info, vault_id)
+    access_err = _check_vault_access(token_info, vault_id, creating=True)
     if access_err:
         return await _json_response(send, 403, access_err)
     vault_err = check_path_policy(vault_id, None, "write", tool_name="vault_create")
@@ -997,10 +997,11 @@ async def _api_vault_detail(send, vault_id):
     if info.get("status") == "error":
         return await _json_response(send, 404, info)
 
-    # SSH CA : lister les rôles (si CA configurée)
+    # SSH CA : lister les rôles, si la policy l'autorise aussi par la route dédiée
     ssh_roles = []
     try:
-        ssh_result = await list_ssh_roles(vault_id)
+        allowed = check_policy("ssh_ca_list_roles") is None
+        ssh_result = await list_ssh_roles(vault_id) if allowed else {}
         if ssh_result.get("status") == "ok":
             ssh_roles = ssh_result.get("roles", [])
     except Exception:
@@ -1602,7 +1603,7 @@ def _get_token_info(token: str) -> dict | None:
     return None
 
 
-def _check_vault_access(token_info: dict, vault_id: str) -> dict | None:
+def _check_vault_access(token_info: dict, vault_id: str, *, creating: bool = False) -> dict | None:
     """
     Vérifie que le token a accès au vault spécifié.
 
@@ -1616,7 +1617,7 @@ def _check_vault_access(token_info: dict, vault_id: str) -> dict | None:
     """
     if getattr(get_settings(), "metadata_backend", "s3") == "postgres":
         from ..auth.context import check_access
-        return check_access(vault_id)
+        return check_access(vault_id, creating=creating)
     perms = token_info.get("permissions", [])
 
     from ..reserved_metadata import target_error
@@ -1655,7 +1656,7 @@ def _check_vault_access(token_info: dict, vault_id: str) -> dict | None:
         # Identité incomplète (ni périmètre, ni propriétaire) → REFUS (fail-close).
         return {"status": "error", "message": f"Accès refusé à '{vault_id}' (identité incomplète)"}
     from ..vault.spaces import check_vault_owner
-    if not check_vault_owner(vault_id, client_name):
+    if not check_vault_owner(vault_id, client_name, creating=creating):
         return {"status": "error", "message": f"Accès refusé à '{vault_id}' (vous n'en êtes pas le propriétaire)"}
 
     return None

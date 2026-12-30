@@ -238,7 +238,7 @@ async def vault_create(vault_id: str, description: str = "") -> dict:
     policy_err = check_policy("vault_create")
     if policy_err:
         return policy_err
-    access_err = check_access(vault_id)
+    access_err = check_access(vault_id, creating=True)
     if access_err:
         return access_err
     write_err = check_write_permission()

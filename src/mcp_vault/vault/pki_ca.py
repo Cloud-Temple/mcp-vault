@@ -175,14 +175,14 @@ async def _sign_and_import_intermediate(client, common_name: str,
     importé : aucun émetteur ajouté, l'émetteur par défaut reste inchangé.
     Retourne l'identifiant du nouvel émetteur par défaut.
     """
-    csr_resp = await bao_step(lambda: client.write(
+    csr_resp = await bao_step(lambda: for_key_generation(client).write(
         f"{_INT_MOUNT}/intermediate/generate/internal",
         common_name=common_name,
         ttl=int_ttl,
         key_type="rsa",
         key_bits=4096,
         add_basic_constraints=True,
-    ))
+    ), blocking=True)
     csr = csr_resp["data"]["csr"]
 
     t0 = datetime.now(timezone.utc)
@@ -252,6 +252,7 @@ def _domain_allowed(name: str, allowed_domains: list) -> bool:
 RESERVED_MOUNT_PREFIX = "_sys_pki_"
 
 # SÉCURITÉ : regex de validation du serial_number (hex séparé par colons)
+_PKI_ROLE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}')
 _SERIAL_NUMBER_PATTERN = re.compile(r'^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2})+$')
 
 # SÉCURITÉ : regex de validation des domaines ACME (FQDN ou wildcard *.domain.tld)
@@ -271,6 +272,12 @@ def _get_setup_lock() -> asyncio.Lock:
     if _PKI_SETUP_LOCK is None:
         _PKI_SETUP_LOCK = asyncio.Lock()
     return _PKI_SETUP_LOCK
+
+
+def for_key_generation(client):
+    """Client à délai long pour une génération de clé (cf. openbao/manager.py)."""
+    from ..openbao.manager import for_key_generation as select
+    return select(client)
 
 
 def _get_hvac_client():
@@ -548,14 +555,14 @@ async def setup_pki_ca(lab_mode: bool = True,
             root_created = False
             try:
                 t0 = datetime.now(timezone.utc)
-                root_resp = await bao_step(lambda: client.write(
+                root_resp = await bao_step(lambda: for_key_generation(client).write(
                     f"{_ROOT_MOUNT}/root/generate/internal",
                     common_name="MCP Vault Root CA",
                     ttl=root_ttl_eff,
                     key_type="rsa",
                     key_bits=4096,
                     issuer_name="mcp-vault-root",
-                ))
+                ), blocking=True)
                 root_cert_pem = root_resp.get("data", {}).get("certificate", "") if root_resp else ""
                 root_created = bool(root_cert_pem)
                 if root_created:
@@ -844,6 +851,10 @@ async def get_pki_role_info(role_name: str) -> dict:
     """Détails d'un rôle d'émission PKI (domaines, TTL, flags TLS)."""
     if not role_name:
         return {"status": "error", "message": "role_name requis"}
+    # OpenBao résout `../` : sans ce contrôle, un simple lecteur sondait l'existence de
+    # n'importe quel secret, lu avec le jeton du serveur (v0.31.0).
+    if not isinstance(role_name, str) or not _PKI_ROLE_NAME.fullmatch(role_name):
+        return {"status": "error", "error_type": "invalid_input", "message": "role_name invalide"}
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
 
@@ -877,7 +888,12 @@ async def get_pki_role_info(role_name: str) -> dict:
 
 
 async def list_issued_certs(limit: int = 100, offset: int = 0) -> dict:
-    """Inventaire paginé des certificats émis (serials, SANs, expiration, révocation)."""
+    """Inventaire paginé des certificats émis (serials, SANs, expiration, révocation).
+
+    `limit` est ramené dans [1, 200] et `offset` à 0 au moins : une lecture OpenBao par
+    certificat, dans la boucle (v0.31.0).
+    """
+    limit, offset = min(max(limit, 1), 200), max(offset, 0)
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
 
@@ -1056,7 +1072,7 @@ async def issue_certificate(common_name: str, ttl: str = "720h",
         if ip_list:
             issue_args["ip_sans"] = ",".join(ip_list)
         t0 = datetime.now(timezone.utc)
-        resp = await bao_step(lambda: client.write(f"{_INT_MOUNT}/issue/{_MANUAL_ROLE_NAME}", **issue_args))
+        resp = await bao_step(lambda: for_key_generation(client).write(f"{_INT_MOUNT}/issue/{_MANUAL_ROLE_NAME}", **issue_args), blocking=True)
         data = (resp or {}).get("data") or {}
     except Exception as e:
         err = str(e).lower()
@@ -1468,6 +1484,13 @@ async def rotate_intermediate(keep_old_issuer: bool = True,
     importé (`ttl_truncated`).
     Sync S3 forcée après rotation.
     """
+    # Même verrou que setup_pki_ca : deux modifications simultanées de l'autorité
+    # pouvaient laisser un émetteur par défaut qui n'est celui d'aucune des deux.
+    async with _get_setup_lock():
+        return await _rotate_intermediate(keep_old_issuer, overlap_ttl, int_ttl)
+
+
+async def _rotate_intermediate(keep_old_issuer: bool, overlap_ttl: str, int_ttl: Optional[str]) -> dict:
     if not await run_blocking(is_pki_initialized):
         return {"status": "error", "message": "PKI non initialisée"}
 

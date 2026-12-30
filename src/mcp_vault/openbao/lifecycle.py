@@ -32,7 +32,7 @@ from ..async_offload import run_blocking
 from ..s3_client import objet_absent
 from ..config import get_settings
 from .crypto import encrypt_with_bootstrap_key, decrypt_with_bootstrap_key
-from .manager import get_hvac_client
+from .manager import HVAC_TIMEOUT, get_hvac_client
 
 logger = logging.getLogger("mcp-vault.openbao")
 
@@ -336,7 +336,7 @@ async def initialize_vault() -> dict:
     """
     global _in_memory_keys
     settings = get_settings()
-    client = hvac.Client(url=settings.openbao_addr)
+    client = hvac.Client(url=settings.openbao_addr, timeout=HVAC_TIMEOUT)
 
     if client.sys.is_initialized():
         logger.info("✅ OpenBao déjà initialisé")
@@ -399,7 +399,7 @@ async def unseal_vault() -> dict:
     """
     global _in_memory_keys
     settings = get_settings()
-    client = hvac.Client(url=settings.openbao_addr)
+    client = hvac.Client(url=settings.openbao_addr, timeout=HVAC_TIMEOUT)
 
     # Déjà déverrouillé ?
     if not client.sys.is_sealed():

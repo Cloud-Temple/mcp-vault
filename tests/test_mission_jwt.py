@@ -1223,7 +1223,7 @@ class TestCheckAccessMissionJwt:
         with _ContextVarGuard(bearer_info), \
              patch.dict(sys.modules, {"mcp_vault.vault.spaces": mock_spaces}):
             assert check_access("son-vault") is None
-        mock_spaces.check_vault_owner.assert_called_once_with("son-vault", "cli-1")
+        mock_spaces.check_vault_owner.assert_called_once_with("son-vault", "cli-1", creating=False)
 
     def test_no_token_denied(self):
         from mcp_vault.auth.context import check_access

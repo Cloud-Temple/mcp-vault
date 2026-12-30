@@ -113,7 +113,7 @@ class TestOwnerBasedBypassViaNonCanonicalVaultId:
             current_token_info.reset(ctx)
 
         assert result is None
-        fake_spaces.check_vault_owner.assert_called_once_with("agentic-platform", "attacker")
+        fake_spaces.check_vault_owner.assert_called_once_with("agentic-platform", "attacker", creating=False)
 
     def test_canonical_vault_id_owner_check_can_still_deny(self):
         """Non-régression symétrique : un non-propriétaire reste refusé sur
@@ -215,7 +215,7 @@ class TestAdminApiCheckVaultAccessDuplicateWasAlsoVulnerable:
             result = _check_vault_access(token_info, "agentic-platform")
 
         assert result is None
-        fake_spaces.check_vault_owner.assert_called_once_with("agentic-platform", "attacker")
+        fake_spaces.check_vault_owner.assert_called_once_with("agentic-platform", "attacker", creating=False)
 
     def test_admin_bypasses_validation_unaffected(self):
         from mcp_vault.admin.api import _check_vault_access

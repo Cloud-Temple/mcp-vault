@@ -15,8 +15,11 @@ import logging
 import re
 from typing import Optional
 
-from ..openbao.manager import get_hvac_client
+import hvac
+
+from ..openbao.manager import for_key_generation, get_hvac_client
 from ._hvac_utils import safe_list_keys
+from .usage import VaultBusy, in_use
 
 logger = logging.getLogger("mcp-vault.ssh-ca")
 
@@ -51,6 +54,15 @@ def _ssh_mount_point(vault_id: str) -> str:
     return f"{SSH_MOUNT_PREFIX}{vault_id}"
 
 
+def _ca_public_key(client, mount_point: str) -> str:
+    """Clé publique de la CA, ou "" si elle n'est pas encore générée (400 d'OpenBao)."""
+    try:
+        response = client.read(f"{mount_point}/config/ca")
+    except hvac.exceptions.InvalidRequest:
+        return ""
+    return ((response or {}).get("data") or {}).get("public_key", "")
+
+
 @business_target(ssh=True)
 async def setup_ssh_ca(vault_id: str, role_name: str, allowed_users: str = "*",
                        default_user: str = "ubuntu", ttl: str = "30m") -> dict:
@@ -70,9 +82,30 @@ async def setup_ssh_ca(vault_id: str, role_name: str, allowed_users: str = "*",
     if not client:
         return {"status": "error", "message": "OpenBao non connecté"}
 
+    # Pris sans suspension depuis l'autorisation, rendu à la fin réelle de la génération :
+    # le coffre ne peut pas changer de propriétaire entre-temps.
+    try:
+        with in_use(vault_id):
+            return await _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user, ttl)
+    except VaultBusy as e:
+        return {"status": "error", "error_type": "vault_busy", "message": str(e)}
+
+
+async def _setup_ssh_ca(client, vault_id, role_name, allowed_users, default_user, ttl) -> dict:
     mount_point = _ssh_mount_point(vault_id)
 
     try:
+        # 0. Une CA n'existe qu'attachée à un coffre : sinon le futur propriétaire de ce
+        #    nom hériterait d'une CA préparée par un tiers.
+        mounts = await bao_step(lambda: client.sys.list_mounted_secrets_engines())
+        mounts = mounts.get("data", mounts)
+        if (mounts.get(f"{vault_id}/") or {}).get("type") != "kv":
+            return {"status": "error", "error_type": "not_found",
+                    "message": f"Le coffre '{vault_id}' n'existe pas : le créer d'abord"}
+        if (mounts.get(f"{mount_point}/") or {"type": "ssh"}).get("type") != "ssh":
+            return {"status": "error", "error_type": "invalid_request",
+                    "message": f"'{mount_point}' est un coffre : la CA SSH de '{vault_id}' est impossible"}
+
         # 1. Monter le SSH engine (ignore si déjà monté)
         try:
             await bao_step(lambda: client.sys.enable_secrets_engine(
@@ -85,15 +118,13 @@ async def setup_ssh_ca(vault_id: str, role_name: str, allowed_users: str = "*",
             if "existing mount" not in str(e).lower() and "path is already in use" not in str(e).lower():
                 raise
 
-        # 2. Générer la CA (ignore si déjà générée)
-        try:
-            await bao_step(lambda: client.write(
+        # 2. Générer la CA si absente. 0,3 à 1,5 s mesurées : hors de la boucle.
+        if not await bao_step(lambda: _ca_public_key(client, mount_point)):
+            await bao_step(lambda: for_key_generation(client).write(
                 f"{mount_point}/config/ca",
                 generate_signing_key=True,
-            ))
+            ), blocking=True)
             logger.info(f"✅ CA SSH générée pour {vault_id}")
-        except Exception:
-            pass  # Déjà générée
 
         # 3. Créer le rôle
         await bao_step(lambda: client.write(
@@ -337,13 +368,16 @@ async def cleanup_ssh_ca(vault_id: str) -> bool:
     try:
         # Vérifier si le mount SSH existe avant de le supprimer
         mounts = await bao_step(lambda: client.sys.list_mounted_secrets_engines())
-        mount_key = f"{mount_point}/"
-        if mount_key in mounts.get("data", mounts):
+        mount = mounts.get("data", mounts).get(f"{mount_point}/")
+        if mount and mount.get("type") != "ssh":
+            # Coffre KV historique nommé `ssh-ca-…` : ce n'est pas la CA de vault_id.
+            logger.warning(f"⚠️ {mount_point} est un coffre, pas une CA SSH : conservé")
+        elif mount:
             await bao_step(lambda: client.sys.disable_secrets_engine(path=mount_point))
             logger.info(f"🗑️ SSH CA supprimée pour vault {vault_id} (mount: {mount_point})")
         else:
             logger.debug(f"ℹ️ Pas de SSH CA à supprimer pour vault {vault_id}")
         return True
     except Exception as e:
-        logger.warning(f"⚠️ Erreur suppression SSH CA {vault_id}: {e}")
+        logger.warning(f"⚠️ Erreur suppression SSH CA {vault_id}: {type(e).__name__}")
         return False

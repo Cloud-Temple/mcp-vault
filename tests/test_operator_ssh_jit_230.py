@@ -1327,6 +1327,8 @@ class TestSshCaDoesNotLeakBackendDiagnostics:
         from mcp_vault.vault.ssh_ca import setup_ssh_ca
 
         client = MagicMock()
+        client.sys.list_mounted_secrets_engines.return_value = {
+            "data": {"agentic-platform/": {"type": "kv"}}}
         client.sys.enable_secrets_engine.side_effect = RuntimeError(
             "root_token=s.SENSITIVE1234 at 10.0.0.5"
         )

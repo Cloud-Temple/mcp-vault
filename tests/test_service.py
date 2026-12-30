@@ -726,7 +726,7 @@ async def test_06_permissions():
     })
     try:
         with _patch("mcp_vault.vault.spaces.check_vault_owner",
-                    side_effect=lambda vault_id, client: vault_id == "owned-by-me"):
+                    side_effect=lambda vault_id, client, creating=False: vault_id == "owned-by-me"):
             # Vault possédé → OK
             result = check_access("owned-by-me")
             record("Owner-based → accès à son propre vault OK", result is None, f"result={result}")
@@ -774,7 +774,7 @@ async def test_06_permissions():
     })
     try:
         with _patch("mcp_vault.vault.spaces.check_vault_owner",
-                    side_effect=lambda vault_id, client: vault_id == "no-perms-own"):
+                    side_effect=lambda vault_id, client, creating=False: vault_id == "no-perms-own"):
             result = check_access("no-perms-own")
             record("No-perms → accès à son propre vault OK", result is None)
             result = check_access("foreign-vault")
