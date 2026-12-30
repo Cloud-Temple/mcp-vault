@@ -615,6 +615,48 @@ fn restauration_ancienne_aucune_perte_silencieuse() {
 }
 
 #[test]
+fn restauration_d_avant_un_conflit_la_branche_perdue_est_proposee() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    a.clean();
+    banc("snapshot", json!({}));
+    b.edit(id, "de B");
+    b.clean();
+    a.clean();
+    assert_eq!(versions(&a, id), ["de A", "de B"]);
+    // Les deux postes ont leur accusé : après la restauration, seules leurs copies ont « de B ».
+    banc("restore", json!({}));
+    for post in [&a, &b] {
+        post.clean();
+        assert_eq!(versions(post, id), ["de A"]);
+        let kept: Vec<String> = post.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect();
+        assert_eq!(kept, ["de B"]);
+    }
+}
+
+#[test]
+fn conflit_tranche_ailleurs_sans_fausse_alerte() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    a.clean();
+    b.edit(id, "de B");
+    b.clean();
+    a.clean();
+    let seen: Vec<Uuid> = a.branches(id).unwrap().iter().map(|v| v.tag).collect();
+    a.resolve(id, login("Banque", "de A"), false, &seen).unwrap();
+    a.clean();
+    b.clean();
+    assert_eq!(versions(&b, id), ["de A"]);
+    assert!(b.proposals().unwrap().is_empty());
+}
+
+#[test]
 fn restauration_d_avant_un_changement_de_mot_de_passe() {
     let a = first(&world());
     banc("snapshot", json!({}));
@@ -644,6 +686,30 @@ fn tampered(post: &Post, change: impl Fn(&mut Value) + Send + 'static) -> Error 
     let error = post.sync().map(|s| panic!("accepté : {s:?}")).unwrap_err();
     post.line.off();
     error
+}
+
+#[test]
+fn serveur_qui_pagine_sans_fin_abandonne() {
+    let mut a = first(&world());
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_pull_limit(std::time::Duration::from_millis(500));
+    a.unlock(MASTER).unwrap();
+    let mut cursor = 1_000_000;
+    a.line.on(move |method, path, answer| {
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                cursor += 1;
+                page.body["more"] = true.into();
+                page.body["cursor"] = cursor.into();
+                page.body["reset"] = false.into();
+            }
+            page
+        })
+    });
+    let begun = std::time::Instant::now();
+    assert_eq!(a.sync().unwrap_err().code(), "alert");
+    assert!(begun.elapsed().as_secs() < 5);
+    a.line.off();
+    a.clean();
 }
 
 #[test]

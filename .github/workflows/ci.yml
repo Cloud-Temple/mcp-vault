@@ -168,6 +168,9 @@ jobs:
           rustup toolchain install stable --profile minimal && rustup default stable
           tests/bench/personal_client.sh mcp-vault:ci-test --locked
 
+      - name: Parcours de bout en bout sur la pile de production, derrière le pare-feu
+        run: CLI_IMAGE=mcp-vault:ci-test tests/bench/personal_stack.sh
+
   # Banc du WAF RÉEL (#118). Construit l'image waf/ et la démarre devant un
   # backend factice qui journalise ce qu'il reçoit, devant l'image de
   # production mcp-vault (mode dégradé) et en TLS/HTTP/2. Il vérifie que /mcp

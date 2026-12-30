@@ -198,6 +198,7 @@ pub struct Vault {
     keystore: Box<dyn KeyStore>,
     /// Une seule synchronisation à la fois ; l'interface reste utilisable pendant ce temps.
     syncing: Mutex<()>,
+    pull_limit: std::time::Duration,
 }
 
 const SCHEMA: &str = "
@@ -389,7 +390,7 @@ impl Vault {
 
     pub fn load(path: &Path, remote: Box<dyn Remote>, keystore: Box<dyn KeyStore>) -> Result<Self> {
         let db = open_db(path)?;
-        let vault = Self { inner: Mutex::new(Inner { db, open: None }), remote, keystore, syncing: Mutex::new(()) };
+        let vault = Self { inner: Mutex::new(Inner { db, open: None }), remote, keystore, syncing: Mutex::new(()), pull_limit: std::time::Duration::from_secs(15 * 60) };
         vault.account()?;
         Ok(vault)
     }
@@ -659,6 +660,12 @@ impl Vault {
 
     // ── Synchronisation ──────────────────────────────────────────────────────
 
+    #[doc(hidden)]
+    pub fn with_pull_limit(mut self, limit: std::time::Duration) -> Self {
+        self.pull_limit = limit;
+        self
+    }
+
     pub fn sync(&self) -> Result<Status> {
         let _single = self.syncing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.lock_inner().opened()?;
@@ -684,7 +691,12 @@ impl Vault {
         let (mut epoch, mut since): (Option<Uuid>, u64) = get(&self.lock_inner().db, "cursor")?.unwrap_or((None, 0));
         let mut full = since == 0;
         let mut found: BTreeMap<Uuid, Row> = BTreeMap::new();
+        let begun = std::time::Instant::now();
         let last = loop {
+            // Le curseur peut avancer sans fin : le délai d'une requête ne borne pas le parcours.
+            if begun.elapsed() > self.pull_limit {
+                return Err(Error::Alert("synchronisation trop longue : interrompue".into()));
+            }
             let route = match epoch {
                 Some(epoch) => format!("sync?since={since}&epoch={epoch}"),
                 None => format!("sync?since={since}"),
@@ -824,6 +836,21 @@ impl Vault {
 
     /// Avant de remplacer `known` : si `next` n'en descend pas, garde une proposition.
     fn keep_lost(tx: &Transaction, open: &Open, new_key: &VaultKey, account: &Account, known: &Row, next: Option<&Row>, restored: bool) -> Result<()> {
+        for branch in known.branches.iter().filter(|v| v.state == "live") {
+            let same = next.and_then(|n| n.versions().find(|v| v.mutation_id == branch.mutation_id));
+            let reason = match (next, same) {
+                (None, _) => "missing",
+                (Some(next), _) if next.state == "purged" => "deleted_elsewhere",
+                (_, Some(same)) if same.open(new_key, account.vault_id, known.item_id).is_some() => continue,
+                (_, Some(_)) => "unreadable",
+                // Hors restauration, une branche disparaît parce que quelqu'un a tranché.
+                (_, None) if !restored => continue,
+                (_, None) => "server_restored",
+            };
+            if let Some(item) = branch.open(&open.key, account.vault_id, known.item_id) {
+                open.propose(tx, known.item_id, branch.mutation_id, &item, reason)?;
+            }
+        }
         let Some(current) = known.current.as_ref().filter(|v| v.state == "live") else { return Ok(()) };
         let Some(item) = current.open(&open.key, account.vault_id, known.item_id) else { return Ok(()) };
         let reason = match next {

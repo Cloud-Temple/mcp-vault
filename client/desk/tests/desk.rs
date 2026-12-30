@@ -218,11 +218,6 @@ fn verrouillage_par_inactivite_et_apres_une_veille() {
     let beat = |after: Duration| post.desk.tick_at(start + after, wall + after);
     for s in (5..540).step_by(5) {
         beat(Duration::from_secs(s));
-        if s % 60 == 0 {
-            // Ce que l'interface lit toute seule ne prouve pas qu'une personne est là.
-            post.ok("state", json!({}));
-            post.ok("list", json!({ "query": "" }));
-        }
     }
     assert_eq!(post.stage(), "unlocked");
     for s in (540..=605).step_by(5) {
@@ -232,12 +227,73 @@ fn verrouillage_par_inactivite_et_apres_une_veille() {
     for command in ["list", "health", "proposals", "account_key", "service_vaults"] {
         assert_eq!(post.code(command, json!({ "query": "" })), "locked", "{command}");
     }
+    // Ce que l'interface lit toute seule ne prouve pas qu'une personne est là ; un geste, si.
+    for (command, person) in [("state", false), ("list", false), ("active", true)] {
+        post.ok("unlock", json!({ "master": MASTER }));
+        let opened = Instant::now();
+        std::thread::sleep(Duration::from_millis(100));
+        post.ok(command, json!({ "query": "" }));
+        post.desk.tick_at(opened + minutes(10) + Duration::from_millis(50), SystemTime::now());
+        assert_eq!(post.stage(), if person { "unlocked" } else { "locked" }, "{command}");
+        post.ok("lock", json!({}));
+    }
     // Veille : l'horloge murale saute, pas l'autre.
     post.ok("unlock", json!({ "master": MASTER }));
-    assert!(post.desk.tick_at(Instant::now(), SystemTime::now()));
+    // La surveillance ne synchronise pas : un serveur lent retarderait le verrouillage.
+    assert!(!post.desk.tick_at(Instant::now(), SystemTime::now()));
     assert_eq!(post.stage(), "unlocked");
+    assert!(post.desk.sync_if_due());
+    assert!(!post.desk.sync_if_due());
     post.desk.tick_at(Instant::now(), SystemTime::now() + minutes(3));
     assert_eq!(post.stage(), "locked");
+}
+
+#[test]
+fn jauge_du_mot_de_passe_pendant_la_creation_du_coffre() {
+    let post = Arc::new(Post::new());
+    post.ok("enroll", json!({"link": invitation(), "server": "", "device_name": "p"}));
+    let (send, done) = std::sync::mpsc::channel();
+    let creating = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    for _ in 0..4 {
+        let (post, creating) = (post.clone(), creating.clone());
+        std::thread::spawn(move || {
+            while creating.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = post.desk.invoke("master_strength", &json!({ "password": MASTER }));
+            }
+        });
+    }
+    let creator = post.clone();
+    std::thread::spawn(move || {
+        creator.ok("enroll_create", json!({ "master": MASTER }));
+        send.send(()).unwrap();
+    });
+    done.recv_timeout(Duration::from_secs(30)).expect("création bloquée par la jauge");
+    creating.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(post.stage(), "unlocked");
+}
+
+#[test]
+fn jeton_de_service_jamais_presente_a_un_autre_serveur() {
+    let post = enrolled();
+    for (kept, code) in [("https://ancien.test JETON", "service_absent"), ("JETON", "service_absent")] {
+        post.keychain.set("coffres-de-service", kept).unwrap();
+        assert_eq!(post.code("service_vaults", json!({})), code);
+    }
+    // Témoin : rangé pour CE serveur, il est bien utilisé, et refusé par lui.
+    post.keychain.set("coffres-de-service", &format!("{} JETON", server())).unwrap();
+    assert_ne!(post.code("service_vaults", json!({})), "service_absent");
+    post.ok("forget", json!({"confirm": "oublier ce poste"}));
+    assert!(post.keychain.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn import_deux_fiches_aux_libelles_echanges_ne_sont_pas_un_doublon() {
+    let post = enrolled();
+    let entry = |first: &str, second: &str| json!({"type": 2, "name": "Clés", "notes": "", "fields": [
+        {"name": "production", "value": first, "type": 1}, {"name": "secours", "value": second, "type": 1}]});
+    let file = json!({"encrypted": false, "folders": [], "items": [entry("alpha", "beta"), entry("beta", "alpha"), entry("alpha", "beta")]});
+    let found = post.ok("import_read", json!({ "data": encode(file.to_string().as_bytes()) }));
+    assert_eq!((&found["count"], &found["duplicates"]), (&json!(2), &json!(1)));
 }
 
 #[test]

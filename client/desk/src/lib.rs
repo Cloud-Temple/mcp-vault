@@ -190,9 +190,17 @@ impl Desk {
         hold(&self.vault).clone().ok_or_else(|| Error::invalid("Aucun compte sur ce poste"))
     }
 
-    /// À appeler toutes les quelques secondes. Vrai : l'affichage doit être relu.
+    /// Verrouille un poste abandonné. À appeler toutes les quelques secondes, sur un fil qui ne
+    /// fait QUE cela : aucun appel réseau ici, un serveur lent garderait sinon le coffre ouvert.
     pub fn tick(&self) -> bool {
         self.tick_at(Instant::now(), SystemTime::now())
+    }
+
+    /// Synchronise quand c'est l'heure, sur un autre fil que `tick`.
+    pub fn sync_if_due(&self) -> bool {
+        let Ok(vault) = self.vault() else { return false };
+        let due = hold(&self.clock).synced.is_none_or(|t| t.elapsed() >= SYNC_EVERY);
+        vault.is_unlocked() && due && { self.sync(&vault); true }
     }
 
     #[doc(hidden)]
@@ -203,19 +211,18 @@ impl Desk {
             return false;
         }
         let limit = Duration::from_secs(60 * u64::from(hold(&self.settings).lock_minutes));
-        let (idle, slept, due) = {
+        let (idle, slept) = {
             let mut clock = hold(&self.clock);
             // Horloge murale : elle avance pendant la veille, contrairement à `Instant`.
             let gap = wall.duration_since(clock.beat).unwrap_or_default();
             clock.beat = wall;
             let since = |t: Instant| now.saturating_duration_since(t);
-            (since(clock.active) >= limit, gap > SLEEP, clock.synced.is_none_or(|t| since(t) >= SYNC_EVERY))
+            (since(clock.active) >= limit, gap > SLEEP)
         };
         if idle || slept {
             self.lock_vault(&vault);
-            return true;
         }
-        due && { self.sync(&vault); true }
+        idle || slept
     }
 
     fn lock_vault(&self, vault: &Vault) {
@@ -352,9 +359,10 @@ impl Desk {
             "generate" => value(generator::generate(&arg::<Recipe>(args, "recipe")?).map_err(|_| Error::invalid("Longueur hors limites"))?.as_str()),
             "strength" => json!(generator::strength(&secret(args, "password")?, &[])),
             "master_strength" => {
-                let known = match &*hold(&self.vault) {
-                    Some(vault) => Some(vault.account()?),
-                    None => hold(&self.enrollment).as_ref().and_then(|e| e.account().cloned()),
+                // `vault` est relâché avant `enrollment` : la création les prend dans l'autre ordre.
+                let known = match self.vault() {
+                    Ok(vault) => Some(vault.account()?),
+                    Err(_) => hold(&self.enrollment).as_ref().and_then(|e| e.account().cloned()),
                 };
                 json!(self.master_strength(&secret(args, "password")?, known.as_ref()))
             }
@@ -455,11 +463,13 @@ impl Desk {
         if confirm != "oublier ce poste" {
             return Err(Error::invalid("Confirmation attendue"));
         }
+        self.vault()?;
+        // D'abord ce jeton : une panne ensuite ne le laisse pas sans compte.
+        self.keychain.delete(SERVICE_TOKEN)?;
         let vault = hold(&self.vault).take().ok_or_else(|| Error::invalid("Aucun compte sur ce poste"))?;
         match Arc::try_unwrap(vault) {
             Ok(vault) => {
                 vault.forget(&self.path())?;
-                self.keychain.delete(SERVICE_TOKEN)?;
                 Ok(Value::Null)
             }
             Err(busy) => {
@@ -516,9 +526,9 @@ impl Desk {
         let bytes = Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| Error::invalid("Fichier illisible"))?);
         let mut found = import::read(&bytes)?;
         let print = |item: &Item| {
-            let mut fields: Vec<(&str, &str)> = item.fields.iter().map(|f| (f.name.as_str(), f.value.as_str())).collect();
+            let mut fields: Vec<[&str; 4]> = item.fields.iter().map(|f| [&f.name, &f.label, &f.kind, f.value.as_str()]).collect();
             fields.sort_unstable();
-            value((&item.title, fields, &item.notes)).to_string()
+            value((&item.kind, &item.title, fields, &item.notes)).to_string()
         };
         let mut seen = std::collections::HashSet::new();
         for summary in vault.list("")?.iter().filter(|s| !s.trashed) {
@@ -564,15 +574,23 @@ impl Desk {
             return Ok(Value::Null);
         }
         let connecting = command == "service_connect";
-        let token = if connecting { Some(Zeroizing::new(secret(args, "token")?.trim().to_owned())) } else { self.keychain.get(SERVICE_TOKEN)? };
+        let server = vault.account()?.server;
+        // Rangé avec son serveur : un jeton oublié là n'est jamais présenté à un autre.
+        let token = if connecting {
+            Some(Zeroizing::new(secret(args, "token")?.trim().to_owned()))
+        } else {
+            self.keychain.get(SERVICE_TOKEN)?.and_then(|kept| {
+                kept.split_once(' ').filter(|(origin, _)| *origin == server).map(|(_, token)| Zeroizing::new(token.to_owned()))
+            })
+        };
         let Some(token) = token else { return Err(Error::Refused { status: 0, reason: "service_absent".into(), message: "Aucun jeton de service".into() }) };
-        let remote: Box<dyn Remote> = Box::new(Http::new(&vault.account()?.server)?);
+        let remote: Box<dyn Remote> = Box::new(Http::new(&server)?);
         let service = Service { remote: &*remote, token: &token };
         let place = || Ok::<_, Error>((arg::<String>(args, "vault")?, arg::<String>(args, "path")?));
         Ok(match command {
             "service_connect" => {
                 let found = service.vaults()?;
-                self.keychain.set(SERVICE_TOKEN, &token)?;
+                self.keychain.set(SERVICE_TOKEN, &Zeroizing::new(format!("{server} {}", *token)))?;
                 value(found)
             }
             "service_vaults" => value(service.vaults()?),

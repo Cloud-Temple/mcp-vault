@@ -20,7 +20,7 @@ from .store import Refused
 logger = logging.getLogger("mcp-vault.personal")
 PREFIX = "/personal/api/v1/"
 MAX_BODY = 1024 * 1024
-# Changement de clé : jusqu'à MAX_ITEMS clés de fiche enveloppées, environ 130 octets chacune.
+# Changement de clé : une clé enveloppée par version, d'où `store.MAX_VERSIONS`.
 MAX_REKEY_BODY = 8 * 1024 * 1024
 _UUID = r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
 

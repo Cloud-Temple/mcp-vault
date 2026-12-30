@@ -213,6 +213,9 @@ confondue avec la 9 d'après.
   **et** les branches qu'elle remplace. Si l'une a changé entre-temps, elle est refusée et rejouée.
 - Modification contre suppression, fiche encore en corbeille : la modification gagne et la fiche revient,
   signalée comme conflit. Après la purge, elle ne revient que par une confirmation.
+- Une fiche en corbeille dont une branche porte une modification non tranchée n'est jamais purgée.
+- Un coffre porte 60 000 versions au plus, branches comprises : le changement de clé doit toutes les couvrir en
+  une requête de 8 Mio. Un coffre plein accepte toujours une écriture qui remplace ou allège.
 - Les `mutation_id` appliqués sont conservés 180 jours, comme les marqueurs de suppression.
 
 La révision est attribuée par le serveur, alors que le §4 la lie au chiffrement. Le client chiffre donc avec

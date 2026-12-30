@@ -21,6 +21,7 @@ from .store import Refused, transaction
 
 logger = logging.getLogger("mcp-vault.personal")
 CHECK_SECONDS = 30
+BATCH = 1000
 _BASE = "personal/withdrawals"
 _lock = threading.Lock()
 _checked = {"at": None, "problem": None}
@@ -65,11 +66,10 @@ def _write(name, value, *, once=False):
 
 
 def flush():
-    """Recopie les retraits en attente, dans l'ordre. True si tout est confirmé."""
+    """Recopie les retraits en attente, dans l'ordre. True seulement s'il n'en reste aucun."""
     with _lock:
         try:
-            _flush()
-            return True
+            return _flush() < BATCH
         except MetadataUnavailable as exc:
             logger.warning("Journal des retraits en attente : %s", exc.reason)
             return False
@@ -77,10 +77,10 @@ def flush():
 
 def _flush():
     pending = transaction(lambda conn, meta: {"epoch": meta["epoch"], "rows": conn.execute(
-        "SELECT n,event FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NULL ORDER BY n LIMIT 1000",
-        (store._instance(),)).fetchall()}, durable=False)
+        "SELECT n,event FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NULL ORDER BY n LIMIT %s",
+        (store._instance(), BATCH)).fetchall()}, durable=False)
     if not pending["rows"]:
-        return
+        return 0
     problem = _problem()
     if problem:
         raise MetadataUnavailable(problem)
@@ -91,6 +91,7 @@ def _flush():
     transaction(lambda conn, meta: conn.execute(
         "UPDATE vault_personal.withdrawals SET journaled_at=clock_timestamp() WHERE instance_id=%s AND n<=%s AND journaled_at IS NULL",
         (store._instance(), last["n"])) and None)
+    return len(pending["rows"])
 
 
 def _problem():

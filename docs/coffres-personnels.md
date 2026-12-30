@@ -112,7 +112,7 @@ Faire l'exercice depuis un environnement vide avant la mise en service, puis deu
 
 | Donnée | Durée |
 |---|---|
-| Fiche en corbeille | 30 jours, puis contenu effacé |
+| Fiche en corbeille | 30 jours, puis contenu effacé ; gardée tant qu'un conflit n'est pas tranché |
 | Marqueur d'une fiche effacée | 180 jours |
 | Coffre d'une personne suspendue | 90 jours, sauf gel |
 | Sauvegardes de la base | Votre politique : une fiche effacée y reste jusqu'à leur expiration |
@@ -122,6 +122,10 @@ Faire l'exercice depuis un environnement vide avant la mise en service, puis deu
 - Les adresses exactes de `/personal/api/v1/` ne passent pas par les règles OWASP : leurs corps sont chiffrés et
   seraient refusés au hasard. Toute autre écriture de ces adresses reste inspectée.
 - Corps : 1 Mio, 8 Mio pour un changement de clés. Limites de débit communes au reste du service.
+- Par personne : 20 postes, 20 demandes d'ajout de poste par jour, 20 000 fiches, 60 000 versions (conflits
+  compris), 64 Mio. Un coffre plein peut toujours être allégé.
+- Le nombre d'écritures d'un poste n'est borné que par le débit du pare-feu. Un poste enrôlé et malveillant peut
+  faire grossir la base : surveiller sa taille, suspendre la personne.
 - `PERSONAL_SQL_CONCURRENCY` (8 par défaut) : connexions PostgreSQL ajoutées à celles des métadonnées. À compter
   dans `max_connections`. Aucun essai de charge n'a été fait avec un grand nombre de personnes.
 

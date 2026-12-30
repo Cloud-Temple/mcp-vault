@@ -30,3 +30,12 @@ def test_schema_livre_dans_le_paquet():
     # Lu à l'initialisation par l'exploitant : absent de l'image, la fonction serait inutilisable.
     import mcp_vault.personal as package
     assert "CREATE TABLE vault_personal.meta" in (Path(package.__file__).parent / "schema.sql").read_text(encoding="utf-8")
+
+
+def test_un_coffre_admis_peut_toujours_changer_de_cle():
+    """Le plafond de versions doit tenir dans le corps accepté pour changer de clé."""
+    import json
+    import uuid
+    from mcp_vault.personal import api, store
+    entry = len(json.dumps({str(uuid.uuid4()): "A" * 80})) - 2 + 2   # séparateurs les plus larges
+    assert store.MAX_ITEMS <= store.MAX_VERSIONS and store.MAX_VERSIONS * entry + 4096 <= api.MAX_REKEY_BODY

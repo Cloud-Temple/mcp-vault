@@ -16,6 +16,7 @@ from . import codes
 SCHEMA_VERSION = 1
 MAX_ITEMS = 20_000
 MAX_BRANCHES = 10
+MAX_VERSIONS = 60_000  # Une clé enveloppée par version : le changement de clé doit tenir dans 8 Mio.
 MAX_VAULT_BYTES = 64 * 1024 * 1024
 MAX_DEVICES = 20
 SYNC_PAGE = 200
@@ -52,15 +53,15 @@ def _instance():
     return get_settings().metadata_instance_id
 
 
-def transaction(operation, *, durable=True):
+def transaction(operation, *, durable=True, snapshot=False):
     """Exécute `operation(conn, meta)` et valide. Rien n'est écrit si elle lève.
 
     `connection()` transforme toute exception en panne : un refus métier est donc rendu
-    comme valeur, puis relevé à l'extérieur.
+    comme valeur, puis relevé à l'extérieur. `snapshot` : toutes les lectures voient le même état.
     """
     refused = None
     with connection(schema=False, admission=_places()) as conn:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ" if snapshot else "BEGIN")
         try:
             if durable:
                 validate_durability(conn)
@@ -289,12 +290,17 @@ _CLOSED_CODE = Refused(403, "invitation_invalid", "Invitation inconnue, expirée
 def enroll(code_hash, device_id, token_hash, name, platform):
     """Échange un code contre un appareil. Rejouable : même code, même appareil, même jeton."""
     def run(conn, meta):
-        row = conn.execute("SELECT invitation_id::text,principal_id::text,device_id::text,created_by,"
+        # La personne d'abord : même ordre de verrous que les retraits d'accès.
+        owner = conn.execute("SELECT principal_id::text FROM vault_personal.invitations WHERE instance_id=%s AND code_hash=%s",
+                             (_instance(), code_hash)).fetchone()
+        if not owner:
+            raise _CLOSED_CODE
+        person = _principal(conn, owner["principal_id"])
+        row = conn.execute("SELECT invitation_id::text,device_id::text,created_by,"
                            "expires_at>clock_timestamp() AS valid,revoked_at FROM vault_personal.invitations "
                            "WHERE instance_id=%s AND code_hash=%s FOR UPDATE", (_instance(), code_hash)).fetchone()
         if not row or row["revoked_at"]:
             raise _CLOSED_CODE
-        person = _principal(conn, row["principal_id"])
         if person["status"] != "active":
             raise _CLOSED_CODE
         if row["device_id"]:
@@ -335,20 +341,30 @@ def _keys(person):
 
 
 def for_device(token_hash, operation, *, durable=True, lock=True):
-    """Authentifie l'appareil DANS la transaction : une révocation concurrente l'emporte ou attend."""
-    def run(conn, meta):
+    """Authentifie l'appareil DANS la transaction : une révocation concurrente l'emporte ou attend.
+
+    Verrous toujours pris dans l'ordre personne, puis appareil, comme les retraits d'accès.
+    Sans verrou, l'opération ne fait que lire : un seul instantané pour toutes ses lectures.
+    """
+    def find(conn, suffix=""):
         device = conn.execute(
             "SELECT device_id::text,principal_id::text,revoked_at,"
             "last_seen_at IS NULL OR last_seen_at<clock_timestamp()-interval '10 minutes' AS stale "
-            "FROM vault_personal.devices WHERE instance_id=%s AND token_hash=%s" + (" FOR SHARE" if lock else ""),
+            "FROM vault_personal.devices WHERE instance_id=%s AND token_hash=%s" + suffix,
             (_instance(), token_hash)).fetchone()
         if not device or device["revoked_at"]:
             raise Refused(401, "device_unknown", "Appareil inconnu ou révoqué")
+        return device
+
+    def run(conn, meta):
+        device = find(conn)
         person = _principal(conn, device["principal_id"], lock=lock)
+        if lock:
+            device = find(conn, " FOR SHARE")
         if person["status"] != "active":
             raise Refused(401, "device_unknown", "Appareil inconnu ou révoqué")
         return operation(conn, meta, device, person)
-    return transaction(run, durable=durable)
+    return transaction(run, durable=durable, snapshot=not lock)
 
 
 def check_device(token_hash):
@@ -377,6 +393,11 @@ def invite_device(token_hash):
     def run(conn, meta, device, person):
         if not person["key_generation"]:
             raise Refused(409, "vault_not_ready", "Terminer d'abord la création du coffre sur ce poste")
+        recent = conn.execute("SELECT count(*) AS n FROM vault_personal.invitations WHERE instance_id=%s AND principal_id=%s "
+                              "AND created_by LIKE 'device\\_%%' AND created_at>clock_timestamp()-interval '1 day'",
+                              (_instance(), person["principal_id"])).fetchone()["n"]
+        if recent >= MAX_DEVICES:
+            raise Refused(409, "too_many_invitations", f"{MAX_DEVICES} demandes d'ajout au plus par jour")
         result = _invite(conn, person["principal_id"], "device_" + device["device_id"], DEVICE_INVITATION_MINUTES * 60)
         event(conn, "device_invited", "device_" + device["device_id"], org_id=person["org_id"],
               principal_id=person["principal_id"], invitation_id=result["invitation_id"])
@@ -524,10 +545,9 @@ def write_item(token_hash, item_id, request):
             raise Refused(409, "vault_not_ready", "Le coffre n'a pas encore de clé")
         if request["generation"] != person["key_generation"]:
             raise Refused(409, "keys_changed", "La clé du coffre a changé : synchroniser puis recommencer")
-        size = conn.execute("SELECT count(DISTINCT item_id) AS items,COALESCE(sum(octet_length(content)),0) AS bytes "
+        size = conn.execute("SELECT count(DISTINCT item_id) AS items,count(*) AS versions,"
+                            "COALESCE(sum(octet_length(content)),0) AS bytes "
                             "FROM vault_personal.versions WHERE instance_id=%s AND vault_id=%s", vault).fetchone()
-        if size["bytes"] + len(request["content"]) > MAX_VAULT_BYTES:
-            raise Refused(409, "vault_full", "Le coffre a atteint sa taille maximale")
         item = conn.execute("SELECT epoch::text,revision,state,current_version::text FROM vault_personal.items "
                             "WHERE instance_id=%s AND vault_id=%s AND item_id=%s", (*vault, item_id)).fetchone()
         if item and item["state"] == "purged":
@@ -541,6 +561,15 @@ def write_item(token_hash, item_id, request):
         if resolves and (not on_current or not set(resolves) <= set(branches)):
             raise Refused(409, "conflict_changed", "Le conflit a changé : synchroniser puis recommencer")
 
+        # Ce qui est remplacé libère sa place : un coffre plein doit pouvoir être allégé.
+        replaced = [item["current_version"], *resolves] if on_current else []
+        freed = conn.execute("SELECT COALESCE(sum(octet_length(content)),0) AS n FROM vault_personal.versions "
+                             "WHERE instance_id=%s AND vault_id=%s AND mutation_id=ANY(%s::uuid[])", (*vault, replaced)).fetchone()["n"]
+        if len(request["content"]) > freed and size["bytes"] - freed + len(request["content"]) > MAX_VAULT_BYTES:
+            raise Refused(409, "vault_full", "Le coffre a atteint sa taille maximale")
+        if not replaced and size["versions"] >= MAX_VERSIONS:
+            raise Refused(409, "vault_full", "Trop de versions en conflit dans ce coffre : en résoudre d'abord")
+
         seq = person["seq"] + 1
         # Une modification l'emporte sur une suppression encore en corbeille ; l'inverse non.
         revives = bool(item) and not on_current and item["state"] == "trash" and request["state"] == "live"
@@ -550,7 +579,7 @@ def write_item(token_hash, item_id, request):
             revision = {"epoch": meta["epoch"], "revision": seq}
             if on_current:
                 conn.execute("DELETE FROM vault_personal.versions WHERE instance_id=%s AND vault_id=%s AND mutation_id=ANY(%s::uuid[])",
-                             (*vault, [item["current_version"], *resolves]))
+                             (*vault, replaced))
         else:
             outcome, demoted = "branched", False
             revision = {"epoch": item["epoch"], "revision": item["revision"]}
@@ -712,12 +741,17 @@ def download_recovery(actor, recovery_id):
 
 # ── Entretien ────────────────────────────────────────────────────────────────
 
+# Une modification faite ailleurs et jamais tranchée n'est pas effacée avec la fiche.
+_NO_CONFLICT = ("AND NOT EXISTS (SELECT 1 FROM vault_personal.versions v WHERE v.instance_id=i.instance_id "
+                "AND v.vault_id=i.vault_id AND v.item_id=i.item_id AND v.state='live') ")
+
+
 def maintain(limit=200):
     """Purge les corbeilles échues, oublie les marqueurs anciens, clôt les comptes échus."""
     def due(conn, meta):
         return [r["principal_id"] for r in conn.execute(
             "SELECT DISTINCT p.principal_id::text FROM vault_personal.items i JOIN vault_personal.principals p "
-            "USING(instance_id,vault_id) WHERE i.instance_id=%s AND i.state='trash' "
+            "USING(instance_id,vault_id) WHERE i.instance_id=%s AND i.state='trash' " + _NO_CONFLICT +
             "AND i.trashed_at<=clock_timestamp()-make_interval(days=>%s) LIMIT %s", (_instance(), TRASH_DAYS, limit)).fetchall()]
 
     def purge(principal_id):
@@ -725,7 +759,7 @@ def maintain(limit=200):
         def run(conn, meta):
             person = _principal(conn, principal_id)
             ids = [r["item_id"] for r in conn.execute(
-                "SELECT item_id::text FROM vault_personal.items WHERE instance_id=%s AND vault_id=%s AND state='trash' "
+                "SELECT item_id::text FROM vault_personal.items i WHERE instance_id=%s AND vault_id=%s AND state='trash' " + _NO_CONFLICT +
                 "AND trashed_at<=clock_timestamp()-make_interval(days=>%s) ORDER BY item_id LIMIT %s",
                 (_instance(), person["vault_id"], TRASH_DAYS, limit)).fetchall()]
             if ids:
@@ -737,6 +771,8 @@ def maintain(limit=200):
     def forget(conn, meta):
         conn.execute("DELETE FROM vault_personal.mutations WHERE instance_id=%s AND created_at<=clock_timestamp()-make_interval(days=>%s)",
                      (_instance(), MARKER_DAYS))
+        conn.execute("DELETE FROM vault_personal.invitations WHERE instance_id=%s AND expires_at<=clock_timestamp()-interval '30 days'",
+                     (_instance(),))
         conn.execute("WITH gone AS (DELETE FROM vault_personal.items WHERE instance_id=%s AND state='purged' "
                      "AND purged_at<=clock_timestamp()-make_interval(days=>%s) RETURNING vault_id,change_seq), "
                      "top AS (SELECT vault_id,max(change_seq) AS s FROM gone GROUP BY vault_id) "

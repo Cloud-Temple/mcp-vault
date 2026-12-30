@@ -648,3 +648,113 @@ async def test_compte_suspendu_ferme_meme_si_un_poste_reste_actif(banc, device, 
     assert sql(banc, "SELECT count(*) AS n FROM vault_personal.devices WHERE revoked_at IS NULL")[0][0] == 1
     assert (await device("GET", API + "sync?since=0")).status == 401
     assert (await device.put(str(uuid.uuid4()), write())).status == 401
+
+
+# ── Relecture indépendante du 31/12 ──────────────────────────────────────────
+
+async def test_retrait_hors_du_lot_recopie_jamais_dit_confirme(banc, device, monkeypatch):
+    from mcp_vault.openbao import manager
+    others = [await second(banc, device) for _ in range(3)]
+    monkeypatch.setattr(journal, "BATCH", 2)
+    monkeypatch.setattr(manager, "_client", None)
+    for other in others[:2]:
+        await device("DELETE", API + "devices/" + other.device_id)
+    monkeypatch.setattr(manager, "_client", banc.bao)
+    answer = await device("DELETE", API + "devices/" + others[2].device_id)
+    pending = "SELECT n FROM vault_personal.withdrawals WHERE journaled_at IS NULL"
+    assert sql(banc, pending) == [(3,)] and answer.json["confirmed"] is False
+    assert journal.flush() is True and sql(banc, pending) == []
+
+
+async def test_conflit_non_tranche_jamais_purge_avec_la_corbeille(banc, device):
+    item = str(uuid.uuid4())
+    base = revision((await device.put(item, write())).json)
+    current = revision((await device.put(item, write(base))).json)
+    branch = write(base)
+    await device.put(item, branch)
+    trashed = revision((await device.put(item, write(current, state="trash"))).json)
+    overdue = "UPDATE vault_personal.items SET trashed_at=clock_timestamp()-interval '31 days'"
+    sql(banc, overdue)
+    assert store.maintain()["purged"] == 0
+    assert [b["content"] for b in (await device.sync())["items"][0]["branches"]] == [branch["content"]]
+    await device.put(item, write(trashed, state="trash", resolves=[branch["mutation_id"]]))
+    sql(banc, overdue)
+    assert store.maintain()["purged"] == 1
+
+
+async def test_coffre_plein_peut_etre_allege(banc, device, monkeypatch):
+    one, two = str(uuid.uuid4()), str(uuid.uuid4())
+    base = revision((await device.put(one, write())).json)
+    await device.put(two, write())
+    monkeypatch.setattr(store, "MAX_VAULT_BYTES", 2 * len(b64(100)))
+    assert (await device.put(str(uuid.uuid4()), write())).json["error_type"] == "vault_full"
+    assert (await device.put(one, write(base, content=b64(130)))).json["error_type"] == "vault_full"
+    same = await device.put(one, write(base, state="trash"))
+    assert same.status == 200
+    # Même au-dessus du plafond (abaissé depuis), réduire reste possible.
+    monkeypatch.setattr(store, "MAX_VAULT_BYTES", 10)
+    assert (await device.put(one, write(revision(same.json), content=b64(70)))).status == 200
+
+
+async def test_nombre_de_versions_borne_sans_bloquer_les_modifications(banc, device, monkeypatch):
+    item = str(uuid.uuid4())
+    base = revision((await device.put(item, write())).json)
+    current = revision((await device.put(item, write(base))).json)
+    branch = write(base)
+    await device.put(item, branch)
+    monkeypatch.setattr(store, "MAX_VERSIONS", 2)
+    for target, request in ((str(uuid.uuid4()), write()), (item, write(base))):
+        assert (await device.put(target, request)).json["error_type"] == "vault_full"
+    assert (await device.put(item, write(current, resolves=[branch["mutation_id"]]))).status == 200
+
+
+async def test_synchronisation_lue_dans_un_seul_instantane(banc, device, monkeypatch):
+    """Une écriture validée ENTRE les deux lectures de la page n'y apparaît pas à moitié."""
+    first, last = str(uuid.uuid4()), str(uuid.uuid4())
+    original = write()
+    base = revision((await device.put(first, original)).json)
+    await device.put(last, write())
+    update, done = write(base), []
+
+    class Between(int):
+        def __lt__(self, total):   # évalué entre la lecture des fiches et celle des versions
+            if not done:
+                done.append(store.write_item(hashlib.sha256(device.token.encode()).hexdigest(), first, update))
+            return int.__lt__(self, total)
+    monkeypatch.setattr(store, "SYNC_PAGE_BYTES", Between(store.SYNC_PAGE_BYTES))
+    seen = {i["item_id"]: i for i in (await device.sync())["items"]}
+    assert done and done[0]["outcome"] == "applied"
+    assert seen[first]["current"]["content"] == original["content"] and seen[first]["branches"] == []
+
+
+@pytest.mark.parametrize("operation", ("écriture", "enrôlement"))
+async def test_retrait_pendant_une_operation_du_poste_sans_interblocage(banc, device, operation):
+    code = (await device("POST", API + "devices/invitation")).json["code"]
+    with admin(banc.db) as conn:
+        conn.execute("BEGIN")
+        conn.execute("SELECT 1 FROM vault_personal.principals FOR UPDATE")
+        task = asyncio.create_task(device.put(str(uuid.uuid4()), write()) if operation == "écriture" else Device(banc.app).enroll(code))
+        for _ in range(100):
+            await asyncio.sleep(0.02)
+            if sql(banc, "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")[0][0]:
+                break
+        else:
+            raise AssertionError("l'opération n'a jamais attendu : l'essai ne prouve rien")
+        # Ce que fait un retrait d'accès, une fois la personne verrouillée.
+        conn.execute("SET LOCAL lock_timeout='800ms'")
+        conn.execute("UPDATE vault_personal.devices SET revoked_at=clock_timestamp()")
+        conn.execute("UPDATE vault_personal.invitations SET revoked_at=clock_timestamp()")
+        conn.execute("COMMIT")
+    assert (await task).status == (401 if operation == "écriture" else 403)
+
+
+async def test_demandes_d_ajout_de_poste_bornees_et_oubliees(banc, person, device):
+    ask = lambda: device("POST", API + "devices/invitation")   # noqa: E731
+    assert {(await ask()).status for _ in range(store.MAX_DEVICES)} == {200}
+    refused = await ask()
+    assert (refused.status, refused.json["error_type"]) == (409, "too_many_invitations")
+    assert store.invite(ALICE, person)["code"]   # l'administration n'est pas bloquée par le poste
+    sql(banc, "UPDATE vault_personal.invitations SET created_at=created_at-interval '31 days',expires_at=expires_at-interval '31 days'")
+    recent = (await ask()).json["invitation_id"]
+    store.maintain()
+    assert sql(banc, "SELECT invitation_id::text FROM vault_personal.invitations") == [(recent,)]

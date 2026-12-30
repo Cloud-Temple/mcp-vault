@@ -40,10 +40,18 @@ fn main() {
                 .map(Arc::new)
                 .map_err(|e| json!({"code": e.code(), "message": e.to_string()}));
             if let Ok(desk) = desk.clone() {
+                // Deux fils : le verrouillage n'attend jamais le réseau.
+                let watch = desk.clone();
                 std::thread::spawn(move || {
                     loop {
                         std::thread::sleep(Duration::from_secs(5));
-                        desk.tick();
+                        watch.tick();
+                    }
+                });
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(5));
+                        desk.sync_if_due();
                     }
                 });
             }

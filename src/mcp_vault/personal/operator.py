@@ -8,7 +8,7 @@ from ..storage.postgres import MetadataUnavailable, MutationUnknown, connection,
 # Droits de l'application, table par table : rien n'est effaçable qui n'ait besoin de l'être.
 GRANTS = {
     "meta": "SELECT,UPDATE", "orgs": "SELECT,INSERT", "principals": "SELECT,INSERT,UPDATE",
-    "devices": "SELECT,INSERT,UPDATE", "invitations": "SELECT,INSERT,UPDATE",
+    "devices": "SELECT,INSERT,UPDATE", "invitations": "SELECT,INSERT,UPDATE,DELETE",
     "items": "SELECT,INSERT,UPDATE,DELETE", "versions": "SELECT,INSERT,UPDATE,DELETE",
     "mutations": "SELECT,INSERT,DELETE", "recoveries": "SELECT,INSERT,UPDATE",
     "withdrawals": "SELECT,INSERT,UPDATE", "events": "SELECT,INSERT",
