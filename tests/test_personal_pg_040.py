@@ -758,3 +758,42 @@ async def test_demandes_d_ajout_de_poste_bornees_et_oubliees(banc, person, devic
     recent = (await ask()).json["invitation_id"]
     store.maintain()
     assert sql(banc, "SELECT invitation_id::text FROM vault_personal.invitations") == [(recent,)]
+
+
+async def test_fiche_creee_puis_purgee_apres_la_sauvegarde_ne_revient_pas(banc, device):
+    """Le poste qui n'a jamais reçu l'accusé de sa création la rejoue à l'identique."""
+    restore = snapshot(banc.db)
+    item, creation = str(uuid.uuid4()), write()
+    base = revision((await device.put(item, creation)).json)
+    await device.put(item, write(base, state="trash"))
+    sql(banc, "UPDATE vault_personal.items SET trashed_at=clock_timestamp()-interval '31 days'")
+    assert store.maintain()["purged"] == 1 and journal.flush()
+    restore()
+    journal.reopen()
+    again = await device.put(item, creation)
+    assert (again.status, again.json["error_type"]) == (410, "purged")
+    assert [(i["item_id"], i["state"]) for i in (await device.sync())["items"]] == [(item, "purged")]
+
+
+@pytest.mark.parametrize("without_proof", (False, True))
+async def test_recuperation_annulee_ne_revient_pas_apres_restauration(banc, person, device, without_proof):
+    request = store.request_recovery(ALICE, "alice", person, "départ sans passation")["recovery_id"]
+    store.approve_recovery(BOB, "bob", request)
+    assert store.approve_recovery(CAROL, "carol", request)["state"] == "downloadable"
+    restore = snapshot(banc.db)
+    store.cancel_recovery(ALICE, request)
+    restore()
+    journal.reopen(without_proof=without_proof)
+    with pytest.raises(Refused, match="recovery_closed"):
+        store.download_recovery(ALICE, request)
+
+
+async def test_deux_suppressions_de_contenus_differents_restent_un_conflit(banc, device):
+    item = str(uuid.uuid4())
+    base = revision((await device.put(item, write())).json)
+    await device.put(item, write(base, state="trash"))
+    late = write(base, state="trash")
+    assert (await device.put(item, late)).json["outcome"] == "branched"
+    sql(banc, "UPDATE vault_personal.items SET trashed_at=clock_timestamp()-interval '31 days'")
+    assert store.maintain()["purged"] == 0
+    assert (await device.sync())["items"][0]["branches"][0]["content"] == late["content"]

@@ -12,12 +12,19 @@ async function raw(command, args) {
   return body;
 }
 
+// Chaque verrouillage périme les demandes en cours : une réponse tardive n'est jamais affichée.
+let session = 0;
+export const forgetAnswers = () => { session += 1; };
+
 let onLocked = () => {};
 export const whenLocked = (fn) => (onLocked = fn);
 
 export async function invoke(command, args = {}) {
+  const mine = session;
   try {
-    return await raw(command, args);
+    const answer = await raw(command, args);
+    if (mine !== session && command !== "state" && command !== "unlock") throw { code: "stale", message: "Le coffre a été verrouillé" };
+    return answer;
   } catch (error) {
     const known = error && error.message ? error : { code: "internal", message: String(error) };
     if (known.code === "locked") onLocked();

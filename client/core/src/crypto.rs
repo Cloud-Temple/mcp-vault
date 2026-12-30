@@ -412,6 +412,9 @@ impl VaultKey {
     /// Ouverture par le séquestre reconstitué. Lui ne peut pas vérifier la signature : il ne
     /// connaît pas la clé publique de la personne autrement que par le serveur.
     pub fn open_with_escrow(record: &KeyRecord, private: &[u8; 32], owner: &Owner) -> Result<Self> {
+        if record.format != 1 {
+            return Err(CryptoError::Malformed);
+        }
         let escrow = public_key(private)?;
         let info = record_context("vault-key/escrow", owner, record.generation, &[&escrow]);
         Self::from_plain(record.generation, &hpke_open(private, &info, &decode(&record.for_escrow)?)?)

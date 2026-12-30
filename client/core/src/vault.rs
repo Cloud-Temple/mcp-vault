@@ -199,7 +199,12 @@ pub struct Vault {
     /// Une seule synchronisation à la fois ; l'interface reste utilisable pendant ce temps.
     syncing: Mutex<()>,
     pull_limit: std::time::Duration,
+    pull_weight: usize,
 }
+
+/// Un coffre plein (64 Mio, 60 000 versions) et ses marqueurs, avec de la marge : rien n'est
+/// appliqué avant la dernière page, tout est donc en mémoire.
+const PULL_WEIGHT: usize = 256 * 1024 * 1024;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
@@ -390,7 +395,7 @@ impl Vault {
 
     pub fn load(path: &Path, remote: Box<dyn Remote>, keystore: Box<dyn KeyStore>) -> Result<Self> {
         let db = open_db(path)?;
-        let vault = Self { inner: Mutex::new(Inner { db, open: None }), remote, keystore, syncing: Mutex::new(()), pull_limit: std::time::Duration::from_secs(15 * 60) };
+        let vault = Self { inner: Mutex::new(Inner { db, open: None }), remote, keystore, syncing: Mutex::new(()), pull_limit: std::time::Duration::from_secs(15 * 60), pull_weight: PULL_WEIGHT };
         vault.account()?;
         Ok(vault)
     }
@@ -661,8 +666,8 @@ impl Vault {
     // ── Synchronisation ──────────────────────────────────────────────────────
 
     #[doc(hidden)]
-    pub fn with_pull_limit(mut self, limit: std::time::Duration) -> Self {
-        self.pull_limit = limit;
+    pub fn with_pull_limits(mut self, limit: std::time::Duration, weight: usize) -> Self {
+        (self.pull_limit, self.pull_weight) = (limit, weight);
         self
     }
 
@@ -692,6 +697,7 @@ impl Vault {
         let mut full = since == 0;
         let mut found: BTreeMap<Uuid, Row> = BTreeMap::new();
         let begun = std::time::Instant::now();
+        let mut weight = 0;
         let last = loop {
             // Le curseur peut avancer sans fin : le délai d'une requête ne borne pas le parcours.
             if begun.elapsed() > self.pull_limit {
@@ -705,10 +711,15 @@ impl Vault {
             let broken = || Error::Alert("page de synchronisation illisible".into());
             if page["reset"].as_bool().ok_or_else(broken)? {
                 full = true;
+                weight = 0;
                 found.clear();
             }
             for value in page["items"].as_array().ok_or_else(broken)? {
                 let row: Row = serde_json::from_value(value.clone()).map_err(|_| broken())?;
+                weight += 512 + row.versions().map(|v| 512 + v.content.len() + v.wrapped_key.len()).sum::<usize>();
+                if weight > self.pull_weight {
+                    return Err(Error::Alert("le serveur envoie plus que ce qu'un coffre peut contenir".into()));
+                }
                 found.insert(row.item_id, row);
             }
             let cursor = page["cursor"].as_u64().ok_or_else(broken)?;
@@ -796,13 +807,18 @@ impl Vault {
         for waiting in outbox(&tx, None)? {
             // Accepté et maintenant relu : l'état du serveur prend le relais. Après une
             // restauration, l'accusé ne vaut plus si la version n'y est pas.
-            let shown = row(&tx, waiting.item_id)?.is_some_and(|r| r.versions().any(|v| v.mutation_id == waiting.mutation_id));
+            let present = row(&tx, waiting.item_id)?;
+            let shown = present.as_ref().is_some_and(|r| r.versions().any(|v| v.mutation_id == waiting.mutation_id));
             if let Some(seq) = waiting.done_seq {
-                if restored
+                // Remplacée par une écriture plus récente, la fiche a un numéro plus grand. Sinon le
+                // serveur a accusé réception d'une version qu'il ne présente pas.
+                let lost = restored || (seq <= cursor.1 && present.is_none_or(|r| r.change_seq <= seq));
+                if lost
                     && !shown
                     && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed)
                 {
-                    open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, "server_restored")?;
+                    let reason = if restored { "server_restored" } else { "missing" };
+                    open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, reason)?;
                 }
                 if restored || seq <= cursor.1 {
                     tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;

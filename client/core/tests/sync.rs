@@ -691,7 +691,7 @@ fn tampered(post: &Post, change: impl Fn(&mut Value) + Send + 'static) -> Error 
 #[test]
 fn serveur_qui_pagine_sans_fin_abandonne() {
     let mut a = first(&world());
-    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_pull_limit(std::time::Duration::from_millis(500));
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_pull_limits(std::time::Duration::from_millis(500), usize::MAX);
     a.unlock(MASTER).unwrap();
     let mut cursor = 1_000_000;
     a.line.on(move |method, path, answer| {
@@ -710,6 +710,83 @@ fn serveur_qui_pagine_sans_fin_abandonne() {
     assert!(begun.elapsed().as_secs() < 5);
     a.line.off();
     a.clean();
+}
+
+#[test]
+fn serveur_qui_envoie_trop_abandonne_avant_de_remplir_la_memoire() {
+    let mut a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    a.clean();
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_pull_limits(std::time::Duration::from_secs(60), 100_000);
+    a.unlock(MASTER).unwrap();
+    a.clean();
+    let pages = Arc::new(Mutex::new(0));
+    let counted = pages.clone();
+    let row = json!({"item_id": id, "epoch": Uuid::new_v4(), "revision": 1, "change_seq": 1, "state": "live",
+        "current": {"mutation_id": Uuid::new_v4(), "parent_epoch": null, "parent_revision": null, "state": "live", "generation": 1,
+                    "wrapped_key": "A".repeat(80), "content": "A".repeat(20_000), "created_at": "", "device_id": Uuid::new_v4()}, "branches": []});
+    let mut cursor = 1_000_000;
+    a.line.on(move |method, path, answer| {
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                *counted.lock().unwrap() += 1;
+                cursor += 1;
+                let mut row = row.clone();
+                row["item_id"] = json!(Uuid::new_v4());
+                page.body["items"] = json!([row]);
+                page.body["more"] = true.into();
+                page.body["cursor"] = cursor.into();
+                page.body["reset"] = false.into();
+            }
+            page
+        })
+    });
+    assert_eq!(a.sync().unwrap_err().code(), "alert");
+    assert_eq!(*pages.lock().unwrap(), 5, "arrêt dès que la borne est dépassée");
+    a.line.off();
+    a.clean();
+    assert_eq!(a.passwords(), ["v1"]);
+}
+
+#[test]
+fn accuse_de_reception_mensonger_la_fiche_reste_proposee() {
+    let a = first(&world());
+    a.line.on(|method, path, answer| {
+        answer.map(|mut page| {
+            // Le serveur accepte, avance son curseur, mais ne présente jamais la fiche.
+            if method == "GET" && path.contains("sync") {
+                page.body["items"] = json!([]);
+            }
+            page
+        })
+    });
+    a.add(login("Neuve", "unique")).unwrap();
+    a.sync().unwrap();
+    let kept: Vec<String> = a.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect();
+    assert_eq!(kept, ["unique"]);
+}
+
+#[test]
+fn version_remplacee_avant_relecture_sans_fausse_alerte() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    a.clean();
+    let b = Arc::new(other(&a));
+    // B écrit par-dessus la version de A entre l'accusé reçu par A et sa relecture.
+    let (writer, mut sent) = (b.clone(), false);
+    a.line.on(move |method, _, answer| {
+        if method == "PUT" && !sent {
+            sent = true;
+            writer.clean();
+            writer.edit(id, "de B");
+            writer.clean();
+        }
+        answer
+    });
+    a.edit(id, "de A");
+    a.clean();
+    assert_eq!(versions(&a, id), ["de B"]);
+    assert!(a.proposals().unwrap().is_empty());
 }
 
 #[test]

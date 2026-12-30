@@ -15,6 +15,7 @@
 | Client (§7) | Touch ID, Windows Hello | Absents |
 | Client (§10) | Autre dépôt | Dans ce dépôt, dossier `client/` |
 | SSO (§3) | En option | Absent |
+| Poste ajouté pendant les minutes perdues (§6) | Réenregistré en gardant sa copie | À oublier puis relier ; l'application avertit que l'oubli efface la copie |
 
 ## 1. Ce qui est construit
 
@@ -41,7 +42,7 @@ service. Le client le propose, dit clairement que le serveur pourra lire cette c
 | Administrateur de la plateforme curieux | Oui | Idem |
 | Mot de passe maître faible, essayé hors ligne depuis le serveur | Oui | Clé de compte de 128 bits en plus, jamais envoyée |
 | Serveur compromis qui remplace une clé publique | Oui, si l'empreinte est vérifiée | Empreinte du séquestre transportée par l'invitation (§4) |
-| Serveur compromis qui rend une ancienne version | Détecté | Numéro de révision signé, mémorisé par le client |
+| Serveur compromis qui rend une ancienne version | Détecté | Révisions mémorisées et comparées par le client, qui authentifie aussi le parent et l'identifiant de chaque version ; changement d'époque toujours affiché |
 | Poste compromis, coffre ouvert | **Non** | Aucun gestionnaire de mots de passe ne le peut |
 | Assez de porteurs du séquestre qui s'entendent | **Non** | C'est le principe du séquestre ; la trace couvre l'accès au chiffré |
 
@@ -110,8 +111,10 @@ clé publique du séquestre ─ chiffre aussi la clé du coffre
 ```
 
 - Chaque version de fiche a sa propre clé. Les données liées au chiffrement comprennent le coffre, la fiche,
-  la révision et la version de format : le serveur ne peut ni échanger deux fiches ni en rejouer une.
-- Chaque objet porte sa version de format et ses algorithmes, pour pouvoir en changer.
+  l'identifiant de la version, son parent et le format : le serveur ne peut ni échanger deux fiches ni en rejouer une.
+- La clé du coffre et le trousseau chiffré de la personne portent un numéro de format. Les algorithmes sont
+  fixés par ce format et par l'étiquette `mcp-vault/personal/1/` de chaque contexte : en changer demande un
+  nouveau numéro.
 - **Algorithmes à faire valider par un cryptologue** au regard du guide ANSSI. Point de départ : AES-256-GCM,
   Argon2id, HPKE (RFC 9180), Ed25519. Hybridation post-quantique à examiner : un coffre volé aujourd'hui
   peut être conservé des années.
@@ -235,8 +238,9 @@ La révision est attribuée par le serveur, alors que le §4 la lie au chiffreme
 - Le serveur annonce une **époque**, changée à chaque restauration. Si elle change, le client compare tout au
   lieu de signaler une attaque, et propose de renvoyer ce qui manque. C'est une chance de récupération, **pas
   une garantie** : ce qu'aucun poste n'a gardé est perdu, dans la limite des cinq minutes admises.
-- Un appareil enregistré pendant les minutes perdues est inconnu du serveur : il garde sa copie locale,
-  s'enregistre à nouveau (invitation ou autre poste), puis propose ses modifications.
+- Un appareil enregistré pendant les minutes perdues est inconnu du serveur : il garde sa copie locale, lisible.
+  Pour le relier il faut l'oublier, ce qui l'efface : la personne recopie d'abord ce qui n'est que là.
+- Toute demande de récupération ouverte est annulée à la réouverture : son annulation a pu être perdue.
 - Un serveur compromis pourrait abuser de l'époque pour masquer un retour en arrière : son changement est
   toujours affiché, et le client ne remplace jamais de lui-même une révision plus récente qu'il détient.
 

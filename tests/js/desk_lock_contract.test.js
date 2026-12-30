@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+'use strict';
+/* Application de bureau (v0.40.0), exécutée sous Node avec les VRAIS fichiers de client/app/ui.
+ *
+ * Une réponse arrivée après un verrouillage ne doit rien afficher : ni la fenêtre d'un secret de
+ * service, ni une page calculée avant. Le témoin (sans verrouillage) prouve que l'essai regarde
+ * au bon endroit.
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const assert = require('assert');
+const { pathToFileURL } = require('url');
+
+const SECRET = 'S3cret-De-Service';
+
+class Node {
+    constructor(tag = '') {
+        Object.assign(this, { tagName: tag.toUpperCase(), children: [], attributes: {}, listeners: {}, className: '', dataset: {}, scrollTop: 0, clientHeight: 0 });
+        this.style = {};
+        this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+    }
+    append(...nodes) { for (const n of nodes) { if (n instanceof Node) n.parent = this; this.children.push(n); } }
+    prepend(...nodes) { this.children.unshift(...nodes); }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    replaceWith(node) { this.parent.children[this.parent.children.indexOf(this)] = node; node.parent = this.parent; }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); }
+    setAttribute(k, v) { this.attributes[k] = v; if (k === 'id') this.id = v; }
+    addEventListener(k, fn) { this.listeners[k] = fn; }
+    focus() {}
+    select() {}
+    get firstChild() { return this.children[0]; }
+    get lastChild() { return this.children.at(-1); }
+    get textContent() { return this.children.map((c) => (c instanceof Node ? c.textContent : String(c))).join(' '); }
+    set textContent(text) { this.children = [String(text)]; }
+    all() { return this.children.flatMap((c) => (c instanceof Node ? [c, ...c.all()] : [])); }
+    matches(selector) {
+        const last = selector.trim().split(/\s+/).at(-1);
+        const [, tag, id, classes] = /^([a-z]*)(?:#([\w-]+))?((?:\.[\w-]+)*)$/i.exec(last) || [];
+        return !!last && (!tag || this.tagName === tag.toUpperCase()) && (!id || this.id === id)
+            && (classes || '').split('.').filter(Boolean).every((c) => this.className.split(' ').includes(c));
+    }
+    querySelectorAll(selector) { return this.all().filter((n) => selector.split(',').some((s) => n.matches(s))); }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+const root = new Node('html');
+const body = new Node('body');
+root.append(body);
+for (const id of ['app', 'layer', 'toast']) { const n = new Node('div'); n.id = id; body.append(n); }
+const $ = (s) => root.querySelector(s);
+
+let stage = 'unlocked';
+const answers = {
+    state: () => ({ version: '0', stage, stamp: 1, problem: null, settings: { theme: 'light', lock_minutes: 10, clipboard_seconds: 30 },
+        account: { display_name: 'Dominique', org_name: 'Exemple', email: '', server: 'https://v.test' },
+        status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
+    list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
+    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
+};
+let held = null;            // commande dont la réponse est retenue
+let release = () => {};
+const define = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+define('Node', Node);
+define('navigator', { platform: 'Linux' });
+define('matchMedia', () => ({ matches: false, addEventListener() {} }));
+define('addEventListener', () => {});
+define('requestAnimationFrame', () => {});
+define('setInterval', () => 0);
+define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
+define('window', { __TAURI__: { core: { invoke: async (_, { command }) => {
+    const answer = answers[command]();
+    if (command === held) await new Promise((done) => { release = done; });
+    return answer;
+} } } });
+
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+const click = async (text) => {
+    const target = root.querySelectorAll('button').find((b) => b.textContent.includes(text) || b.attributes['aria-label'] === text);
+    assert(target, `bouton « ${text} » introuvable`);
+    target.listeners.click({ target });
+    await settle();
+};
+
+(async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpv-ui-'));
+    try {
+        const ui = path.join(__dirname, '..', '..', 'client', 'app', 'ui');
+        for (const f of fs.readdirSync(ui).filter((f) => f.endsWith('.js'))) fs.copyFileSync(path.join(ui, f), path.join(folder, f));
+        fs.writeFileSync(path.join(folder, 'package.json'), '{"type":"module"}');
+        await import(pathToFileURL(path.join(folder, 'app.js')));
+        await settle();
+        for (const step of ['Coffres de service', 'web']) await click(step);
+
+        // Témoin : sans verrouillage, la réponse tardive ouvre bien la fenêtre du secret.
+        held = 'service_read';
+        await click('acces');
+        assert.equal($('#layer').children.length, 0);
+        release();
+        await settle();
+        assert.equal($('#layer').children.length, 1, 'témoin : la fenêtre du secret aurait dû s\'ouvrir');
+        await click('Fermer');
+
+        await click('acces');
+        await click('Verrouiller');
+        assert.match($('#app').textContent, /Mot de passe|Ouvrir|Déverrouiller/i);
+        release();
+        await settle();
+        assert.equal($('#layer').children.length, 0, 'secret de service affiché après le verrouillage');
+
+        // Une page préparée avant le verrouillage ne remplace pas l'écran verrouillé.
+        await root.querySelector('form').listeners.submit({ preventDefault() {} });
+        await settle();
+        assert(root.querySelector('nav'), 'le coffre aurait dû se rouvrir');
+        held = 'health';
+        await click('Santé');
+        await click('Verrouiller');
+        release();
+        await settle();
+        assert(!root.querySelector('nav') && root.querySelector('form'), 'page affichée par-dessus l\'écran verrouillé');
+    } finally {
+        fs.rmSync(folder, { recursive: true });
+    }
+    console.log('✓ aucune réponse tardive affichée après un verrouillage');
+})().catch((error) => { console.error(error); process.exit(1); });

@@ -133,7 +133,7 @@ export async function settings() {
     h("div.card", h("h2", "Import"), row("Depuis 1Password, Bitwarden ou un navigateur", "Fichier .1pux, .json ou .csv. Il est lu sur ce poste seulement.", button("Choisir un fichier", importFile, "", "import"))),
     h("div.card", h("h2", "Compte"),
       row(account.display_name, `${account.email ? account.email + ", " : ""}${account.server}`),
-      row("Oublier ce poste", "Efface la copie locale. Votre coffre reste sur le serveur et sur vos autres postes.", button("Oublier", () => forget(status), "bad"))),
+      row("Oublier ce poste", "Efface la copie locale. Ce qui est synchronisé reste sur le serveur et sur vos autres postes.", button("Oublier", () => forget(status), "bad"))),
     h("p.meta", "MCP Vault " + version));
 }
 
@@ -202,6 +202,7 @@ function forget(status) {
   const input = h("input.input", { "aria-label": "Confirmation", placeholder: "oublier ce poste" });
   dialog("Oublier ce poste ?", null, h("div",
     status.pending > 0 && h("div.note.bad", icon("clash"), h("div", h("b", `${status.pending} modifications ne sont pas encore envoyées`), " et seraient perdues.")),
+    h("p", "Une fiche présente seulement ici serait perdue. En cas de doute, vérifiez d'abord sur un autre poste."),
     h("p", "Pour revenir, il faudra un lien d'ajout ou une invitation, votre mot de passe maître et votre clé de compte."),
     h("label.field", h("span", "Tapez « oublier ce poste » pour confirmer"), input)), [["Annuler"], ["Oublier", async () => {
     if ((await attempt(() => invoke("forget", { confirm: input.value.trim() }))) === undefined) return false;

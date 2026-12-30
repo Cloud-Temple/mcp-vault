@@ -316,7 +316,12 @@ impl Desk {
 
             "reveal" => value(self.secret_of(args)?.as_str()),
             "copy" => self.copy(self.secret_of(args)?)?,
-            "copy_text" => self.copy(secret(args, "text")?)?,
+            "copy_text" => {
+                if self.vault().is_ok_and(|v| !v.is_unlocked()) {
+                    return Err(Error::Locked);
+                }
+                self.copy(secret(args, "text")?)?
+            }
             "totp" => {
                 let text = self.secret_of(args)?;
                 let code = Totp::parse(&text).ok_or_else(|| Error::invalid("Code à usage unique illisible"))?;
@@ -587,7 +592,7 @@ impl Desk {
         let remote: Box<dyn Remote> = Box::new(Http::new(&server)?);
         let service = Service { remote: &*remote, token: &token };
         let place = || Ok::<_, Error>((arg::<String>(args, "vault")?, arg::<String>(args, "path")?));
-        Ok(match command {
+        let out = match command {
             "service_connect" => {
                 let found = service.vaults()?;
                 self.keychain.set(SERVICE_TOKEN, &Zeroizing::new(format!("{server} {}", *token)))?;
@@ -608,7 +613,9 @@ impl Desk {
                 Value::Null
             }
             _ => return Err(Error::invalid("Commande inconnue")),
-        })
+        };
+        // Verrouillé pendant que le serveur répondait : la réponse n'est pas montrée.
+        if vault.is_unlocked() { Ok(out) } else { Err(Error::Locked) }
     }
 }
 

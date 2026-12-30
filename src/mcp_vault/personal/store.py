@@ -715,6 +715,12 @@ def cancel_recovery(actor, recovery_id):
     return transaction(run)
 
 
+def close_recoveries(conn):
+    """Après une restauration, une annulation a pu être oubliée : toute demande est à refaire."""
+    conn.execute(f"UPDATE vault_personal.recoveries SET cancelled_at=clock_timestamp() WHERE instance_id=%s AND cancelled_at IS NULL "
+                 f"AND (approved_at IS NULL OR approved_at>clock_timestamp()-interval '{RECOVERY_HOURS} hours')", (_instance(),))
+
+
 def download_recovery(actor, recovery_id):
     """Export chiffré du seul coffre visé. La trace est validée AVANT que l'appelant l'envoie."""
     def run(conn, meta):
@@ -741,9 +747,9 @@ def download_recovery(actor, recovery_id):
 
 # ── Entretien ────────────────────────────────────────────────────────────────
 
-# Une modification faite ailleurs et jamais tranchée n'est pas effacée avec la fiche.
+# Une autre version, jamais tranchée, n'est pas effacée avec la fiche, même en corbeille elle aussi.
 _NO_CONFLICT = ("AND NOT EXISTS (SELECT 1 FROM vault_personal.versions v WHERE v.instance_id=i.instance_id "
-                "AND v.vault_id=i.vault_id AND v.item_id=i.item_id AND v.state='live') ")
+                "AND v.vault_id=i.vault_id AND v.item_id=i.item_id AND v.mutation_id<>i.current_version) ")
 
 
 def maintain(limit=200):
@@ -801,8 +807,12 @@ def purge_items(conn, person, ids):
     seq = conn.execute("SELECT seq FROM vault_personal.principals WHERE instance_id=%s AND principal_id=%s",
                        (_instance(), person["principal_id"])).fetchone()["seq"]
     for offset, item_id in enumerate(ids, 1):
-        conn.execute("UPDATE vault_personal.items SET state='purged',purged_at=clock_timestamp(),trashed_at=NULL,"
-                     "current_version=NULL,change_seq=%s WHERE instance_id=%s AND vault_id=%s AND item_id=%s",
-                     (seq + offset, *vault, item_id))
+        # Fiche absente (restauration d'avant sa création) : le marqueur est créé quand même,
+        # sinon un poste qui rejoue sa création la ferait revenir.
+        conn.execute("INSERT INTO vault_personal.items(instance_id,vault_id,item_id,epoch,revision,change_seq,state,purged_at) "
+                     "SELECT %s,%s,%s,epoch,%s,%s,'purged',clock_timestamp() FROM vault_personal.meta WHERE instance_id=%s "
+                     "ON CONFLICT(instance_id,vault_id,item_id) DO UPDATE SET state='purged',purged_at=EXCLUDED.purged_at,"
+                     "trashed_at=NULL,current_version=NULL,change_seq=EXCLUDED.change_seq",
+                     (*vault, item_id, seq + offset, seq + offset, _instance()))
     conn.execute("UPDATE vault_personal.principals SET seq=seq+%s WHERE instance_id=%s AND principal_id=%s",
                  (len(ids), _instance(), person["principal_id"]))

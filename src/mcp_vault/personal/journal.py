@@ -155,10 +155,10 @@ def _apply(conn, event):
         store._revoke_access(conn, known)
         store._erase(conn, known)
     elif kind == "purged" and known["status"] != "closed":
-        ids = [r["i"] for r in conn.execute("SELECT item_id::text AS i FROM vault_personal.items WHERE instance_id=%s AND vault_id=%s "
-                                            "AND item_id=ANY(%s::uuid[]) AND state<>'purged'",
-                                            (instance, known["vault_id"], event["items"])).fetchall()]
-        store.purge_items(conn, known, ids)
+        done = {r["i"] for r in conn.execute("SELECT item_id::text AS i FROM vault_personal.items WHERE instance_id=%s AND vault_id=%s "
+                                             "AND item_id=ANY(%s::uuid[]) AND state='purged'",
+                                             (instance, known["vault_id"], event["items"])).fetchall()}
+        store.purge_items(conn, known, [i for i in event["items"] if i not in done])
 
 
 def _revoke_everything(conn):
@@ -214,6 +214,7 @@ def reopen(*, without_proof=False):
             # Une invitation consommée pendant les minutes perdues redeviendrait utilisable.
             conn.execute("UPDATE vault_personal.invitations SET revoked_at=clock_timestamp() WHERE instance_id=%s AND revoked_at IS NULL "
                          "AND device_id IS NULL", (store._instance(),))
+            store.close_recoveries(conn)
             if without_proof:
                 _revoke_everything(conn)
             store.withdraw(conn, kind="all_revoked" if without_proof else "reopened", principal_id=str(uuid.UUID(int=0)))

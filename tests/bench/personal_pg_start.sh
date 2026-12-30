@@ -1,6 +1,6 @@
 # À sourcer : démarre un PostgreSQL jetable en TLS. Définit name, work, password et le nettoyage.
 name="mcpv-personal-$$"; work=$(mktemp -d)
-clean() { docker rm -f "$name-pg" "$name-srv" >/dev/null 2>&1 || true; docker network rm "$name" >/dev/null 2>&1 || true; rm -rf "$work"; }
+clean() { docker rm -fv "$name-pg" "$name-srv" >/dev/null 2>&1 || true; docker network rm "$name" >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap clean EXIT
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=banc" \
   -keyout "$work/ca.key" -out "$work/ca.crt" -addext "basicConstraints=critical,CA:TRUE" 2>/dev/null

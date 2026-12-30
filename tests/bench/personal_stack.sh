@@ -9,7 +9,7 @@ port=${BANC_PORT:-18190}; url="http://127.0.0.1:$port"
 docker build -q --target production -t mcp-vault:pile . >/dev/null
 docker build -q -t mcp-vault-waf:pile waf >/dev/null
 source tests/bench/personal_pg_start.sh
-trap 'docker rm -f "$name-app" "$name-waf" "$name-s3" >/dev/null 2>&1 || true; docker volume rm "$name-bao" >/dev/null 2>&1 || true; clean' EXIT
+trap 'docker rm -fv "$name-app" "$name-waf" "$name-s3" >/dev/null 2>&1 || true; docker volume rm "$name-bao" >/dev/null 2>&1 || true; clean' EXIT
 umask 077
 secret() { openssl rand -hex 32; }
 pw_app=$(secret); pw_prov=$(secret); pw_maint=$(secret)
@@ -54,7 +54,7 @@ ready() { # En installation, /health et /ready restent fermés : seul l'état op
   else docker exec "$name-app" python -c "import urllib.request as u;u.urlopen('http://127.0.0.1:8030/ready')" >/dev/null 2>&1; fi
 }
 start() { # $1 : mode opérateur
-  docker rm -f "$name-app" >/dev/null 2>&1 || true
+  docker rm -fv "$name-app" >/dev/null 2>&1 || true
   docker run -d --name "$name-app" --network "$name" --network-alias mcp-vault --cap-add IPC_LOCK --env-file "$work/env" \
     -e METADATA_OPERATOR_MODE="$1" -v "$work/ca.crt:/run/banc-ca.crt:ro" -v "$name-bao:/openbao/file" mcp-vault:pile >/dev/null
   for _ in $(seq 60); do

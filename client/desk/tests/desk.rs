@@ -237,6 +237,8 @@ fn verrouillage_par_inactivite_et_apres_une_veille() {
         assert_eq!(post.stage(), if person { "unlocked" } else { "locked" }, "{command}");
         post.ok("lock", json!({}));
     }
+    assert_eq!(post.code("copy_text", json!({ "text": SECRET })), "locked");
+    assert_eq!(post.board.now(), "");
     // Veille : l'horloge murale saute, pas l'autre.
     post.ok("unlock", json!({ "master": MASTER }));
     // La surveillance ne synchronise pas : un serveur lent retarderait le verrouillage.
@@ -284,6 +286,65 @@ fn jeton_de_service_jamais_presente_a_un_autre_serveur() {
     assert_ne!(post.code("service_vaults", json!({})), "service_absent");
     post.ok("forget", json!({"confirm": "oublier ce poste"}));
     assert!(post.keychain.0.lock().unwrap().is_empty());
+}
+
+/// Relais vers le vrai serveur. Il répond lui-même aux lectures de coffres de service, après `wait`.
+fn relay(wait: Arc<std::sync::Barrier>) -> String {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let behind = server().trim_start_matches("http://").to_owned();
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().map(|c| c.unwrap()) {
+            let (behind, wait) = (behind.clone(), wait.clone());
+            std::thread::spawn(move || {
+                let mut head = vec![0; 65_536];
+                let size = client.read(&mut head).unwrap_or(0);
+                if head.starts_with(b"GET /admin/api/vaults/") {
+                    wait.wait();
+                    wait.wait();
+                    let body = json!({"status": "ok", "data": {"password": SECRET}}).to_string();
+                    let _ = write!(client, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                    return;
+                }
+                let mut upstream = TcpStream::connect(behind).unwrap();
+                upstream.write_all(&head[..size]).unwrap();
+                let (mut from, mut to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+                let _ = std::io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    address
+}
+
+#[test]
+fn secret_de_service_recu_apres_verrouillage_jamais_rendu() {
+    let wait = Arc::new(std::sync::Barrier::new(2));
+    let address = relay(wait.clone());
+    let mut found = Invitation::parse(&invitation()).unwrap();
+    found.server = address.clone();
+    let post = Arc::new(Post::new());
+    post.ok("enroll", json!({"link": found.link(), "server": "", "device_name": "p"}));
+    post.ok("enroll_create", json!({ "master": MASTER }));
+    post.keychain.set("coffres-de-service", &format!("{address} JETON")).unwrap();
+    for locked in [false, true] {
+        let reader = post.clone();
+        let reading = std::thread::spawn(move || reader.desk.invoke("service_read", &json!({"vault": "web", "path": "a"})));
+        wait.wait(); // la demande est arrivée au serveur
+        if locked {
+            post.ok("lock", json!({}));
+        }
+        wait.wait(); // il répond
+        let answer = reading.join().unwrap();
+        if locked {
+            assert_eq!(answer.unwrap_err()["code"], "locked");
+        } else {
+            assert_eq!(answer.unwrap()["password"], SECRET, "témoin : le relais rend bien le secret");
+        }
+    }
 }
 
 #[test]

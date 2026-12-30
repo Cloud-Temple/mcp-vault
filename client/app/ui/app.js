@@ -1,6 +1,6 @@
 // Démarrage, ouverture du coffre, cadre et liste.
 import { $, button, confirmDialog, h, icon, iconButton, toast } from "./dom.js";
-import { KINDS, S, attempt, copy, invoke, when, whenLocked } from "./state.js";
+import { KINDS, S, attempt, copy, forgetAnswers, invoke, when, whenLocked } from "./state.js";
 import { chooseKind, renderItem, tile } from "./item.js";
 import * as pages from "./pages.js";
 
@@ -202,7 +202,7 @@ function empty() {
 
 const NOTICES = {
   server_restored: ["warn", "Le serveur a été restauré", "Il a pu revenir en arrière. Vos versions plus récentes sont gardées et proposées dans « À vérifier ». Si votre administrateur ne l'a pas annoncé, prévenez-le."],
-  recovered: ["bad", "Votre coffre a été récupéré par l'entreprise", "Une copie en a été remise aux porteurs. La clé de votre coffre a été changée depuis."],
+  recovered: ["bad", "Votre coffre a été récupéré par l'entreprise", "Une copie chiffrée a été remise, que les porteurs réunis peuvent ouvrir. La clé de votre coffre change à la prochaine synchronisation réussie."],
 };
 
 function notices() {
@@ -213,8 +213,8 @@ function notices() {
   });
   if (status.password_changed_elsewhere) out.push(h("div.note", icon("info"), h("div", h("b", "Mot de passe maître changé sur un autre poste"), h("p", "L'ancien ouvre encore ce poste jusqu'à la première ouverture avec le nouveau."))));
   if (problem && problem.code !== "offline") {
-    out.push(h("div.note.bad", icon("clash"), h("div", h("b", problem.code === "revoked" ? "Ce poste a été retiré" : "Synchronisation arrêtée"),
-      h("p", problem.code === "revoked" ? "Il ne reçoit plus rien. Vos fiches restent lisibles ici. Pour le relier de nouveau, oubliez ce poste dans les réglages puis demandez une invitation." : problem.message))));
+    out.push(h("div.note.bad", icon("clash"), h("div", h("b", problem.code === "revoked" ? "Ce poste n'est plus reconnu" : "Synchronisation arrêtée"),
+      h("p", problem.code === "revoked" ? "Il a été retiré, ou ajouté après la sauvegarde qu'un serveur restauré a reprise. Vos fiches restent lisibles ici. Avant de l'oublier pour le relier de nouveau, recopiez celles qui ne sont pas sur un autre poste : l'oubli les efface." : problem.message))));
   }
   return out;
 }
@@ -308,6 +308,8 @@ export async function boot() {
   $("#layer").replaceChildren();
   if (S.app.stage === "welcome") return welcome();
   if (S.app.stage === "locked") {
+    forgetAnswers();
+    turn += 1; // une page en préparation ne recouvrira pas l'écran verrouillé
     Object.assign(S, { view: "all", tag: null, query: "", items: [], catalog: [], selected: null, editing: false });
     S.app.service = null;
     return unlock();

@@ -105,6 +105,11 @@ Après restauration de la base, les coffres personnels restent fermés s'il manq
    ```
 
 4. Revenir à `METADATA_OPERATOR_MODE=disabled`.
+5. Prévenir les personnes :
+   - un poste ajouté depuis la sauvegarde n'est plus reconnu. Avant de l'oublier pour le relier, recopier les fiches
+     qui ne sont que là : **l'oubli les efface** ;
+   - les demandes de récupération ouvertes sont annulées et à refaire ;
+   - une récupération téléchargée depuis la sauvegarde n'est plus signalée à la personne : le journal d'audit la garde.
 
 Faire l'exercice depuis un environnement vide avant la mise en service, puis deux fois par an.
 
