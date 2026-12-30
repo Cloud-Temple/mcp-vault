@@ -105,10 +105,10 @@ impl Clipboard for SystemClipboard {
     }
 
     fn clear_if(&self, text: &str) {
-        if let Ok(mut board) = arboard::Clipboard::new() {
-            if board.get_text().is_ok_and(|now| Zeroizing::new(now).as_str() == text) {
-                let _ = board.clear();
-            }
+        if let Ok(mut board) = arboard::Clipboard::new()
+            && board.get_text().is_ok_and(|now| Zeroizing::new(now).as_str() == text)
+        {
+            let _ = board.clear();
         }
     }
 }

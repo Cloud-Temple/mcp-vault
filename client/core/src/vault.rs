@@ -762,7 +762,7 @@ impl Vault {
                 if !restored && next.epoch == known.epoch && next.revision < known.revision {
                     return Err(Error::Alert("le serveur présente une ancienne version d'une fiche".into()));
                 }
-                self.keep_lost(&tx, open, &new_key, &account, known, Some(next), restored)?;
+                Self::keep_lost(&tx, open, &new_key, &account, known, Some(next), restored)?;
             }
             if next.state == "purged" {
                 tx.execute("DELETE FROM items WHERE item_id=?1", [id.to_string()])?;
@@ -776,7 +776,7 @@ impl Vault {
         if full {
             // Liste complète : ce que ce poste a et que le serveur n'a plus.
             for known in rows(&tx)?.iter().filter(|r| !found.contains_key(&r.item_id)) {
-                self.keep_lost(&tx, open, &new_key, &account, known, None, restored)?;
+                Self::keep_lost(&tx, open, &new_key, &account, known, None, restored)?;
                 tx.execute("DELETE FROM items WHERE item_id=?1", [known.item_id.to_string()])?;
                 touched.insert(known.item_id);
             }
@@ -786,10 +786,11 @@ impl Vault {
             // restauration, l'accusé ne vaut plus si la version n'y est pas.
             let shown = row(&tx, waiting.item_id)?.is_some_and(|r| r.versions().any(|v| v.mutation_id == waiting.mutation_id));
             if let Some(seq) = waiting.done_seq {
-                if restored && !shown {
-                    if let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed) {
-                        open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, "server_restored")?;
-                    }
+                if restored
+                    && !shown
+                    && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed)
+                {
+                    open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, "server_restored")?;
                 }
                 if restored || seq <= cursor.1 {
                     tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
@@ -822,7 +823,7 @@ impl Vault {
     }
 
     /// Avant de remplacer `known` : si `next` n'en descend pas, garde une proposition.
-    fn keep_lost(&self, tx: &Transaction, open: &Open, new_key: &VaultKey, account: &Account, known: &Row, next: Option<&Row>, restored: bool) -> Result<()> {
+    fn keep_lost(tx: &Transaction, open: &Open, new_key: &VaultKey, account: &Account, known: &Row, next: Option<&Row>, restored: bool) -> Result<()> {
         let Some(current) = known.current.as_ref().filter(|v| v.state == "live") else { return Ok(()) };
         let Some(item) = current.open(&open.key, account.vault_id, known.item_id) else { return Ok(()) };
         let reason = match next {

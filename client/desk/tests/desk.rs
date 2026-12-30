@@ -2,7 +2,7 @@
 //! Ces essais passent par `invoke`, seule porte de l'interface.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -69,8 +69,8 @@ impl Drop for Post {
     }
 }
 
-fn open_desk(folder: &PathBuf, keychain: &Arc<Memory>, board: &Arc<Board>) -> Desk {
-    Desk::new(folder.clone(), keychain.clone(), board.clone()).unwrap().with_kdf(|| KdfParameters::with_cost(65_536, 2, 1))
+fn open_desk(folder: &Path, keychain: &Arc<Memory>, board: &Arc<Board>) -> Desk {
+    Desk::new(folder.to_path_buf(), keychain.clone(), board.clone()).unwrap().with_kdf(|| KdfParameters::with_cost(65_536, 2, 1))
 }
 
 impl Post {

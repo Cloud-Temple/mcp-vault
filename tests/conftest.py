@@ -36,6 +36,10 @@ from unittest.mock import MagicMock
 # AVANT eux pour rendre `mcp_vault` importable → `ModuleNotFoundError: mcp_vault` quand on
 # les exécutait seuls ou dans un sous-ensemble. Le conftest racine est importé avant toute
 # collecte : on garantit ici l'import pour TOUS les tests, quel que soit l'ordre.
+# La configuration est mise en cache au premier import du serveur : sans clé posée ici, le premier
+# fichier collecté fixait la valeur par défaut, refusée au démarrage, pour tous les autres.
+os.environ.setdefault("ADMIN_BOOTSTRAP_KEY", "Test-Bootstrap-Key-2026-Pour-Tests!!")
+
 _SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
