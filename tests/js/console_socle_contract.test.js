@@ -71,13 +71,14 @@ const tick = async () => { for (let i = 0; i < 10; i++) await new Promise(r => s
 /* Réponses retenues : le test choisit l'ordre d'arrivée. */
 function held(world) {
     const pending = [];
-    world.fetch = (url, o = {}) => new Promise(resolve => pending.push({ url, method: o.method || 'GET', body: o.body, resolve }));
+    world.fetch = (url, o = {}) => new Promise((resolve, reject) => pending.push({ url, method: o.method || 'GET', body: o.body, resolve, reject }));
     const answer = async (match, body, status, last = false) => {
         const found = r => `${r.method} ${r.url}`.includes(match);
         const i = last ? pending.findLastIndex(found) : pending.findIndex(found);
         assert.ok(i >= 0, `requête absente : ${match} parmi ${pending.map(r => `${r.method} ${r.url}`)}`);
         const [request] = pending.splice(i, 1);
-        request.resolve(reply(body, status));
+        if (body === 'PANNE') request.reject(new TypeError('réseau'));
+        else request.resolve(reply(body, status));
         await tick();
         return request;
     };
@@ -294,6 +295,65 @@ process.exitCode = 1;
         await one;
         await assert.rejects(w.answer('/audit', {}), /requête absente/);
         assert.ok(w.get('auditResults').innerHTML.includes('SUITE'));
+    }
+
+    {
+        // Tous → Refusé → Tous : la première réponse « Tous » est plus vieille que la troisième.
+        const w = start();
+        const entry = (client) => ({ status: 'ok', entries: [{ ts: '', tool: 't', client, status: 'ok' }] });
+        w.world.navigate('activity');
+        w.world.run(() => w.world.setAuditFilter('status', 'denied'));
+        w.world.run(() => w.world.setAuditFilter('status', ''));
+        await w.answer('/audit?limit=200', entry('ANCIEN'));
+        await w.answer.last('/audit?limit=200', entry('RECENT'));
+        const results = w.get('auditResults').innerHTML;
+        assert.ok(results.includes('RECENT') && !results.includes('ANCIEN'), `journal : ${results}`);
+    }
+    {
+        // Panne réseau tardive d'une lecture abandonnée : l'inventaire valide reste.
+        const w = start();
+        w.world.navigate('policies');
+        w.world.navigate('vaults');
+        w.world.navigate('policies');
+        await w.answer.last('/policies', { status: 'ok', policies: w.policies });
+        await w.answer('/policies', 'PANNE');
+        const shown = w.get('page-policies').innerHTML;
+        assert.ok(shown.includes('pol-a') && !shown.includes('injoignable'), `inventaire : ${shown}`);
+        // La même panne sur la lecture courante, elle, s'affiche.
+        w.world.refresh();
+        await w.answer('/policies', 'PANNE');
+        assert.ok(w.get('page-policies').innerHTML.includes('Serveur injoignable'));
+    }
+
+    /* 8 bis. Une fenêtre survit au rechargement de la fiche du MÊME coffre. */
+    {
+        const w = start();
+        w.world.run(() => w.world.selectVault('v'));
+        const dialog = w.get('modalWriteSecret');
+        const field = w.get('wsField_password');
+        field.closest = () => dialog;
+        field.parentElement = { querySelector: () => null };
+        const generate = () => { w.world.run(() => w.world.generatePasswordFor('wsField_password', { disabled: false })); };
+        const reload = () => { w.world.run(() => w.world.selectVault('v')); };
+        dialog.open = true;
+        generate(); reload();
+        await w.answer('/generate-password', { password: 'GENERE' });
+        assert.strictEqual(field.value, 'GENERE', 'mot de passe généré perdu');
+        field.value = '';
+        generate();
+        dialog.open = false;
+        await w.answer('/generate-password', { password: 'TARDIF' });
+        assert.strictEqual(field.value, '', 'mot de passe écrit dans une fenêtre fermée');
+
+        w.world.run(() => w.world.promptSshSign('v'));
+        reload();
+        await w.answer('/ssh/roles', { status: 'ok', roles: ['ops'] });
+        assert.ok(w.get('modalSshSign').open && w.get('sgVaultId').value === 'v', 'signature SSH jamais ouverte');
+        w.get('modalSshSign').open = false;
+        w.world.run(() => w.world.promptSshSign('v'));
+        w.world.run(() => w.world.selectVault('autre'));
+        await w.answer('/ssh/roles', { status: 'ok', roles: ['ops'] });
+        assert.ok(!w.get('modalSshSign').open, 'signature ouverte pour un coffre quitté');
     }
 
     /* 9. Un jeton créé n'est jamais perdu, même si l'écran a changé. */

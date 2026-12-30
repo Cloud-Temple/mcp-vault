@@ -7,11 +7,21 @@ const IDLE_LOCK_MS = 15 * 60 * 1000;
 /* Toute réponse exploitable est un objet avec `status`. Une panne réseau ou une
    page d'erreur du WAF devient { status: 'error' } : l'écran affiche la cause au
    lieu de rester sur « Chargement ». Seul l'abandon volontaire (déconnexion)
-   lève, pour qu'aucune réponse tardive ne repeuple une session fermée. */
-async function api(endpoint, opts = {}) {
+   lève, pour qu'aucune réponse tardive ne repeuple une session fermée.
+
+   Une lecture dont l'écran a changé est abandonnée de même. `anyView` l'évite pour
+   une fenêtre, qui survit au rechargement de la fiche placée dessous : l'appelant
+   vérifie alors lui-même que sa fenêtre ou son coffre est toujours le bon. */
+async function api(endpoint, { anyView = false, ...opts } = {}) {
     const session = STATE.requests;
     const signal = session ? session.signal : undefined;
     const here = viewMarker();
+    const stopIfSessionClosed = () => {
+        if (session && (signal.aborted || session !== STATE.requests)) throw new DOMException('Session fermée', 'AbortError');
+    };
+    const stopIfViewLeft = () => {
+        if ((opts.method || 'GET') === 'GET' && !anyView && !here()) throw new DOMException('Écran quitté', 'AbortError');
+    };
     let reply;
     try {
         reply = await fetch(`${API}${endpoint}`, {
@@ -22,22 +32,22 @@ async function api(endpoint, opts = {}) {
             ...opts,
         });
     } catch (e) {
-        if (signal && signal.aborted) throw e;
+        stopIfSessionClosed();
+        stopIfViewLeft();
         return { status: 'error', error_type: 'network', message: 'Serveur injoignable' };
     }
     let data;
     try {
         data = await reply.json();
     } catch (e) {
-        if (signal && signal.aborted) throw e;
         data = { status: 'error', message: `Réponse illisible du serveur (HTTP ${reply.status})` };
     }
-    if (session && session !== STATE.requests) throw new DOMException('Session fermée', 'AbortError');
+    stopIfSessionClosed();
     if (reply.status === 401 && STATE.clientName) {
         logout('Jeton expiré ou révoqué : reconnectez-vous.');
         throw new DOMException('Session fermée', 'AbortError');
     }
-    if ((opts.method || 'GET') === 'GET' && !here()) throw new DOMException('Écran quitté', 'AbortError');
+    stopIfViewLeft();
     return data;
 }
 

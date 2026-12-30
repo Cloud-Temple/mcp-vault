@@ -31,7 +31,7 @@ const TOOL_LABELS = {
 
 const emptyAuditFilter = () => ({ category: '', status: '', client: '', vault_id: '', minutes: 0 });
 let auditFilter = emptyAuditFilter();
-let auditReading = '';       // sélection en cours de lecture
+let auditReading = null;     // lecture en cours : { selection }, unique même à sélection égale
 
 /* « 1 h » reste une fenêtre GLISSANTE : la borne est recalculée à chaque lecture. */
 function auditQuery(filter, now = Date.now()) {
@@ -53,13 +53,13 @@ async function loadActivity() {
     // Une seule lecture par sélection ; un filtre changé entre-temps en lance une autre
     // et la première, devenue fausse, n'est pas affichée.
     const selection = `${STATE.view} ${JSON.stringify(auditFilter)}`;
-    if (auditReading === selection) return;
-    auditReading = selection;
+    if (auditReading && auditReading.selection === selection) return;
+    const reading = auditReading = { selection };
     try {
         const data = await api(`/audit?${auditQuery(auditFilter)}`);
-        if (auditReading === selection) renderAuditResults(data);
+        if (auditReading === reading) renderAuditResults(data);
     } finally {
-        if (auditReading === selection) auditReading = '';
+        if (auditReading === reading) auditReading = null;
     }
 }
 

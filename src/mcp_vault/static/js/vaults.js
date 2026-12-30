@@ -204,10 +204,13 @@ async function generatePasswordFor(fieldId, button) {
     if (button) button.disabled = true;
     let result;
     try {
-        result = await api('/generate-password');
+        result = await api('/generate-password', { anyView: true });
     } finally {
         if (button) button.disabled = false;
     }
+    // Fenêtre fermée ou formulaire refait entre-temps : ce champ n'est plus le bon.
+    const dialog = el.closest('dialog');
+    if ((dialog && !dialog.open) || document.getElementById(fieldId) !== el) return;
     if (!result.password) { alert(`Génération impossible : ${result.message || 'réponse vide'}`); return; }
     el.value = result.password;
     el.type = 'text';                                 // l'utilisateur voit ce qu'il enregistre
@@ -649,11 +652,12 @@ async function doSshSetup() {
 }
 
 async function promptSshSign(vaultId) {
+    const data = await api(`/vaults/${encodeURIComponent(vaultId)}/ssh/roles`, { anyView: true });
+    if (_selectedVault !== vaultId) return;
     document.getElementById('sgVaultId').value = vaultId;
     document.getElementById('sgPublicKey').value = '';
     document.getElementById('sgTtl').value = '30m';
     document.getElementById('sgResult').innerHTML = '';
-    const data = await api(`/vaults/${encodeURIComponent(vaultId)}/ssh/roles`);
     document.getElementById('sgRoleName').innerHTML = (data.roles || [])
         .map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('');
     openModal('modalSshSign');
@@ -680,7 +684,9 @@ async function doSshSign() {
 
 /* ─── Accès SSH JIT opérateur ─── */
 async function promptOperatorSshAccess(profileId) {
-    const data = await api('/ssh/operator-profiles');
+    const vaultId = _selectedVault;
+    const data = await api('/ssh/operator-profiles', { anyView: true });
+    if (_selectedVault !== vaultId) return;
     const profile = data && data.status === 'ok'
         ? (data.profiles || []).find((item) => item.profile_id === profileId)
         : null;

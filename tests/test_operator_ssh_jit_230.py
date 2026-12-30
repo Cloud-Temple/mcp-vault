@@ -1323,6 +1323,7 @@ class TestSshCaDoesNotLeakBackendDiagnostics:
         with patch("mcp_vault.vault.ssh_ca.get_hvac_client", return_value=client):
             result = _run(sign_ssh_key("agentic-platform", "bastion-operator", PUBLIC_KEY, "900s"))
 
+        client.write.assert_called_once()
         assert result["status"] == "error"
         assert result["message"] == "Erreur backend OpenBao"
         assert "SENSITIVE" not in result["message"]
