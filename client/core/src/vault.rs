@@ -570,14 +570,21 @@ impl Vault {
     }
 
     /// Efface la copie locale et le trousseau. Les modifications non envoyées sont perdues.
+    /// Si le fichier ne peut pas être effacé, ses clés sont remises : sans elles, plus rien ne l'ouvrirait.
     pub fn forget(self, path: &Path) -> Result<()> {
+        let kept = self.keystore.load()?;
         self.keystore.clear()?;
         drop(self.inner);
         for suffix in ["", "-wal", "-shm"] {
             let mut file = path.as_os_str().to_owned();
             file.push(suffix);
             match std::fs::remove_file(&file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Storage(e.to_string())),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    if let (true, Some(secrets)) = (path.exists(), &kept) {
+                        self.keystore.save(secrets)?;
+                    }
+                    return Err(Error::Storage(e.to_string()));
+                }
                 _ => {}
             }
         }
@@ -992,7 +999,11 @@ impl Vault {
                 }
             }
         }
-        for waiting in outbox(&tx, None)? {
+        let queue = outbox(&tx, None)?;
+        // Création partie sans réponse connue, et absente d'une liste complète : elle a pu être reçue, puis
+        // effacée il y a si longtemps que le serveur a oublié l'une et l'autre.
+        let doubtful: BTreeSet<Uuid> = queue.iter().filter(|w| full && w.request.is_some()).map(|w| w.item_id).collect();
+        for waiting in queue {
             // Accepté : la lecture, toujours postérieure à l'envoi, doit le contenir. L'état du
             // serveur prend alors le relais. Aucun numéro ne fait patienter : le serveur le choisit,
             // et les envois s'accumuleraient ici.
@@ -1007,7 +1018,7 @@ impl Vault {
                     open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, reason)?;
                 }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
-            } else if waiting.base.is_some() && row(&tx, waiting.item_id)?.is_none() {
+            } else if (waiting.base.is_some() || doubtful.contains(&waiting.item_id)) && row(&tx, waiting.item_id)?.is_none() {
                 // Modification d'une fiche qui n'existe plus : elle ne revient que sur demande.
                 if let Some(item) = open.open_draft(waiting.item_id, &waiting.draft) {
                     open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, "deleted_elsewhere")?;
@@ -1063,10 +1074,12 @@ impl Vault {
 
     /// Avant de remplacer `known` : garde en proposition chaque version que la suivante ne nomme pas.
     fn keep_lost(tx: &Transaction, open: &Open, account: &Account, known: &Row, (named, reason): (BTreeSet<Uuid>, &str), cutoff: OffsetDateTime) -> Result<()> {
+        // Un conflit jamais tranché ne vieillit pas en corbeille : le serveur ne le purge pas non plus.
+        let settled = known.branches.is_empty();
         for version in known.versions().filter(|v| !named.contains(&v.mutation_id)) {
             if let Some(item) = version.open(&open.key, account.vault_id, known.item_id) {
                 // État authentifié : il entre dans le contexte du chiffrement.
-                open.rescue(tx, known.item_id, version.mutation_id, (&item, version.state != "live"), cutoff, reason)?;
+                open.rescue(tx, known.item_id, version.mutation_id, (&item, settled && version.state != "live"), cutoff, reason)?;
             }
         }
         Ok(())

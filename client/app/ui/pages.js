@@ -219,7 +219,7 @@ function importFile() {
         found.attachments > 0 && h("div.note.warn", icon("info"), h("div", `${found.attachments} pièces jointes ne sont pas reprises. Gardez-les ailleurs avant d'effacer l'ancien coffre.`)),
         found.omitted > 0 && h("div.note.warn", icon("info"), h("div", `${found.omitted} éléments ne sont pas repris : clés d'accès, types inconnus, très anciens mots de passe, fin d'un titre de section très long, ou étiquettes et favoris d'une fiche déjà présente. Gardez l'ancien coffre tant qu'ils vous servent.`)),
         found.skipped.length > 0 && h("p", `Sans contenu, non reprises : ${found.skipped.slice(0, 8).join(", ")}${found.skipped.length > 8 ? "…" : ""}`),
-        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, les icônes personnalisées, le nom d'un coffre 1Password quand il est seul, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
+        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, les icônes personnalisées, la description des coffres 1Password et le nom d'un coffre seul, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
         h("p.soft.small", "Après l'import, effacez le fichier : il contient vos mots de passe en clair.")),
       found.count ? [["Annuler"], ["Importer", async () => {
         const done = await attempt(() => invoke("import_run", { import: found.import }));
@@ -238,7 +238,8 @@ function importFile() {
   input.click();
 }
 
-function forget(status) {
+/** Aussi depuis l'écran d'ouverture : sans mot de passe maître, ou après un oubli interrompu, c'est la seule issue. */
+export function forget(status) {
   const input = h("input.input", { "aria-label": "Confirmation", placeholder: "oublier ce poste" });
   dialog("Oublier ce poste ?", null, h("div",
     status.pending > 0 && h("div.note.bad", icon("clash"), h("div", h("b", `${status.pending} modifications ne sont pas encore envoyées`), " et seraient perdues.")),

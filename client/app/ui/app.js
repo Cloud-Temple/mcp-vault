@@ -143,7 +143,8 @@ function unlock() {
       field.classList.add("shake");
     }
     form.classList.remove("busy");
-  } }, h("div.dial", icon("lock")), h("h1", S.app.account.display_name), h("p", S.app.account.org_name), field, error, h("button.btn.main.wide", { type: "submit" }, "Ouvrir"));
+  } }, h("div.dial", icon("lock")), h("h1", S.app.account.display_name), h("p", S.app.account.org_name), field, error, h("button.btn.main.wide", { type: "submit" }, "Ouvrir"),
+    h("p", h("button.link.small", { type: "button", onclick: () => pages.forget(S.app.status) }, "Oublier ce poste")));
   app.replaceChildren(h("div.unlock", form));
   master.focus();
 }
@@ -295,12 +296,18 @@ async function show(id) {
   await renderDetail();
 }
 
-async function load() {
-  S.catalog = await invoke("list", { query: "" });
+let loads = 0, loading = null;
+
+/** Relit la liste. Dépassée par une demande plus récente, elle attend celle-ci : une ancienne réponse ferait
+ *  disparaître de l'écran une fiche ajoutée depuis. */
+const load = () => (loading = read(++loads));
+async function read(mine) {
+  const catalog = await invoke("list", { query: "" });
   const query = S.query;
-  const items = query && !PAGES[S.view] ? await invoke("list", { query }) : S.catalog;
+  const items = query && !PAGES[S.view] ? await invoke("list", { query }) : catalog;
+  if (mine !== loads) return loading;
   if (query !== S.query) return load(); // la recherche a changé entre-temps
-  S.items = items;
+  Object.assign(S, { catalog, items });
 }
 
 /** Relit tout. Une fiche en cours de modification n'est jamais redessinée. */
@@ -308,7 +315,10 @@ export async function refresh(page = false) {
   const service = S.app?.service;
   S.app = { ...(await invoke("state")), service };
   if (S.app.stage !== "unlocked") return boot();
-  await load();
+  try { await load(); } catch (error) {
+    S.app.stamp = null; // liste non relue : la surveillance recommencera
+    throw error;
+  }
   $(".nav")?.replaceWith(nav());
   $(".rows")?.draw();
   const at = document.activeElement;

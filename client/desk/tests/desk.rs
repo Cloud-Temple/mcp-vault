@@ -18,7 +18,7 @@ const MASTER: &str = "girafe-violon-39-tempête";
 const SECRET: &str = "S3cret!Tr3s-Reconnaissable";
 
 #[derive(Default)]
-struct Memory(Mutex<HashMap<String, String>>, Mutex<Option<Arc<Barrier>>>, Mutex<Option<(&'static str, Arc<Barrier>)>>);
+struct Memory(Mutex<HashMap<String, String>>, Mutex<Option<Arc<Barrier>>>, Mutex<Option<(&'static str, Arc<Barrier>, bool)>>);
 
 impl Keychain for Memory {
     /// Le système peut demander un accord avant de rendre le jeton : la lecture attend deux signaux.
@@ -34,13 +34,15 @@ impl Keychain for Memory {
         self.0.lock().unwrap().insert(name.into(), value.into());
         Ok(())
     }
-    /// Refuse une fois l'entrée nommée dans `2`, après deux signaux : la personne n'a pas voulu l'ouvrir.
+    /// Pour l'entrée nommée dans `2`, attend une fois deux signaux, puis accepte ou refuse (dernier élément).
     fn delete(&self, name: &str) -> Result<()> {
-        let asked = self.2.lock().unwrap().take_if(|(refused, _)| *refused == name);
-        if let Some((_, wait)) = asked {
+        let asked = self.2.lock().unwrap().take_if(|(asked, ..)| *asked == name);
+        if let Some((_, wait, accept)) = asked {
             wait.wait();
             wait.wait();
-            return Err(mcp_vault_core::error::Error::invalid("refusé"));
+            if !accept {
+                return Err(mcp_vault_core::error::Error::invalid("refusé"));
+            }
         }
         self.0.lock().unwrap().remove(name);
         Ok(())
@@ -881,7 +883,7 @@ fn oubli_refuse_par_le_trousseau() {
     let forget = json!({ "confirm": "oublier ce poste" });
     for entry in ["coffres-de-service", "compte"] {
         let wait = Arc::new(Barrier::new(2));
-        *post.keychain.2.lock().unwrap() = Some((entry, wait.clone()));
+        *post.keychain.2.lock().unwrap() = Some((entry, wait.clone(), false));
         std::thread::scope(|threads| {
             let leaving = threads.spawn(|| post.code("forget", forget.clone()));
             wait.wait(); // le trousseau interroge la personne
@@ -895,6 +897,36 @@ fn oubli_refuse_par_le_trousseau() {
         assert_eq!(post.ok("open", json!({ "id": id }))["title"], "Banque", "entrée refusée : {entry}");
     }
     post.ok("forget", forget);
+    assert_eq!(post.stage(), "welcome");
+}
+
+/// Le trousseau accepte, mais le fichier résiste (tenu par une sauvegarde, par exemple). Sans ses clés,
+/// le compte resterait affiché sans que rien ne puisse l'ouvrir.
+#[cfg(unix)]
+#[test]
+fn oubli_dont_le_fichier_resiste() {
+    let mut post = enrolled();
+    let id = add(&post, "Banque");
+    let (file, aside) = (post.folder.join("coffre.db"), post.folder.join("ailleurs"));
+    let wait = Arc::new(Barrier::new(2));
+    *post.keychain.2.lock().unwrap() = Some(("compte", wait.clone(), true));
+    std::thread::scope(|threads| {
+        let leaving = threads.spawn(|| post.desk.invoke("forget", &json!({ "confirm": "oublier ce poste" })));
+        wait.wait();
+        // Un dossier à la place du fichier : l'effacement échoue sur tout système, même pour l'administrateur.
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        wait.wait();
+        assert!(leaving.join().unwrap().is_err());
+    });
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    post.restart();
+    post.ok("unlock", json!({ "master": MASTER }));
+    assert_eq!(post.ok("open", json!({ "id": id }))["title"], "Banque");
+    // Et l'oubli peut être redemandé, même coffre verrouillé.
+    post.ok("lock", json!({}));
+    post.ok("forget", json!({ "confirm": "oublier ce poste" }));
     assert_eq!(post.stage(), "welcome");
 }
 

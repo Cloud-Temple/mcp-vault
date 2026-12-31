@@ -871,6 +871,60 @@ fn corbeille_ecourtee_par_le_serveur() {
     assert_eq!((a.list("").unwrap().len(), a.proposals().unwrap().len()), (0, 0));
 }
 
+/// Le serveur ne purge jamais un conflit non tranché : la version en corbeille n'y vieillit pas ici non plus.
+#[test]
+fn conflit_en_corbeille_perdu_par_le_serveur() {
+    let mut a = first(&world());
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_trash_kept(time::Duration::ZERO);
+    a.unlock(MASTER).unwrap();
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    a.clean();
+    banc("snapshot", json!({}));
+    b.edit(id, "de B");
+    b.set_trashed(id, true).unwrap();
+    b.clean();
+    a.clean();
+    assert_eq!(versions(&a, id), ["de A", "de B"], "témoin : le conflit est connu ici");
+    banc("restore", json!({}));
+    a.clean();
+    assert_eq!(versions(&a, id), ["de A"]);
+    assert_eq!(a.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect::<Vec<_>>(), ["de B"]);
+}
+
+/// Créée, reçue, mais l'accusé se perd ; effacée ailleurs, puis oubliée du serveur avec son numéro d'envoi.
+#[test]
+fn creation_sans_accuse_puis_effacee_ailleurs() {
+    let a = first(&world());
+    a.add(login("Reste", "r")).unwrap();
+    a.clean();
+    let b = other(&a);
+    let id = a.add(login("Créée", "un")).unwrap();
+    a.line.on(|method, _, answer| if method == "PUT" { Err(Error::Offline("coupé".into())) } else { answer });
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    a.line.off();
+    a.edit(id, "deux");
+    a.add(login("Jamais partie", "neuve")).unwrap();
+    b.clean();
+    assert_eq!(b.passwords(), ["un", "r"], "témoin : le serveur l'avait reçue");
+    b.set_trashed(id, true).unwrap();
+    b.clean();
+    sql("UPDATE vault_personal.items SET trashed_at=trashed_at-interval '31 days'");
+    assert_eq!(banc("maintain", json!({}))["purged"], 1);
+    sql("UPDATE vault_personal.items SET purged_at=purged_at-interval '181 days'");
+    sql("UPDATE vault_personal.mutations SET created_at=created_at-interval '181 days'");
+    banc("maintain", json!({}));
+    a.clean();
+    b.clean();
+    for post in [&a, &b] {
+        assert_eq!(post.passwords(), ["neuve", "r"], "une fiche effacée ne revient jamais d'elle-même");
+    }
+    let kept: Vec<String> = a.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect();
+    assert_eq!(kept, ["un", "deux"], "elle est proposée");
+}
+
 #[test]
 fn modification_recue_apres_la_purge() {
     let a = first(&world());

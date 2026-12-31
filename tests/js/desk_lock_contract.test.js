@@ -370,6 +370,45 @@ const click = async (text) => {
             await boot();
             await click('Réglages');
 
+            // Une liste demandée avant un ajout, rendue après la liste qui le contient.
+            {
+                const { refresh, select } = await import(pathToFileURL(path.join(folder, 'app.js')));
+                const { list: usual, open: shown } = answers;
+                const row = (id) => ({ id, title: id, subtitle: '', kind: 'note', tags: [], trashed: false });
+                const waiting = [];
+                await go('all');
+                answers.open = () => ({ id: 'neuve', tag: 't', kind: 'note', title: 'neuve', notes: 'n', tags: [], fields: [], history: [] });
+                answers.list = () => new Promise((done) => waiting.push(done));
+                const [old, recent] = [refresh(), (await settle(), refresh())];
+                await settle();
+                assert.equal(waiting.length, 2, 'témoin : deux lectures en cours');
+                S.selected = 'neuve';
+                waiting[1]([row('ancienne'), row('neuve')]);
+                await recent;
+                waiting[0]([row('ancienne')]);
+                await old;
+                assert.deepEqual([S.items.map((i) => i.id), S.catalog.length, S.selected], [['ancienne', 'neuve'], 2, 'neuve']);
+                // Lecture échouée : la surveillance la redemande.
+                answers.list = () => { throw { code: 'storage', message: 'x' }; };
+                await refresh().catch(() => {});
+                answers.list = () => [row('relue')];
+                await tick();
+                await settle();
+                assert.deepEqual(S.items.map((i) => i.id), ['relue']);
+                Object.assign(answers, { list: usual, open: shown });
+                await select(null);
+            }
+
+            // Mot de passe maître perdu, ou oubli interrompu : l'écran d'ouverture permet d'oublier le poste.
+            stage = 'locked';
+            await boot();
+            await click('Oublier ce poste');
+            assert($('#layer').textContent.includes('pour confirmer'), 'aucune issue depuis l\'écran d\'ouverture');
+            await click('Annuler');
+            stage = 'unlocked';
+            await boot();
+            await click('Réglages');
+
             // Deux réglages changés, le premier traîne : au verrouillage, le second ne part plus.
             for (const locked of [false, true]) {
                 const [theme] = root.querySelectorAll('select');
