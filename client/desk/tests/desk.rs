@@ -18,7 +18,7 @@ const MASTER: &str = "girafe-violon-39-tempête";
 const SECRET: &str = "S3cret!Tr3s-Reconnaissable";
 
 #[derive(Default)]
-struct Memory(Mutex<HashMap<String, String>>, Mutex<Option<Arc<Barrier>>>, Mutex<Option<&'static str>>);
+struct Memory(Mutex<HashMap<String, String>>, Mutex<Option<Arc<Barrier>>>, Mutex<Option<(&'static str, Arc<Barrier>)>>);
 
 impl Keychain for Memory {
     /// Le système peut demander un accord avant de rendre le jeton : la lecture attend deux signaux.
@@ -34,9 +34,12 @@ impl Keychain for Memory {
         self.0.lock().unwrap().insert(name.into(), value.into());
         Ok(())
     }
-    /// Refuse l'entrée nommée dans `2`, comme un trousseau que la personne n'a pas voulu ouvrir.
+    /// Refuse une fois l'entrée nommée dans `2`, après deux signaux : la personne n'a pas voulu l'ouvrir.
     fn delete(&self, name: &str) -> Result<()> {
-        if *self.2.lock().unwrap() == Some(name) {
+        let asked = self.2.lock().unwrap().take_if(|(refused, _)| *refused == name);
+        if let Some((_, wait)) = asked {
+            wait.wait();
+            wait.wait();
             return Err(mcp_vault_core::error::Error::invalid("refusé"));
         }
         self.0.lock().unwrap().remove(name);
@@ -877,14 +880,20 @@ fn oubli_refuse_par_le_trousseau() {
     let id = add(&post, "Banque");
     let forget = json!({ "confirm": "oublier ce poste" });
     for entry in ["coffres-de-service", "compte"] {
-        *post.keychain.2.lock().unwrap() = Some(entry);
-        assert_eq!(post.code("forget", forget.clone()), "invalid");
-        if post.stage() == "locked" {
-            post.ok("unlock", json!({ "master": MASTER }));
-        }
+        let wait = Arc::new(Barrier::new(2));
+        *post.keychain.2.lock().unwrap() = Some((entry, wait.clone()));
+        std::thread::scope(|threads| {
+            let leaving = threads.spawn(|| post.code("forget", forget.clone()));
+            wait.wait(); // le trousseau interroge la personne
+            let shown = post.ok("state", json!({}));
+            wait.wait(); // elle refuse
+            assert_eq!(leaving.join().unwrap(), "invalid");
+            assert_eq!((&shown["stage"], shown["account"].is_object()), (&json!("locked"), true), "pas encore oublié");
+        });
+        assert_eq!(post.stage(), "locked");
+        post.ok("unlock", json!({ "master": MASTER }));
         assert_eq!(post.ok("open", json!({ "id": id }))["title"], "Banque", "entrée refusée : {entry}");
     }
-    *post.keychain.2.lock().unwrap() = None;
     post.ok("forget", forget);
     assert_eq!(post.stage(), "welcome");
 }

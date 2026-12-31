@@ -84,6 +84,8 @@ pub struct Desk {
     closing: AtomicBool,
     /// Change à chaque connexion ou retrait du jeton de service : seule la dernière demande compte.
     service_turn: Mutex<u64>,
+    /// Pendant l'oubli, que le trousseau peut faire attendre : l'état montré, celui d'un poste verrouillé.
+    leaving: Mutex<Option<Value>>,
     /// Tenu pendant toute lecture ou tout ajout d'un import.
     importing: Mutex<()>,
 }
@@ -164,6 +166,7 @@ impl Desk {
             session: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             service_turn: Mutex::new(0),
+            leaving: Mutex::new(None),
             importing: Mutex::new(()),
         };
         desk.load()?;
@@ -472,7 +475,7 @@ impl Desk {
     fn state(&self) -> Result<Value> {
         let vault = hold(&self.vault).clone();
         let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "settings": *hold(&self.settings), "stage": "welcome"});
-        let Some(vault) = vault else { return Ok(out) };
+        let Some(vault) = vault else { return Ok(hold(&self.leaving).clone().unwrap_or(out)) };
         let account = vault.account()?;
         out["stage"] = json!(if vault.is_unlocked() { "unlocked" } else { "locked" });
         out["account"] = present(&account)?;
@@ -556,30 +559,33 @@ impl Desk {
         if confirm != "oublier ce poste" {
             return Err(Error::invalid("Confirmation attendue"));
         }
-        let vault = hold(&self.vault).take().ok_or_else(|| Error::invalid("Aucun compte sur ce poste"))?;
-        match Arc::try_unwrap(vault) {
-            // Plus aucune commande en cours, et plus aucune ne peut commencer : rien ne réécrira ce jeton.
-            Ok(vault) => {
-                if let Err(error) = self.keychain.delete(SERVICE_TOKEN) {
-                    *hold(&self.vault) = Some(Arc::new(vault));
-                    return Err(error);
+        let mut shown = self.state()?;
+        shown["stage"] = json!("locked");
+        let vault = {
+            let mut slot = hold(&self.vault);
+            match Arc::try_unwrap(slot.take().ok_or_else(|| Error::invalid("Aucun compte sur ce poste"))?) {
+                // Plus aucune commande en cours, et plus aucune ne peut commencer : rien ne réécrira le jeton.
+                Ok(vault) => {
+                    *hold(&self.leaving) = Some(shown);
+                    vault
                 }
-                let done = vault.forget(&self.path());
-                self.session.fetch_add(1, Ordering::SeqCst);
-                *hold(&self.imported) = None;
-                if done.is_err() {
-                    // Comme au démarrage : ce qui reste du compte se voit encore, et l'oubli peut être redemandé.
-                    self.load()?;
-                    return done.map(|()| Value::Null);
+                Err(busy) => {
+                    *slot = Some(busy);
+                    return Err(Error::invalid("Une synchronisation est en cours : réessayer"));
                 }
-                *hold(&self.problem) = None;
-                Ok(Value::Null)
             }
-            Err(busy) => {
-                *hold(&self.vault) = Some(busy);
-                Err(Error::invalid("Une synchronisation est en cours : réessayer"))
-            }
+        };
+        let done = self.keychain.delete(SERVICE_TOKEN).and_then(|()| vault.forget(&self.path()));
+        self.session.fetch_add(1, Ordering::SeqCst);
+        *hold(&self.imported) = None;
+        // Refusé : comme au démarrage, le compte est là, verrouillé, et l'oubli peut être redemandé.
+        let again = if done.is_err() { self.load() } else { Ok(()) };
+        if done.is_ok() {
+            *hold(&self.problem) = None;
         }
+        *hold(&self.leaving) = None;
+        again?;
+        done.map(|()| Value::Null)
     }
 
     // ── Secrets ──────────────────────────────────────────────────────────────

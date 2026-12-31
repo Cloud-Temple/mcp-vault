@@ -1323,6 +1323,37 @@ fn accumulation_par_synchronisations_successives_refusee() {
     assert_eq!(password(&a.get(id).unwrap().item), "v1");
 }
 
+/// Deux clics sur « Remettre », ou une panne entre l'écriture et le retrait : une fiche, jamais deux.
+#[test]
+fn proposition_remise_une_seule_fois() {
+    let a = first(&world());
+    a.clean();
+    banc("snapshot", json!({}));
+    for n in 0..12 {
+        a.add(login(&format!("F{n:02}"), &format!("p{n:02}"))).unwrap();
+    }
+    a.clean();
+    banc("restore", json!({}));
+    a.clean();
+    let waiting = a.proposals().unwrap();
+    assert_eq!((waiting.len(), a.passwords().len()), (12, 0), "témoin : tout est à remettre");
+    let block = |sql: &str| rusqlite::Connection::open(&a.path).unwrap().execute_batch(sql).unwrap();
+    block("CREATE TRIGGER panne BEFORE DELETE ON proposals BEGIN SELECT RAISE(ABORT, 'panne'); END");
+    assert!(a.accept_proposal(waiting[0].id).is_err());
+    block("DROP TRIGGER panne");
+    assert_eq!((a.passwords().len(), a.status().unwrap().pending, a.proposals().unwrap().len()), (0, 0, 12), "rien n'est écrit à moitié");
+    for proposal in &waiting {
+        let start = std::sync::Barrier::new(4);
+        let done = std::thread::scope(|threads| {
+            let clicks: Vec<_> = (0..4).map(|_| threads.spawn(|| { start.wait(); a.accept_proposal(proposal.id).is_ok() })).collect();
+            clicks.into_iter().map(|c| c.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(done, 1);
+    }
+    a.clean();
+    assert_eq!(a.passwords(), (0..12).map(|n| format!("p{n:02}")).collect::<Vec<_>>());
+}
+
 // ── Restauration du serveur ──────────────────────────────────────────────────
 
 #[test]

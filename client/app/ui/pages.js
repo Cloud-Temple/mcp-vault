@@ -1,5 +1,5 @@
 // Pages sans liste : santé, à vérifier, coffres de service, générateur, réglages.
-import { button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
+import { busy, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
 import { KINDS, LABELS, S, attempt, copy, invoke, sameSession, when } from "./state.js";
 import { applyTheme, boot, go, refresh, select } from "./app.js";
 import { generator, tile } from "./item.js";
@@ -43,13 +43,22 @@ const REASONS = {
 
 export async function review() {
   const list = (await attempt(() => invoke("proposals"))) || [];
-  const act = (command, proposal, text) => async () => { await attempt(() => invoke(command, { proposal }), text); await refresh(true); };
+  // Une carte déjà en cours de traitement n'accepte plus rien : ni second clic, ni l'autre choix.
+  const act = (card, command, text) => async () => {
+    if (card.inert) return;
+    await busy(card, () => attempt(() => invoke(command, { proposal: card.proposal }), text));
+    await refresh(true);
+  };
   return page("À vérifier", "Versions que ce poste garde et que votre coffre ne contient plus. Rien n'est remis ni effacé sans vous.",
     list.length === 0 && h("div.card", h("div.empty", icon("shield"), h("h2", "Rien à vérifier"))),
-    list.map((p) => h("div.card", h("div.pick", p.item ? tile(p.item) : icon("clash"),
-      h("div", h("b", p.item?.title || "Fiche illisible"), h("span.soft.small", REASONS[p.reason] || p.reason), h("br"), h("span.soft.small", when(p.created_at))),
-      p.item && button("Remettre", act("proposal_accept", p.id, "Fiche remise"), "main"),
-      button("Écarter", () => confirmDialog("Écarter cette version ?", "Elle sera effacée de ce poste.", "Écarter", act("proposal_dismiss", p.id, "Version écartée"), "bad"))))),
+    list.map((p) => {
+      const card = Object.assign(h("div.card"), { proposal: p.id });
+      card.append(h("div.pick", p.item ? tile(p.item) : icon("clash"),
+        h("div", h("b", p.item?.title || "Fiche illisible"), h("span.soft.small", REASONS[p.reason] || p.reason), h("br"), h("span.soft.small", when(p.created_at))),
+        p.item && button("Remettre", act(card, "proposal_accept", "Fiche remise"), "main"),
+        button("Écarter", () => confirmDialog("Écarter cette version ?", "Elle sera effacée de ce poste.", "Écarter", act(card, "proposal_dismiss", "Version écartée"), "bad"))));
+      return card;
+    }),
     rest({ length: S.app.status.proposals }, list.length));
 }
 
@@ -220,6 +229,7 @@ function importFile() {
         invoke("sync").then(() => refresh()).catch(() => {});
       }, "main"]] : [["Fermer"]]);
     };
+    reader.onerror = () => same() && toast("Fichier illisible : vérifiez qu'il est toujours accessible", true);
     const file = input.files[0];
     // Avant de le lire : un fichier démesuré remplirait la mémoire.
     if (file?.size > 64 * 1024 * 1024) return toast("Fichier trop volumineux (64 Mio au plus)", true);

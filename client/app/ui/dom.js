@@ -65,8 +65,18 @@ export function ring(share, late = false) {
   return svg;
 }
 
-export const iconButton = (name, label, onclick, props = {}) => h("button.icon-btn", { type: "button", title: label, "aria-label": label, onclick, ...props }, icon(name));
-export const button = (label, onclick, kind = "", name = null) => h("button.btn" + (kind ? "." + kind : ""), { type: "button", onclick }, name && icon(name), label);
+/** Ce qu'un bouton lance ne se relance pas avant la fin : un second clic agirait deux fois. */
+const once = (action) => {
+  let running = false;
+  return async (e) => {
+    if (running) return;
+    running = true;
+    try { await action?.(e); } finally { running = false; }
+  };
+};
+
+export const iconButton = (name, label, onclick, props = {}) => h("button.icon-btn", { type: "button", title: label, "aria-label": label, onclick: once(onclick), ...props }, icon(name));
+export const button = (label, onclick, kind = "", name = null) => h("button.btn" + (kind ? "." + kind : ""), { type: "button", onclick: once(onclick) }, name && icon(name), label);
 
 let toastTimer;
 export function toast(message, bad = false) {

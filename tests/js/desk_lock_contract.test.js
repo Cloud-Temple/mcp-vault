@@ -294,6 +294,82 @@ const click = async (text) => {
             await click('Réglages');
             assert($('#app').textContent.includes('Oublier ce poste'), 'les réglages doivent encore s\'ouvrir après une réponse périmée');
 
+            // Proposition en cours de remise : ni second clic, ni « Écarter » entre-temps.
+            Object.assign(answers, { proposals: () => [{ id: 7, reason: 'missing', created_at: '', item: { kind: 'note', title: 'Perdue' } }], proposal_accept: () => null, proposal_dismiss: () => null });
+            const { go } = await import(pathToFileURL(path.join(folder, 'app.js')));
+            const [, reviewed] = [await go('review'), root.querySelectorAll('button').filter((b) => ['Remettre', 'Écarter'].includes(b.textContent.trim()))];
+            assert.equal(reviewed.length, 2, 'témoin : la proposition est affichée');
+            asked.length = 0;
+            held = 'proposal_accept';
+            for (const b of [reviewed[0], reviewed[0], reviewed[1]]) { b.listeners.click({ target: b }); await settle(); }
+            await $('#layer').querySelectorAll('button').at(-1).listeners.click({});
+            await settle();
+            assert.deepEqual(asked.filter((c) => c.startsWith('proposal_')), ['proposal_accept']);
+            held = null;
+            release();
+            await settle();
+            // Même règle pour tout bouton : une invitation d'appareil demandée deux fois n'en crée qu'une.
+            answers.device_invite = () => ({ link: 'mcpvault://x' });
+            await boot();
+            await click('Réglages');
+            asked.length = 0;
+            held = 'device_invite';
+            await click('Ajouter un poste');
+            await click('Ajouter un poste');
+            assert.equal(asked.filter((c) => c === 'device_invite').length, 1);
+            held = null;
+            release();
+            await settle();
+            await click('Terminé');
+
+            // Fichier devenu illisible pendant sa lecture.
+            await click('Choisir un fichier');
+            picked.files = [{ size: 10 }];
+            picked.listeners.change();
+            reader.onerror();
+            assert($('#toast').textContent.includes('illisible'), 'échec de lecture passé sous silence');
+
+            // Compte oublié puis finalement gardé, ou l'inverse : chaque écran l'apprend.
+            for (const [from, to] of [['unlocked', 'welcome'], ['welcome', 'locked'], ['locked', 'welcome']]) {
+                stage = from;
+                await boot();
+                stage = to;
+                await tick();
+                await settle();
+                assert.equal(S.app.stage, to, `écran resté sur « ${from} »`);
+            }
+            // Mais une ouverture en cours n'est pas interrompue par la surveillance.
+            stage = 'locked';
+            await boot();
+            const opening = root.querySelector('form');
+            stage = 'unlocked';
+            await tick();
+            await settle();
+            assert(root.querySelector('form') === opening, 'écran d\'ouverture redessiné pendant l\'ouverture');
+
+            // Jauge : la réponse de la première saisie arrive après celle de la seconde.
+            const scores = [];
+            answers.master_strength = () => new Promise((done) => scores.push(done));
+            stage = 'welcome';
+            await boot();
+            await submit();
+            const meter = root.querySelectorAll('div').find((n) => n.className.split(' ').includes('meter'));
+            const typed = root.querySelectorAll('input').find((i) => i.listeners.input);
+            for (const value of ['a', 'ab']) {
+                typed.value = value;
+                typed.listeners.input({});
+                await new Promise((r) => setTimeout(r, 140));
+            }
+            assert.equal(scores.length, 2, 'témoin : deux estimations demandées');
+            scores[1](4);
+            await settle();
+            scores[0](1);
+            await settle();
+            assert.equal(meter.dataset.score, 4, 'jauge d\'une saisie remplacée');
+            stage = 'unlocked';
+            await boot();
+            await click('Réglages');
+
             // Deux réglages changés, le premier traîne : au verrouillage, le second ne part plus.
             for (const locked of [false, true]) {
                 const [theme] = root.querySelectorAll('select');
@@ -440,7 +516,7 @@ const click = async (text) => {
         const show = async () => { await boot(); await select('f'); await settle(); };
         const add = async () => { await click('Nouvelle fiche'); await click('Texte confidentiel'); };
         await show();
-        await late('edit', () => click('Modifier'), () => click('Modifier'), 'second clic sur « Modifier »');
+        await late('edit', () => click('Modifier'), async () => { await select('f'); await click('Modifier'); }, '« Modifier » redemandé après avoir resélectionné la fiche');
         await show();
         card.conflict = true;
         answers.branches = () => [];

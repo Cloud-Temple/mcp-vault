@@ -80,8 +80,15 @@ function create(found) {
   const [second, again] = secretInput("Encore une fois");
   const meter = h("div.meter", h("i"), h("i"), h("i"), h("i"));
   const [notice, check] = escrowNotice(found);
-  let timer;
-  master.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(async () => (meter.dataset.score = master.value ? await invoke("master_strength", { password: master.value }).catch(() => 0) : ""), 120); });
+  let timer, last = 0;
+  master.addEventListener("input", () => {
+    const mine = ++last;
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const score = master.value ? await invoke("master_strength", { password: master.value }).catch(() => 0) : "";
+      if (mine === last) meter.dataset.score = score; // la jauge suit la dernière saisie, pas la dernière réponse
+    }, 120);
+  });
   gate(step(`Bonjour ${found.account.display_name}`, "Choisissez votre mot de passe maître. Retenez-le : ni l'administrateur ni le serveur ne peuvent vous le redonner.",
     [notice, h("label.field", h("span", "Mot de passe maître, douze caractères au moins"), first, meter), h("label.field", h("span", "Encore une fois"), second)], "Créer mon coffre", async () => {
       check();
@@ -353,10 +360,13 @@ for (const name of ["pointerdown", "keydown", "wheel"]) {
 }
 
 setInterval(async () => {
-  if (S.app?.stage !== "unlocked") return;
+  if (!S.app) return;
   try {
     const next = await invoke("state");
-    if (next.stage !== "unlocked") return boot();
+    // Sur tout écran : un compte peut être oublié, ou ne pas l'être finalement, sans que celui-ci l'ait appris.
+    // Une ouverture, elle, est toujours suivie par l'écran qui l'a demandée.
+    if (next.stage !== S.app.stage && next.stage !== "unlocked") return boot();
+    if (S.app.stage !== "unlocked") return;
     if (next.stamp !== S.app.stamp || JSON.stringify(next.problem) !== JSON.stringify(S.app.problem)) await refresh();
   } catch { /* nouvelle tentative au prochain passage */ }
 }, 3000);

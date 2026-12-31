@@ -354,15 +354,16 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
                 ("string" | "email" | "phone" | "date" | "monthYear" | "address" | "menu" | "gender" | "creditCardType", _) => ("", "text"),
                 _ => ("", "secret"),
             };
-            if kind == "sshKey" {
-                add(&mut item, "public_key", "text", "", str_of(&value["metadata"], "publicKey"));
-            }
-            let label = match (name, title.as_str(), label) {
-                ("", "", label) => label.to_owned(),
-                ("", title, "") => title.to_owned(),
-                ("", title, label) => format!("{title} : {label}"),
-                _ => String::new(),
+            // Gardé même pour un champ reconnu : deux codes à usage unique ne se distinguent que par lui.
+            let label = match (title.as_str(), label) {
+                ("", label) => label.to_owned(),
+                (title, "") => title.to_owned(),
+                (title, label) => format!("{title} : {label}"),
             };
+            if kind == "sshKey" {
+                let public = if label.is_empty() { String::new() } else { format!("Clé publique ({label})") };
+                add(&mut item, "public_key", "text", &public, str_of(&value["metadata"], "publicKey"));
+            }
             add(&mut item, name, shape, &label, &shown);
         }
     }
@@ -380,7 +381,18 @@ mod tests {
             {"title": "clé", "value": {"sshKey": {"privateKey": "PRIVEE", "metadata": {"publicKey": "ssh-ed25519 AAAA", "fingerprint": "SHA256:x"}}}}]}]}});
         let item = one_password_item(&mut Imported::default(), &entry);
         assert_eq!((item.field("private_key"), item.field("public_key"), item.fields.len()), (Some("PRIVEE"), Some("ssh-ed25519 AAAA"), 2));
-        assert!(!item.fields.iter().find(|f| f.name == "public_key").unwrap().is_secret());
+        let shown: Vec<_> = item.fields.iter().map(|f| (f.label.as_str(), f.is_secret())).collect();
+        assert_eq!(shown, [("Clé publique (clé)", false), ("clé", true)]);
+    }
+
+    #[test]
+    fn codes_de_1password_distingues_par_leur_libelle() {
+        let code = |title: &str, secret: &str| serde_json::json!({"title": title, "value": {"totp": secret}});
+        let entry = serde_json::json!({"overview": {"title": "Console"}, "details": {"sections": [
+            {"title": "", "fields": [code("Production", "GEZDGNBV")]}, {"title": "Secours", "fields": [code("Astreinte", "MFRGGZDF")]}]}});
+        let item = one_password_item(&mut Imported::default(), &entry);
+        let codes: Vec<_> = item.fields.iter().filter(|f| f.name == "totp").map(|f| (f.label.as_str(), f.value.as_str())).collect();
+        assert_eq!(codes, [("Production", "GEZDGNBV"), ("Secours : Astreinte", "MFRGGZDF")]);
     }
 
     #[test]

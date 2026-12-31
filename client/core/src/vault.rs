@@ -432,6 +432,36 @@ impl Inner {
         self.open.as_ref().ok_or(Error::Locked)
     }
 
+    /// Écrit dans la base seulement : à l'appelant de rafraîchir la liste, une fois tout enregistré.
+    fn write(&self, id: Uuid, mut item: Item, trashed: bool, from: Option<&Opened>) -> Result<()> {
+        let (open, vault) = (self.opened()?, self.account()?.vault_id);
+        let before = open.effective(&self.db, vault, id)?.map(|(o, _)| o);
+        item.succeed(before.as_ref().map(|b| &b.item), &now());
+        let unchanged = before.as_ref().map(|b| b.tag) == from.map(|f| f.tag);
+        // Seulement ce que la personne avait sous les yeux, jamais une version arrivée entre-temps.
+        if let Some(parent) = if unchanged { before.as_ref() } else { from } {
+            item.replace(parent.item.replaces.iter().copied().chain([parent.tag]).collect::<Vec<_>>());
+        }
+        check(&item)?;
+        let last = outbox(&self.db, Some(id))?.pop();
+        let draft = open.seal_draft(id, &item)?;
+        let mutation = Uuid::new_v4().to_string();
+        match last {
+            // Pas encore envoyée : la modification suivante la remplace.
+            Some(last) if unchanged && last.request.is_none() => {
+                self.db.execute(
+                    "UPDATE outbox SET mutation_id=?2,draft=?3,trashed=?4,error=NULL WHERE id=?1",
+                    params![last.id, mutation, draft, trashed],
+                )?;
+            }
+            _ => {
+                let base = if unchanged { before.and_then(|b| b.base) } else { from.and_then(|f| f.base) };
+                enqueue(&self.db, id, &mutation, &draft, trashed, base, &[])?;
+            }
+        }
+        Ok(())
+    }
+
     fn refresh(&mut self, ids: impl IntoIterator<Item = Uuid>) -> Result<()> {
         let vault = self.account()?.vault_id;
         let open = self.open.as_mut().ok_or(Error::Locked)?;
@@ -711,57 +741,34 @@ impl Vault {
         inner.refresh([id])
     }
 
-    fn write(&self, id: Uuid, mut item: Item, trashed: bool, from: Option<&Opened>) -> Result<()> {
+    fn write(&self, id: Uuid, item: Item, trashed: bool, from: Option<&Opened>) -> Result<()> {
         let mut inner = self.lock_inner();
-        let vault = inner.account()?.vault_id;
-        let open = inner.opened()?;
-        let before = open.effective(&inner.db, vault, id)?.map(|(o, _)| o);
-        item.succeed(before.as_ref().map(|b| &b.item), &now());
-        let unchanged = before.as_ref().map(|b| b.tag) == from.map(|f| f.tag);
-        // Seulement ce que la personne avait sous les yeux, jamais une version arrivée entre-temps.
-        if let Some(parent) = if unchanged { before.as_ref() } else { from } {
-            item.replace(parent.item.replaces.iter().copied().chain([parent.tag]).collect::<Vec<_>>());
-        }
-        check(&item)?;
-        let last = outbox(&inner.db, Some(id))?.pop();
-        let draft = open.seal_draft(id, &item)?;
-        let mutation = Uuid::new_v4().to_string();
-        match last {
-            // Pas encore envoyée : la modification suivante la remplace.
-            Some(last) if unchanged && last.request.is_none() => {
-                inner.db.execute(
-                    "UPDATE outbox SET mutation_id=?2,draft=?3,trashed=?4,error=NULL WHERE id=?1",
-                    params![last.id, mutation, draft, trashed],
-                )?;
-            }
-            _ => {
-                let base = if unchanged { before.and_then(|b| b.base) } else { from.and_then(|f| f.base) };
-                enqueue(&inner.db, id, &mutation, &draft, trashed, base, &[])?;
-            }
-        }
+        inner.write(id, item, trashed, from)?;
         inner.refresh([id])
     }
 
     /// Remet une version mise de côté : sur la fiche si elle existe encore et peut garder dans son
-    /// historique le mot de passe remplacé, sinon comme nouvelle fiche.
+    /// historique le mot de passe remplacé, sinon comme nouvelle fiche. Lecture, choix, écriture et retrait
+    /// de la proposition forment un tout : une synchronisation ou un second clic ne s'y glisse pas.
     pub fn accept_proposal(&self, proposal: i64) -> Result<Uuid> {
-        let found = self.proposals()?.into_iter().find(|p| p.id == proposal).ok_or_else(|| Error::invalid("Proposition inconnue"))?;
-        let item = found.item.ok_or_else(|| Error::Storage("proposition illisible".into()))?;
-        let id = match self.get(found.item_id) {
-            Ok(opened) => {
-                let mut whole = item.clone();
-                if whole.absorb(&opened.item, &now(), &item.history) && check(&whole).is_ok() {
-                    self.write(found.item_id, item, false, Some(&opened))?;
-                    found.item_id
-                } else {
-                    // Une seule fiche ne peut pas garder tous leurs mots de passe.
-                    self.add(item)?
-                }
-            }
-            Err(Error::Invalid(_)) => self.add(item)?,
-            Err(other) => return Err(other),
-        };
-        self.dismiss_proposal(proposal)?;
+        let mut inner = self.lock_inner();
+        let (open, vault) = (inner.opened()?, inner.account()?.vault_id);
+        let found: Option<(String, String)> =
+            inner.db.query_row("SELECT item_id,draft FROM proposals WHERE id=?1", [proposal], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (of, draft) = found.ok_or_else(|| Error::invalid("Proposition inconnue"))?;
+        let of = uuid(&of)?;
+        let item = open.open_draft(of, &draft).ok_or_else(|| Error::Storage("proposition illisible".into()))?;
+        // Une seule fiche ne peut pas toujours garder tous leurs mots de passe.
+        let target = open.effective(&inner.db, vault, of)?.map(|(opened, _)| opened).filter(|opened| {
+            let mut whole = item.clone();
+            whole.absorb(&opened.item, &now(), &item.history) && check(&whole).is_ok()
+        });
+        let id = if target.is_some() { of } else { Uuid::new_v4() };
+        let tx = inner.db.unchecked_transaction()?;
+        inner.write(id, item, false, target.as_ref())?;
+        tx.execute("DELETE FROM proposals WHERE id=?1", [proposal])?;
+        tx.commit()?;
+        inner.refresh([id])?;
         Ok(id)
     }
 
