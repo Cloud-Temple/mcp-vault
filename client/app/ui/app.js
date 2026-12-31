@@ -40,7 +40,10 @@ function step(title, text, fields, label, action) {
     e.preventDefault();
     submit.disabled = true;
     error.textContent = "";
-    try { await action(); } catch (problem) { error.textContent = problem.message; }
+    try { await action(); } catch (problem) {
+      if (problem.code === "locked") return boot(); // poste mis en veille pendant la création
+      error.textContent = problem.message;
+    }
     submit.disabled = false;
   } }, h("h2", title), h("p.soft", text), h("br"), fields, error, submit);
 }

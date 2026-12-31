@@ -12,6 +12,20 @@ use crate::error::{Error, Result};
 use crate::model::Item;
 use crate::remote::Remote;
 
+/// Au-delà, la fenêtre mettrait trop longtemps à tout afficher : la réponse est refusée.
+const MAX_ENTRIES: usize = 5000;
+const MAX_FIELDS: usize = 500;
+const MAX_SECRET: usize = 2 * 1024 * 1024;
+
+fn listed<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let (mut count, mut long) = (0, false);
+    names.for_each(|name| (count, long) = (count + 1, long || name.len() > 4096));
+    if count > MAX_ENTRIES || long {
+        return Err(Error::invalid(format!("Liste trop longue pour être affichée ici ({MAX_ENTRIES} noms au plus)")));
+    }
+    Ok(())
+}
+
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
 
 #[derive(Debug, Serialize)]
@@ -55,10 +69,11 @@ impl Service<'_> {
             .filter_map(|v| {
                 Some(ServiceVault {
                     id: v["vault_id"].as_str()?.into(),
-                    description: v["description"].as_str().unwrap_or_default().into(),
+                    description: brief(&v["description"]),
                 })
             })
             .collect();
+        listed(out.iter().map(|v| v.id.as_str()))?;
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
     }
@@ -67,12 +82,17 @@ impl Service<'_> {
     pub fn keys(&self, vault: &str, prefix: &str) -> Result<Vec<String>> {
         let query = if prefix.is_empty() { String::new() } else { format!("?prefix={}", utf8_percent_encode(prefix, SEGMENT)) };
         let answer = self.call("GET", &format!("vaults/{}/secrets{query}", encode(vault)), None)?;
-        Ok(answer["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_owned)).collect())
+        let keys: Vec<String> = answer["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_owned)).collect();
+        listed(keys.iter().map(String::as_str))?;
+        Ok(keys)
     }
 
     pub fn read(&self, vault: &str, path: &str) -> Result<Map<String, Value>> {
         let mut answer = self.call("GET", &format!("vaults/{}/secrets/{}", encode(vault), encode(path)), None)?;
         match answer["data"].take() {
+            Value::Object(data) if data.len() > MAX_FIELDS || data.iter().map(|(k, v)| k.len() + v.to_string().len()).sum::<usize>() > MAX_SECRET => {
+                Err(Error::invalid("Secret trop volumineux pour être affiché ici"))
+            }
             Value::Object(data) => Ok(data),
             _ => Err(Error::Offline("réponse illisible".into())),
         }
@@ -148,6 +168,35 @@ mod tests {
         login.notes = "texte".to_owned().into();
         let (_, data) = convert(&login);
         assert_eq!(Value::Object(data), json!({"notes": "texte", "notes 2": "libre", "password": "vrai", "password 2": "libre"}));
+    }
+
+    struct Fixed(Value);
+
+    impl Remote for Fixed {
+        fn send(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>) -> Result<crate::remote::Answer> {
+            Ok(crate::remote::Answer { status: 200, body: self.0.clone() })
+        }
+    }
+
+    /// 16 Mio de noms d'une lettre donneraient des millions d'éléments à construire dans la fenêtre.
+    #[test]
+    fn reponse_demesuree_refusee_avant_la_fenetre() {
+        let ask = |body: Value| {
+            let remote = Fixed(body);
+            let service = Service { remote: &remote, token: "t" };
+            (service.vaults().map(|v| v.len()), service.keys("v", "").map(|k| k.len()), service.read("v", "p").map(|d| d.len()))
+        };
+        let body = |count: usize, name: &str, value: &str| {
+            let fields: Map<String, Value> = (0..count / 10).map(|i| (format!("{i}{name}"), json!(value))).collect();
+            json!({"vaults": vec![json!({"vault_id": name, "description": "d".repeat(5000)}); count], "keys": vec![name; count], "data": fields})
+        };
+        let (vaults, keys, read) = ask(body(5000, "a", "b"));
+        assert_eq!((vaults.unwrap(), keys.unwrap(), read.unwrap()), (5000, 5000, 500), "témoin : à la limite");
+        for bad in [body(5010, "a", "b"), body(10, &"a".repeat(3 << 20), "b")] {
+            let (vaults, keys, read) = ask(bad);
+            assert!(vaults.is_err() && keys.is_err() && read.is_err());
+        }
+        assert!(ask(body(10, "a", &"b".repeat(3 << 20))).2.is_err());
     }
 
     #[test]

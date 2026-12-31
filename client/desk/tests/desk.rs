@@ -258,6 +258,41 @@ fn verrouillage_par_inactivite_et_apres_une_veille() {
     assert_eq!(post.stage(), "locked");
 }
 
+/// La veille commence avant la fin de l'ouverture. Au réveil, la surveillance passe avant ou après.
+#[test]
+fn veille_pendant_l_ouverture() {
+    let folder = std::env::temp_dir().join(format!("mcpv-bureau-{}", uuid::Uuid::new_v4()));
+    let (keychain, board): (Arc<Memory>, Arc<Board>) = Default::default();
+    // Dérivation assez lente pour que la surveillance passe pendant qu'elle dure.
+    let desk = open_desk(&folder, &keychain, &board).with_kdf(|| KdfParameters::with_cost(262_144, 6, 1));
+    let post = Post { desk, board, keychain, folder };
+    let minutes = |m: u64| Duration::from_secs(60 * m);
+    let wall = SystemTime::now();
+    // Longue attente sur l'écran d'accueil : le coffre créé ensuite reste ouvert.
+    for s in (5..=120).step_by(5) {
+        post.desk.tick_at(Instant::now(), wall + Duration::from_secs(s));
+    }
+    post.ok("enroll", json!({"link": invitation(), "server": "", "device_name": "p"}));
+    post.ok("enroll_create", json!({ "master": MASTER }));
+    post.desk.tick_at(Instant::now(), wall + Duration::from_secs(125));
+    assert_eq!(post.stage(), "unlocked");
+    post.ok("lock", json!({}));
+    // Surveillance après l'ouverture : l'écart ne doit pas avoir été effacé par elle.
+    post.desk.tick_at(Instant::now(), wall - minutes(6)); // dernier passage avant la veille
+    post.ok("unlock", json!({ "master": MASTER }));
+    post.desk.tick_at(Instant::now(), SystemTime::now());
+    assert_eq!(post.stage(), "locked");
+    // Surveillance pendant.
+    std::thread::scope(|scope| {
+        let opening = scope.spawn(|| post.desk.invoke("unlock", &json!({ "master": MASTER })));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!opening.is_finished(), "dérivation trop rapide : l'essai ne prouve rien");
+        post.desk.tick_at(Instant::now(), wall + minutes(12));
+        assert_eq!(opening.join().unwrap().unwrap_err()["code"], "locked");
+    });
+    assert_eq!(post.stage(), "locked");
+}
+
 #[test]
 fn jauge_du_mot_de_passe_pendant_la_creation_du_coffre() {
     let post = Arc::new(Post::new());
@@ -297,7 +332,8 @@ fn jeton_de_service_jamais_presente_a_un_autre_serveur() {
 }
 
 /// Relais vers le vrai serveur. Il répond lui-même aux lectures de coffres de service, après `wait`.
-fn relay(wait: Arc<std::sync::Barrier>) -> String {
+/// `lose` : le dépôt des clés atteint le serveur, mais sa réponse se perd, tant que c'est vrai.
+fn relay(wait: Arc<std::sync::Barrier>, lose: Arc<AtomicBool>) -> String {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -305,7 +341,7 @@ fn relay(wait: Arc<std::sync::Barrier>) -> String {
     let behind = server().trim_start_matches("http://").to_owned();
     std::thread::spawn(move || {
         for mut client in listener.incoming().map(|c| c.unwrap()) {
-            let (behind, wait) = (behind.clone(), wait.clone());
+            let (behind, wait, lose) = (behind.clone(), wait.clone(), lose.clone());
             std::thread::spawn(move || {
                 let mut head = vec![0; 65_536];
                 let size = client.read(&mut head).unwrap_or(0);
@@ -330,6 +366,11 @@ fn relay(wait: Arc<std::sync::Barrier>) -> String {
                 upstream.write_all(&head[..size]).unwrap();
                 let (mut from, mut to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
                 std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+                if head.starts_with(b"PUT /personal/api/v1/keys") && lose.load(Ordering::SeqCst) {
+                    let _ = upstream.read(&mut head); // traité par le serveur
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
                 let _ = std::io::copy(&mut upstream, &mut client);
                 let _ = client.shutdown(std::net::Shutdown::Both);
             });
@@ -341,13 +382,57 @@ fn relay(wait: Arc<std::sync::Barrier>) -> String {
 /// Poste enrôlé à travers le relais.
 fn relayed() -> (Arc<std::sync::Barrier>, String, Arc<Post>) {
     let wait = Arc::new(std::sync::Barrier::new(2));
-    let address = relay(wait.clone());
+    let address = relay(wait.clone(), Arc::default());
     let mut found = Invitation::parse(&invitation()).unwrap();
     found.server = address.clone();
     let post = Arc::new(Post::new());
     post.ok("enroll", json!({"link": found.link(), "server": "", "device_name": "p"}));
     post.ok("enroll_create", json!({ "master": MASTER }));
     (wait, address, post)
+}
+
+/// Le serveur a créé le coffre, sa réponse se perd et l'application se ferme : les seules clés qui
+/// l'ouvrent doivent déjà être sur le poste.
+#[test]
+fn creation_dont_la_reponse_se_perd_puis_application_fermee() {
+    let lose = Arc::new(AtomicBool::new(true));
+    let mut found = Invitation::parse(&invitation()).unwrap();
+    found.server = relay(Arc::new(std::sync::Barrier::new(2)), lose.clone());
+    let mut post = Post::new();
+    post.ok("enroll", json!({"link": found.link(), "server": "", "device_name": "p"}));
+    let key = post.ok("enroll_create", json!({ "master": MASTER }))["account_key"].clone();
+    assert_eq!(banc("sql", json!({"query": "SELECT count(*) FROM vault_personal.principals WHERE key_generation=1"}))["rows"], json!([["1"]]), "témoin : le serveur a bien gardé les clés");
+    assert_eq!(post.ok("state", json!({}))["problem"]["code"], "offline", "la personne sait que le serveur n'a pas répondu");
+    post.restart();
+    assert_eq!(post.stage(), "locked");
+    post.ok("unlock", json!({ "master": MASTER }));
+    assert_eq!(post.ok("account_key", json!({})), key);
+    add(&post, "Banque");
+    lose.store(false, Ordering::SeqCst);
+    let state = post.ok("sync", json!({}));
+    assert_eq!((&state["problem"], &state["status"]["pending"]), (&Value::Null, &json!(0)));
+}
+
+/// Refus certain : rien ne reste du coffre refusé, et le poste peut être ajouté normalement.
+#[test]
+fn creation_refusee_ne_laisse_rien_sur_le_poste() {
+    let link = invitation();
+    let person = banc("sql", json!({"query": "SELECT principal_id FROM vault_personal.principals"}))["rows"][0][0].clone();
+    let code = banc("invite", json!({ "principal_id": person }))["code"].as_str().unwrap().to_owned();
+    let other = Invitation { code, ..Invitation::parse(&link).unwrap() }.link();
+    let [first, late] = [link, other].map(|link| {
+        let post = Post::new();
+        post.ok("enroll", json!({"link": link, "server": "", "device_name": "p"}));
+        post
+    });
+    first.ok("enroll_create", json!({ "master": MASTER }));
+    assert_eq!(late.code("enroll_create", json!({ "master": MASTER })), "invalid");
+    assert_eq!(late.stage(), "welcome");
+    assert!(late.keychain.0.lock().unwrap().is_empty());
+    let link = first.ok("device_invite", json!({}))["link"].clone();
+    assert_eq!(late.ok("enroll", json!({"link": link, "server": "", "device_name": "p"}))["exists"], true);
+    late.ok("enroll_join", json!({ "master": MASTER, "account_key": first.ok("account_key", json!({})) }));
+    assert_eq!(late.stage(), "unlocked");
 }
 
 /// Une connexion lente ne remet pas dans le trousseau un jeton retiré ou remplacé depuis.

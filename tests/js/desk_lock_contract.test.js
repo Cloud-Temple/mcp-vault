@@ -29,6 +29,7 @@ class Node {
     setAttribute(k, v) { this.attributes[k] = v; if (k === 'id') this.id = v; }
     addEventListener(k, fn) { this.listeners[k] = fn; }
     focus() {}
+    click() { picked = this; }
     select() {}
     get firstChild() { return this.children[0]; }
     get lastChild() { return this.children.at(-1); }
@@ -45,6 +46,7 @@ class Node {
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
+let picked = null;          // sélecteur de fichier ouvert
 const root = new Node('html');
 const body = new Node('body');
 root.append(body);
@@ -59,15 +61,18 @@ const answers = {
         account: { display_name: 'Dominique', org_name: 'Exemple', email: '', server: 'https://v.test' },
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
-    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, account_key: () => KEY, devices: () => [],
+    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
     enroll: () => ({ exists: false, escrow_checked: true, account: { org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
     enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; },
     unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
 };
+let reader = null;          // lecture de fichier en cours
+const asked = [];           // commandes reçues
 let held = null;            // commande dont la réponse est retenue
 let release = () => {};
 const define = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 define('Node', Node);
+define('FileReader', class { constructor() { reader = this; } readAsDataURL() {} });
 define('navigator', { platform: 'Linux' });
 define('matchMedia', () => ({ matches: false, addEventListener() {} }));
 define('addEventListener', () => {});
@@ -75,6 +80,7 @@ define('requestAnimationFrame', () => {});
 define('setInterval', (fn) => { tick = fn; return 0; });
 define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
 define('window', { __TAURI__: { core: { invoke: async (_, { command }) => {
+    asked.push(command);
     const answer = answers[command]();
     if (command === held) await new Promise((done) => { release = done; });
     return answer;
@@ -161,6 +167,24 @@ const click = async (text) => {
         release();
         await settle();
         assert(!root.querySelector('nav') && root.querySelector('form'), 'page affichée par-dessus l\'écran verrouillé');
+
+        // Fichier choisi ou lu trop tard : il était destiné au coffre d'avant, pas au suivant.
+        for (const moment of ['', 'choix', 'lecture']) {
+            const change = async () => { stage = 'locked'; await boot(); stage = 'unlocked'; await boot(); };
+            stage = 'unlocked';
+            await boot();
+            await click('Réglages');
+            reader = null;
+            asked.length = 0;
+            await click('Choisir un fichier');
+            if (moment === 'choix') await change();
+            picked.files = [{ size: 10 }];
+            picked.listeners.change();
+            if (moment === 'lecture') await change();
+            if (reader) { reader.result = 'data:,AAAA'; await reader.onload(); }
+            await settle();
+            assert.equal(asked.includes('import_read'), !moment, moment ? `fichier du coffre d'avant importé (${moment})` : 'témoin : le fichier aurait dû être lu');
+        }
 
         // Clé de compte demandée, puis poste oublié : elle ne s'affiche pas sur l'écran d'accueil.
         for (const forgotten of [false, true]) {

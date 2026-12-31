@@ -144,12 +144,18 @@ fn wire(line: &Line) -> Box<Wire> {
 }
 
 fn install(line: Line, token: &str, done: (Account, mcp_vault_core::enroll::Keys, mcp_vault_core::crypto::AccountKey)) -> Post {
+    let post = install_only(line, token, done);
+    post.sync().unwrap();
+    post
+}
+
+/// Enregistré sur le poste et ouvert, sans aucun échange avec le serveur.
+fn install_only(line: Line, token: &str, done: (Account, mcp_vault_core::enroll::Keys, mcp_vault_core::crypto::AccountKey)) -> Post {
     let path = std::env::temp_dir().join(format!("mcpv-essai-{}.db", Uuid::new_v4()));
     let keychain = Keychain::default();
     Vault::install(&path, &done.0, &done.1, &done.2, token, &keychain).unwrap();
     let vault = Vault::load(&path, wire(&line), Box::new(keychain.clone())).unwrap();
     vault.unlock(MASTER).unwrap();
-    vault.sync().unwrap();
     Post { vault, line, path, keychain, account: done.0 }
 }
 
@@ -157,7 +163,7 @@ fn first(world: &World) -> Post {
     let line = Line::default();
     let mut enrollment = Enrollment::new(world.invitation.clone(), "poste 1").unwrap();
     assert!(!enrollment.send(&*wire(&line)).unwrap().1);
-    let done = enrollment.create(&*wire(&line), MASTER, cheap()).unwrap();
+    let done = enrollment.create(MASTER, cheap()).unwrap();
     let token = enrollment.token().to_owned();
     install(line, &token, done)
 }
@@ -185,6 +191,10 @@ impl Post {
 
     fn passwords(&self) -> Vec<String> {
         self.list("").unwrap().iter().filter(|s| !s.trashed).map(|s| password(&self.get(s.id).unwrap().item)).collect()
+    }
+
+    fn edit_all(&self, password: &str) {
+        self.list("").unwrap().iter().for_each(|s| self.edit(s.id, password));
     }
 
     fn edit(&self, id: Uuid, password: &str) {
@@ -228,14 +238,114 @@ fn enrolement_dont_chaque_reponse_se_perd() {
     line.lose("POST", "enroll", 1);
     assert_eq!(enrollment.send(&*wire(&line)).unwrap_err().code(), "offline");
     enrollment.send(&*wire(&line)).unwrap();
-    line.lose("PUT", "keys", 1);
-    assert_eq!(enrollment.create(&*wire(&line), MASTER, cheap()).unwrap_err().code(), "offline");
-    let done = enrollment.create(&*wire(&line), MASTER, cheap()).unwrap();
-    let token = enrollment.token().to_owned();
-    let post = install(line, &token, done);
+    let post = install_only(line, enrollment.token(), enrollment.create(MASTER, cheap()).unwrap());
+    // Le serveur garde les clés, mais le poste ne le sait pas, et l'application se ferme.
+    post.line.lose("PUT", "keys", 1);
+    assert_eq!(post.publish().unwrap_err().code(), "offline");
+    let post = post.restart();
     post.add(login("Essai", "un")).unwrap();
     post.clean();
     assert_eq!(sql("SELECT count(*) FROM vault_personal.devices"), json!([["1"]]));
+    assert_eq!(other(&post).passwords(), ["un"], "un second poste s'ajoute avec la clé de compte gardée");
+}
+
+/// Clés acceptées sans que ce poste le sache, puis mot de passe changé ailleurs : ce sont toujours
+/// les siennes, il ne doit pas croire que quelqu'un d'autre a créé le coffre.
+#[test]
+fn depot_perdu_puis_mot_de_passe_change_ailleurs() {
+    let world = world();
+    let mut enrollment = Enrollment::new(world.invitation.clone(), "poste 1").unwrap();
+    enrollment.send(&*wire(&Line::default())).unwrap();
+    let a = install_only(Line::default(), enrollment.token(), enrollment.create(MASTER, cheap()).unwrap());
+    a.line.lose("PUT", "keys", 1);
+    assert_eq!(a.publish().unwrap_err().code(), "offline");
+    a.add(login("Hors ligne", "un")).unwrap();
+    let code = banc("invite", json!({"principal_id": world.principal}))["code"].as_str().unwrap().into();
+    let mut second = Enrollment::new(Invitation { code, ..world.invitation.clone() }, "poste 2").unwrap();
+    assert!(second.send(&*wire(&Line::default())).unwrap().1);
+    let b = install(Line::default(), second.token(), second.join(MASTER, &a.account_key().unwrap()).unwrap());
+    b.change_password(MASTER, "un autre mot de passe", cheap()).unwrap();
+    a.clean();
+    b.clean();
+    assert_eq!((a.passwords(), b.passwords()), (vec!["un".to_owned()], vec!["un".to_owned()]));
+    a.restart_with("un autre mot de passe");
+}
+
+/// Deux premiers postes à la fois : le second ne remplace pas les clés du premier, et garde ce
+/// que la personne y a déjà écrit.
+#[test]
+fn deux_creations_du_meme_coffre() {
+    let world = world();
+    let code = banc("invite", json!({"principal_id": world.principal}))["code"].as_str().unwrap().into();
+    let posts = [world.invitation.clone(), Invitation { code, ..world.invitation.clone() }].map(|link| {
+        let mut enrollment = Enrollment::new(link, "poste").unwrap();
+        assert!(!enrollment.send(&*wire(&Line::default())).unwrap().1);
+        install_only(Line::default(), enrollment.token(), enrollment.create(MASTER, cheap()).unwrap())
+    });
+    posts[1].add(login("Ici seulement", "deux")).unwrap();
+    posts[0].add(login("Banque", "un")).unwrap();
+    posts[0].clean();
+    let error = posts[1].sync().unwrap_err();
+    assert!(error.code() == "invalid" && error.to_string().contains("créé sur un autre poste"), "{error}");
+    assert_eq!(posts[1].invite_device().unwrap_err().code(), "invalid", "n'invite pas pour un coffre qui n'est pas le sien");
+    assert_eq!(posts[1].passwords(), ["deux"]);
+    posts[0].edit_all("trois");
+    posts[0].clean();
+    assert_eq!(posts[0].passwords(), ["trois"]);
+}
+
+/// Un serveur qui répond « gardé » en montrant d'autres clés n'a rien gardé.
+#[test]
+fn depot_des_cles_accuse_sans_etre_garde() {
+    let world = world();
+    let foreign = {
+        let mut enrollment = Enrollment::new(world.invitation.clone(), "x").unwrap();
+        enrollment.send(&*wire(&Line::default())).unwrap();
+        json!(enrollment.create(MASTER, cheap()).unwrap().1)
+    };
+    let mut enrollment = Enrollment::new(self::world().invitation, "poste").unwrap();
+    enrollment.send(&*wire(&Line::default())).unwrap();
+    let post = install_only(Line::default(), enrollment.token(), enrollment.create(MASTER, cheap()).unwrap());
+    for (status, code) in [(200, "alert"), (409, "invalid")] {
+        let foreign = foreign.clone();
+        post.line.on(move |method, path, answer| {
+            if method == "PUT" && path.contains("keys") {
+                let mut body = foreign.clone();
+                (body["bundle_version"], body["error_type"]) = (json!(1), json!("keys_changed"));
+                return Ok(Answer { status, body });
+            }
+            answer
+        });
+        assert_eq!(post.publish().unwrap_err().code(), code);
+    }
+    post.line.off();
+    post.clean();
+}
+
+/// Verrouillé, ou poste endormi, pendant la dérivation : l'ouverture n'aboutit pas.
+#[test]
+fn ouverture_perimee_pendant_la_derivation() {
+    let post = first(&world());
+    post.lock();
+    assert_eq!(post.unlock_if(MASTER, || false).unwrap_err().code(), "locked");
+    assert!(!post.is_unlocked());
+    post.unlock_if(MASTER, || true).unwrap();
+}
+
+/// Toute la réponse serait construite d'un coup dans la fenêtre.
+#[test]
+fn liste_de_postes_demesuree_refusee() {
+    let post = first(&world());
+    assert_eq!(post.devices().unwrap().as_array().unwrap().len(), 1);
+    for (count, name) in [(2001, "p".to_owned()), (1, "p".repeat(5000))] {
+        post.line.on(move |_, _, answer| {
+            answer.map(|mut answer| {
+                answer.body["devices"] = json!(vec![json!({"name": name}); count]);
+                answer
+            })
+        });
+        assert_eq!(post.devices().unwrap_err().code(), "alert");
+    }
 }
 
 #[test]

@@ -16,6 +16,9 @@ async function raw(command, args) {
 let session = 0;
 export const forgetAnswers = () => { session += 1; };
 
+/** Pour une attente qui ne passe pas par `invoke` : dit si le coffre est resté ouvert depuis. */
+export const sameSession = () => { const mine = session; return () => mine === session; };
+
 let onLocked = () => {};
 export const whenLocked = (fn) => (onLocked = fn);
 

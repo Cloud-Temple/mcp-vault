@@ -19,7 +19,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{AccountKey, Bundle, Identity, ItemContext, KdfParameters, SealedItem, Secret, VaultKey, decode, encode, unlock_key};
-use crate::enroll::{Account, Invitation, Keys, call};
+use crate::enroll::{API, Account, Invitation, Keys, call, refusal};
 use crate::error::{Error, Result};
 use crate::generator::strength;
 use crate::model::{Item, fold};
@@ -398,7 +398,7 @@ impl Vault {
         if path.exists() { get(&open_db(path)?, "account") } else { Ok(None) }
     }
 
-    /// Enregistre un compte neuf, une fois les clés acceptées par le serveur.
+    /// Enregistre un compte neuf. Ses clés peuvent n'être pas encore déposées : voir `publish`.
     pub fn install(path: &Path, account: &Account, keys: &Keys, key: &AccountKey, token: &str, keystore: &dyn KeyStore) -> Result<()> {
         let mut db = open_db(path)?;
         if get::<Account>(&db, "account")?.is_some() {
@@ -441,6 +441,12 @@ impl Vault {
 
     /// Ouvre le coffre, réseau ou non.
     pub fn unlock(&self, master: &str) -> Result<()> {
+        self.unlock_if(master, || true)
+    }
+
+    /// Comme `unlock`, mais `allowed` est consulté au dernier moment : le poste a pu se verrouiller
+    /// ou dormir pendant la dérivation.
+    pub fn unlock_if(&self, master: &str, allowed: impl FnOnce() -> bool) -> Result<()> {
         let key = AccountKey::parse(&self.secrets()?.account_key).map_err(|_| Error::Storage("clé de compte illisible".into()))?;
         let (account, keys, previous) = {
             let inner = self.lock_inner();
@@ -461,6 +467,9 @@ impl Vault {
         let vault_key = VaultKey::open(&keys.key_record, &identity, &account.owner(), &account.escrow()?)
             .map_err(|_| Error::Alert("la clé du coffre n'est pas signée par vous".into()))?;
         let mut inner = self.lock_inner();
+        if !allowed() {
+            return Err(Error::Locked);
+        }
         if current && previous.is_some() {
             inner.db.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
         }
@@ -530,10 +539,11 @@ impl Vault {
         }).collect())
     }
 
+    /// Les 200 plus anciennes : les suivantes apparaissent à mesure ; `Status::proposals` les compte toutes.
     pub fn proposals(&self) -> Result<Vec<Proposal>> {
         let inner = self.lock_inner();
         let open = inner.opened()?;
-        let mut query = inner.db.prepare("SELECT id,item_id,draft,reason,created_at FROM proposals ORDER BY id")?;
+        let mut query = inner.db.prepare("SELECT id,item_id,draft,reason,created_at FROM proposals ORDER BY id LIMIT 200")?;
         let mut found = query.query([])?;
         let mut out = Vec::new();
         while let Some(r) = found.next()? {
@@ -705,6 +715,7 @@ impl Vault {
         let _single = self.syncing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.lock_inner().opened()?;
         let token = self.secrets()?.token;
+        self.publish_keys(&token)?;
         self.pull(&token)?;
         // Chaque tour règle au moins un changement de clé ou de conflit survenu entre-temps.
         for _ in 0..4 {
@@ -720,6 +731,44 @@ impl Vault {
         self.renew_keys(&token)?;
         put(&self.lock_inner().db, "last_sync", &now())?;
         self.status()
+    }
+
+    /// Dépose les clés d'un coffre créé sur ce poste, si ce n'est pas déjà fait. Sans effet sinon ;
+    /// à rappeler tant que l'issue est inconnue, ce que fait chaque synchronisation.
+    pub fn publish(&self) -> Result<()> {
+        let _single = self.syncing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.publish_keys(&self.secrets()?.token)
+    }
+
+    fn publish_keys(&self, token: &str) -> Result<()> {
+        let keys = {
+            let inner = self.lock_inner();
+            inner.opened()?;
+            inner.keys()?
+        };
+        if keys.bundle_version > 0 {
+            return Ok(());
+        }
+        let body = json!({"expected_version": 0, "bundle": keys.bundle, "key_record": keys.key_record}).to_string();
+        let answer = self.remote.send("PUT", &format!("{API}keys"), Some(token), Some(&body))?;
+        let changed = answer.status == 409 && answer.body["error_type"] == "keys_changed";
+        if answer.status != 200 && !changed {
+            return Err(refusal(answer.status, &answer.body));
+        }
+        let kept = Keys::read(&answer.body)?.filter(|k| k.bundle_version > 0);
+        let lost = || Error::Alert("le serveur n'a pas gardé les clés envoyées".into());
+        let kept = kept.ok_or_else(lost)?;
+        let inner = self.lock_inner();
+        if changed {
+            // Nos clés, acceptées sans que la réponse arrive puis modifiées depuis un autre poste :
+            // la lecture qui suit les vérifie et les reprend. Sinon, un autre poste a créé le coffre.
+            inner.opened()?.identity.check(&kept.bundle, &inner.account()?.owner()).map_err(|_| {
+                Error::invalid("Ce coffre a été créé sur un autre poste : ajouter celui-ci depuis l'autre, après l'avoir oublié ici s'il y est enregistré")
+            })?;
+        } else if kept.bundle != keys.bundle || kept.key_record != keys.key_record {
+            return Err(lost());
+        }
+        put(&inner.db, "keys", &Keys { bundle_version: kept.bundle_version, ..keys })
     }
 
     fn pull(&self, token: &str) -> Result<()> {
@@ -1129,6 +1178,7 @@ impl Vault {
         let _single = self.syncing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let secrets = self.secrets()?;
         let key = AccountKey::parse(&secrets.account_key).map_err(|_| Error::Storage("clé de compte illisible".into()))?;
+        self.publish_keys(&secrets.token)?;
         self.pull(&secrets.token)?;
         let (account, keys) = {
             let inner = self.lock_inner();
@@ -1151,7 +1201,12 @@ impl Vault {
     }
 
     pub fn devices(&self) -> Result<Value> {
-        Ok(call(&*self.remote, "GET", "devices", Some(&self.secrets()?.token), None)?["devices"].take())
+        let mut answer = call(&*self.remote, "GET", "devices", Some(&self.secrets()?.token), None)?;
+        // Vingt postes actifs au plus, et ceux qui ont été retirés.
+        if answer["devices"].as_array().is_none_or(|list| list.len() > 2000 || list.iter().any(|d| text(d).len() > 4096)) {
+            return Err(Error::Alert("liste des postes illisible ou démesurée".into()));
+        }
+        Ok(answer["devices"].take())
     }
 
     /// Lien d'ajout d'un autre poste. La clé de compte se transmet à part.
@@ -1161,6 +1216,8 @@ impl Vault {
             inner.opened()?;
             inner.account()?
         };
+        // Avant : un poste ajouté à un coffre encore inconnu du serveur en créerait un autre.
+        self.publish()?;
         let answer = call(&*self.remote, "POST", "devices/invitation", Some(&self.secrets()?.token), Some("{}"))?;
         let code = answer["code"].as_str().ok_or_else(|| Error::Offline("réponse illisible".into()))?.to_owned();
         let link = Invitation { server: account.server.clone(), code, escrow: Some(account.escrow_fingerprint()?) }.link();

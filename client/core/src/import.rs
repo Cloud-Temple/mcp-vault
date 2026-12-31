@@ -3,6 +3,7 @@
 //! Tout se passe sur le poste. Ce qui n'est pas reconnu est compté et signalé, jamais ignoré
 //! en silence. Les pièces jointes ne sont pas reprises.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 use serde::Serialize;
@@ -13,6 +14,13 @@ use crate::error::{Error, Result};
 use crate::model::{Field, Item, fold};
 
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// Un coffre n'en admet pas davantage (`store.MAX_ITEMS`).
+const MAX_ITEMS: usize = 20_000;
+/// Champs, étiquettes ou colonnes d'une fiche.
+pub const MAX_PARTS: usize = 1000;
+/// Un nom de dossier ou de colonne est écrit une fois dans le fichier et recopié dans chaque
+/// fiche : c'est le contenu développé qu'il faut borner, pas seulement le fichier.
+const MAX_WEIGHT: usize = 2 * MAX_FILE as usize;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Imported {
@@ -21,6 +29,8 @@ pub struct Imported {
     /// Lignes ou fiches non reprises, avec leur titre quand il est connu.
     pub skipped: Vec<String>,
     pub attachments: usize,
+    #[serde(skip)]
+    weight: usize,
 }
 
 pub fn read(bytes: &[u8]) -> Result<Imported> {
@@ -36,7 +46,8 @@ pub fn read(bytes: &[u8]) -> Result<Imported> {
 }
 
 fn add(item: &mut Item, name: &str, kind: &str, label: &str, value: &str) {
-    if !value.trim().is_empty() {
+    // Un de trop est gardé : `finish` refuse alors le fichier, rien n'est écarté en silence.
+    if !value.trim().is_empty() && item.fields.len() <= MAX_PARTS {
         item.fields.push(Field { label: label.into(), ..Field::new(name, kind, value) });
     }
 }
@@ -46,7 +57,15 @@ fn str_of<'a>(value: &'a Value, name: &str) -> &'a str {
 }
 
 /// Une fiche sans titre prend le nom du site, pour rester trouvable.
-fn finish(out: &mut Imported, mut item: Item) {
+fn finish(out: &mut Imported, mut item: Item) -> Result<()> {
+    if item.fields.len() > MAX_PARTS || item.tags.len() > MAX_PARTS {
+        return Err(Error::invalid(format!("Fichier refusé : une fiche compte plus de {MAX_PARTS} champs ou étiquettes")));
+    }
+    out.weight += item.title.len() + item.notes.len() + item.tags.iter().map(String::len).sum::<usize>();
+    out.weight += item.fields.iter().map(|f| f.label.len() + f.value.len()).sum::<usize>();
+    if out.weight > MAX_WEIGHT || out.items.len() + out.skipped.len() >= MAX_ITEMS {
+        return Err(Error::invalid(format!("Trop de contenu pour un seul import ({MAX_ITEMS} fiches au plus) : l'exporter en plusieurs fois")));
+    }
     if item.title.trim().is_empty() {
         item.title = item.host().unwrap_or_else(|| "Sans titre".into());
     }
@@ -55,6 +74,7 @@ fn finish(out: &mut Imported, mut item: Item) {
     } else {
         out.items.push(item);
     }
+    Ok(())
 }
 
 fn table(text: &str) -> Result<Imported> {
@@ -75,7 +95,7 @@ fn table(text: &str) -> Result<Imported> {
     let mut out = Imported::default();
     for (line, record) in reader.records().enumerate() {
         let Ok(record) = record else {
-            out.skipped.push(format!("ligne {}", line + 2));
+            finish(&mut out, Item { title: format!("ligne {}", line + 2), ..Default::default() })?;
             continue;
         };
         let cell = |index: Option<usize>| index.and_then(|i| record.get(i)).unwrap_or_default();
@@ -83,7 +103,7 @@ fn table(text: &str) -> Result<Imported> {
         add(&mut item, "username", "text", "", cell(username));
         add(&mut item, "password", "secret", "", cell(password));
         // Bitwarden et 1Password mettent plusieurs adresses dans la même colonne.
-        for address in cell(url).split([',', '\n']) {
+        for address in cell(url).split([',', '\n']).take(MAX_PARTS + 1) {
             add(&mut item, "url", "url", "", address.trim());
         }
         add(&mut item, "totp", "totp", "", cell(totp));
@@ -95,10 +115,10 @@ fn table(text: &str) -> Result<Imported> {
             }
         }
         item.notes = Zeroizing::new(cell(notes).to_owned());
-        item.tags = cell(tags).split([',', ';']).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
+        item.tags = cell(tags).split([',', ';']).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).take(MAX_PARTS + 1).collect();
         item.favorite = column(&["favorite", "fav"]).is_some_and(|i| matches!(record.get(i), Some("1" | "true")));
         item.kind = if item.fields.is_empty() { "note" } else { "login" }.into();
-        finish(&mut out, item);
+        finish(&mut out, item)?;
     }
     Ok(out)
 }
@@ -109,14 +129,15 @@ fn bitwarden(text: &str) -> Result<Imported> {
         return Err(Error::invalid("Export Bitwarden chiffré : refaire l'export au format JSON non chiffré"));
     }
     let entries = root["items"].as_array().ok_or_else(|| Error::invalid("JSON non reconnu : export Bitwarden attendu"))?;
-    let folders = root["folders"].as_array().cloned().unwrap_or_default();
+    let folders: HashMap<&str, &str> =
+        root["folders"].as_array().into_iter().flatten().filter_map(|f| Some((f["id"].as_str()?, f["name"].as_str()?))).collect();
     let mut out = Imported::default();
     for entry in entries {
         let mut item = Item {
             title: str_of(entry, "name").into(),
             favorite: entry["favorite"] == true,
             notes: Zeroizing::new(str_of(entry, "notes").into()),
-            tags: folders.iter().filter(|f| f["id"] == entry["folderId"] && f["id"].is_string()).map(|f| str_of(f, "name").to_owned()).collect(),
+            tags: entry["folderId"].as_str().and_then(|id| folders.get(id)).map(|name| (*name).to_owned()).into_iter().collect(),
             ..Default::default()
         };
         item.kind = match entry["type"].as_u64() {
@@ -160,7 +181,7 @@ fn bitwarden(text: &str) -> Result<Imported> {
             add(&mut item, "", kind, str_of(field, "name"), str_of(field, "value"));
         }
         out.attachments += entry["attachments"].as_array().map_or(0, Vec::len);
-        finish(&mut out, item);
+        finish(&mut out, item)?;
     }
     Ok(out)
 }
@@ -180,7 +201,7 @@ fn one_password(bytes: &[u8]) -> Result<Imported> {
     let accounts = root["accounts"].as_array().ok_or_else(bad)?;
     for vault in accounts.iter().flat_map(|a| a["vaults"].as_array().into_iter().flatten()) {
         for entry in vault["items"].as_array().into_iter().flatten() {
-            finish(&mut out, one_password_item(entry));
+            finish(&mut out, one_password_item(entry))?;
             let files = entry["details"]["sections"].as_array().into_iter().flatten();
             out.attachments += usize::from(entry["details"]["documentAttributes"].is_object())
                 + files.flat_map(|s| s["fields"].as_array().into_iter().flatten()).filter(|f| f["value"]["file"].is_object()).count();
@@ -195,7 +216,7 @@ fn one_password_item(entry: &Value) -> Item {
         title: str_of(overview, "title").into(),
         favorite: entry["favIndex"].as_u64().unwrap_or(0) > 0,
         notes: Zeroizing::new(str_of(details, "notesPlain").into()),
-        tags: overview["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
+        tags: overview["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).take(MAX_PARTS + 1).collect(),
         kind: match str_of(entry, "categoryUuid") {
             "002" => "card",
             "003" => "note",
@@ -291,6 +312,31 @@ mod tests {
         assert!(out.items[1].tags.is_empty());
         assert_eq!((out.items[2].field("expiry"), out.items[2].subtitle()), (Some("03/2030"), "•••• 1111".into()));
         assert!(read(br#"{"encrypted":true,"items":[]}"#).is_err());
+    }
+
+    /// Un nom écrit une fois dans le fichier est recopié dans chaque fiche : 1,5 Mio en demanderait 10 000.
+    #[test]
+    fn contenu_multiplie_refuse_avant_de_remplir_la_memoire() {
+        let long = "d".repeat(1 << 20);
+        let entry = r#"{"type":2,"name":"n","notes":"x","folderId":"f"},"#;
+        let json = |name: &str, n: usize| {
+            let entries = entry.repeat(n);
+            format!(r#"{{"folders":[{{"id":"f","name":"{name}"}}],"items":[{}]}}"#, entries.trim_end_matches(','))
+        };
+        // Colonne inconnue au nom démesuré, reprise comme libellé de chaque ligne.
+        let csv = |name: &str, n: usize| format!("name,password,{name}\n{}", "a,b,c\n".repeat(n));
+        for text in [json(&long, 10_000), csv(&long, 10_000)] {
+            assert!(text.len() < 2 << 20);
+            let error = read(text.as_bytes()).expect_err("contenu multiplié accepté").to_string();
+            assert!(error.contains("Trop de contenu"), "{error}");
+        }
+        // Témoins : les mêmes fichiers, avec un nom ordinaire, et le nombre de fiches à sa limite.
+        assert_eq!(read(json("Perso", 20_000).as_bytes()).unwrap().items.len(), 20_000);
+        assert_eq!(read(csv("pin", 10_000).as_bytes()).unwrap().items.len(), 10_000);
+        assert!(read(json("Perso", 20_001).as_bytes()).is_err());
+        for wide in [format!("name,url,password\na,\"{}\",p\n", "x,".repeat(2000)), format!("name,password,tags\na,p,\"{}\"\n", "x,".repeat(2000)), format!("name,password\na,p{}\n", ",x".repeat(2000))] {
+            assert!(read(wide.as_bytes()).expect_err("fiche démesurée acceptée").to_string().contains("champs ou étiquettes"));
+        }
     }
 
     #[test]

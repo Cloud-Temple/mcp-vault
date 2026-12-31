@@ -89,6 +89,7 @@ impl Account {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Keys {
     pub bundle: Bundle,
+    /// 0 : créées sur ce poste, pas encore déposées sur le serveur (`Vault::publish`).
     pub bundle_version: u32,
     pub key_record: KeyRecord,
     pub key_generation: u32,
@@ -143,7 +144,6 @@ pub struct Enrollment {
     platform: &'static str,
     token: Zeroizing<String>,
     welcome: Option<(Account, Option<Keys>)>,
-    created: Option<(AccountKey, Bundle, KeyRecord)>,
 }
 
 impl Enrollment {
@@ -161,7 +161,6 @@ impl Enrollment {
             platform,
             token: Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(&random::<32>()?)),
             welcome: None,
-            created: None,
         })
     }
 
@@ -218,25 +217,15 @@ impl Enrollment {
         self.invitation.escrow.is_some()
     }
 
-    /// Premier poste : crée l'identité et le coffre. Rejouable après une panne.
-    pub fn create(&mut self, remote: &dyn Remote, master: &str, kdf: KdfParameters) -> Result<(Account, Keys, AccountKey)> {
+    /// Premier poste : crée l'identité et le coffre, sans rien envoyer. À enregistrer sur le poste
+    /// (`Vault::install`) AVANT `Vault::publish` : si le serveur les acceptait et que sa réponse se
+    /// perdait, ces clés n'existeraient nulle part ailleurs.
+    pub fn create(&self, master: &str, kdf: KdfParameters) -> Result<(Account, Keys, AccountKey)> {
         let (account, _) = self.welcome.clone().ok_or_else(|| Error::invalid("Enrôlement non terminé"))?;
-        if self.created.is_none() {
-            let (key, identity) = (AccountKey::generate()?, Identity::generate()?);
-            let bundle = identity.seal(&unlock_key(master, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, 1)?;
-            let record = VaultKey::generate(1)?.publish(&identity, &account.owner(), &account.escrow()?)?;
-            self.created = Some((key, bundle, record));
-        }
-        let (key, bundle, record) = self.created.as_ref().expect("renseigné ci-dessus");
-        let body = json!({"expected_version": 0, "bundle": bundle, "key_record": record}).to_string();
-        let answer = match call(remote, "PUT", "keys", Some(&self.token), Some(&body)) {
-            Err(Error::Refused { reason, .. }) if reason == "keys_changed" => {
-                return Err(Error::invalid("Ce coffre vient d'être créé sur un autre poste : ajouter celui-ci depuis l'autre"));
-            }
-            other => other?,
-        };
-        let keys = Keys::read(&answer)?.filter(|k| k.bundle == *bundle && k.key_record == *record);
-        Ok((account, keys.ok_or_else(|| Error::Alert("le serveur n'a pas gardé les clés envoyées".into()))?, key.clone()))
+        let (key, identity) = (AccountKey::generate()?, Identity::generate()?);
+        let bundle = identity.seal(&unlock_key(master, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, 1)?;
+        let key_record = VaultKey::generate(1)?.publish(&identity, &account.owner(), &account.escrow()?)?;
+        Ok((account, Keys { bundle, bundle_version: 0, key_record, key_generation: 1 }, key))
     }
 
     /// Poste suivant : ouvre le coffre existant.

@@ -1,6 +1,6 @@
 // Pages sans liste : santé, à vérifier, coffres de service, générateur, réglages.
 import { button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
-import { KINDS, LABELS, S, attempt, copy, invoke, when } from "./state.js";
+import { KINDS, LABELS, S, attempt, copy, invoke, sameSession, when } from "./state.js";
 import { applyTheme, boot, go, refresh, select } from "./app.js";
 import { generator, tile } from "./item.js";
 
@@ -11,6 +11,10 @@ const pickItem = (id, note) => {
   return item && h("button.pick", { type: "button", onclick: async () => { await go("all"); select(id); } }, tile(item), h("div", h("b", item.title), h("span.soft.small", note || item.subtitle)), icon("next"));
 };
 
+// Une page de milliers de lignes figerait la fenêtre : les suivantes viennent à mesure.
+const SHOWN = 200;
+const rest = (all, shown = SHOWN) => all.length > shown && h("p.body.soft.small", `Et ${all.length - shown} autres, affichées à mesure.`);
+
 export async function health() {
   const found = await attempt(() => invoke("health"));
   if (!found) return page("Santé des mots de passe");
@@ -18,13 +22,13 @@ export async function health() {
   const troubled = new Set([...found.weak, ...reused]);
   const total = S.items.filter((i) => !i.trashed && i.kind === "login").length;
   const share = total ? Math.max(0, 1 - troubled.size / total) : 1;
-  const block = (title, text, rows) => rows.length > 0 && h("div.card", h("h2", title), h("p.body.soft.small", text), rows);
+  const block = (title, text, all, draw, rows = all.slice(0, SHOWN).map(draw)) => rows.length > 0 && h("div.card", h("h2", title), h("p.body.soft.small", text), rows, rest(all, rows.length));
   return page("Santé des mots de passe", "Calculée sur ce poste. Rien n'est envoyé, ni au serveur, ni ailleurs.",
     h("div.card.score", ring(share, share < 0.5), h("div", h("strong", troubled.size ? `${troubled.size} à changer sur ${total}` : total ? "Tout est en ordre" : "Aucun mot de passe pour l'instant"),
       h("p.soft", troubled.size ? "Commencez par les mots de passe utilisés à plusieurs endroits : une seule fuite les ouvre tous." : "Aucun mot de passe faible ni réutilisé."))),
-    block("Utilisés à plusieurs endroits", "Donnez à chacun son propre mot de passe.", found.reused.map((ids) => h("div.group", ids.map((id) => pickItem(id, `Partagé par ${ids.length} fiches`))))),
-    block("Trop faibles", "Faciles à deviner ou à essayer.", found.weak.map((id) => pickItem(id))),
-    block("Sites sans chiffrement", "L'adresse commence par http:// : le mot de passe circule en clair.", found.insecure_url.map((id) => pickItem(id))));
+    block("Utilisés à plusieurs endroits", "Donnez à chacun son propre mot de passe.", found.reused, (ids) => h("div.group", ids.slice(0, SHOWN).map((id) => pickItem(id, `Partagé par ${ids.length} fiches`)), rest(ids))),
+    block("Trop faibles", "Faciles à deviner ou à essayer.", found.weak, (id) => pickItem(id)),
+    block("Sites sans chiffrement", "L'adresse commence par http:// : le mot de passe circule en clair.", found.insecure_url, (id) => pickItem(id)));
 }
 
 const REASONS = {
@@ -42,7 +46,8 @@ export async function review() {
     list.map((p) => h("div.card", h("div.pick", p.item ? tile(p.item) : icon("clash"),
       h("div", h("b", p.item?.title || "Fiche illisible"), h("span.soft.small", REASONS[p.reason] || p.reason), h("br"), h("span.soft.small", when(p.created_at))),
       p.item && button("Remettre", act("proposal_accept", p.id, "Fiche remise"), "main"),
-      button("Écarter", () => confirmDialog("Écarter cette version ?", "Elle sera effacée de ce poste.", "Écarter", act("proposal_dismiss", p.id, "Version écartée"), "bad"))))));
+      button("Écarter", () => confirmDialog("Écarter cette version ?", "Elle sera effacée de ce poste.", "Écarter", act("proposal_dismiss", p.id, "Version écartée"), "bad"))))),
+    rest({ length: S.app.status.proposals }, list.length));
 }
 
 export function generatorPage() {
@@ -174,10 +179,13 @@ function changePassword() {
 }
 
 function importFile() {
+  // Le choix du fichier et sa lecture peuvent durer : ils ne valent que pour ce coffre.
+  const same = sameSession();
   const input = h("input", { type: "file", accept: ".1pux,.json,.csv" });
   input.addEventListener("change", () => {
     const reader = new FileReader();
     reader.onload = async () => {
+      if (!same()) return;
       const found = await attempt(() => invoke("import_read", { data: reader.result.split(",")[1] || "" }));
       if (!found) return;
       const kinds = Object.entries(found.kinds).map(([k, n]) => `${n} ${(n > 1 ? KINDS[k]?.many : KINDS[k]?.one)?.toLowerCase() || k}`).join(", ");

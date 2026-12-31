@@ -83,6 +83,7 @@ pub struct Desk {
 
 struct Clock {
     active: Instant,
+    /// Dernier passage de la surveillance, seule à l'écrire : une veille se lit dans l'écart.
     beat: SystemTime,
     synced: Option<Instant>,
 }
@@ -195,10 +196,14 @@ impl Desk {
 
     fn load(&self) -> Result<()> {
         if let Some(account) = Vault::account_at(&self.path())? {
-            let store = platform::AccountStore(self.keychain.clone());
-            *hold(&self.vault) = Some(Arc::new(Vault::load(&self.path(), Box::new(Http::new(&account.server)?), Box::new(store))?));
+            *hold(&self.vault) = Some(Arc::new(self.read_vault(&account)?));
         }
         Ok(())
+    }
+
+    fn read_vault(&self, account: &Account) -> Result<Vault> {
+        let store = platform::AccountStore(self.keychain.clone());
+        Vault::load(&self.path(), Box::new(Http::new(&account.server)?), Box::new(store))
     }
 
     fn vault(&self) -> Result<Arc<Vault>> {
@@ -227,20 +232,24 @@ impl Desk {
 
     #[doc(hidden)]
     pub fn tick_at(&self, now: Instant, wall: SystemTime) -> bool {
-        let Ok(vault) = self.vault() else { return false };
-        if !vault.is_unlocked() {
-            hold(&self.clock).beat = wall;
-            return false;
-        }
-        let limit = Duration::from_secs(60 * u64::from(hold(&self.settings).lock_minutes));
-        let (idle, slept) = {
+        let slept = {
             let mut clock = hold(&self.clock);
             // Horloge murale : elle avance pendant la veille, contrairement à `Instant`.
             let gap = wall.duration_since(clock.beat).unwrap_or_default();
             clock.beat = wall;
-            let since = |t: Instant| now.saturating_duration_since(t);
-            (since(clock.active) >= limit, gap > SLEEP)
+            gap > SLEEP
         };
+        if slept {
+            // Coffre ouvert ou non : une ouverture commencée avant la veille n'aboutit pas après.
+            // Avant de chercher le coffre, qu'une création peut être en train de poser.
+            self.session.fetch_add(1, Ordering::SeqCst);
+        }
+        let Ok(vault) = self.vault() else { return false };
+        if !vault.is_unlocked() {
+            return false;
+        }
+        let limit = Duration::from_secs(60 * u64::from(hold(&self.settings).lock_minutes));
+        let idle = now.saturating_duration_since(hold(&self.clock).active) >= limit;
         if idle || slept {
             self.lock_vault(&vault);
         }
@@ -293,8 +302,8 @@ impl Desk {
             }
 
             "enroll" => return self.enroll(args),
-            "enroll_create" => return self.enroll_create(&secret(args, "master")?),
-            "enroll_join" => return self.enroll_join(&secret(args, "master")?, &secret(args, "account_key")?),
+            "enroll_create" => return self.enroll_create(session, &secret(args, "master")?),
+            "enroll_join" => return self.enroll_join(session, &secret(args, "master")?, &secret(args, "account_key")?),
             "enroll_cancel" => {
                 *hold(&self.enrollment) = None;
                 Value::Null
@@ -302,8 +311,9 @@ impl Desk {
 
             "unlock" => {
                 let vault = self.vault()?;
-                vault.unlock(&secret(args, "master")?)?;
-                *hold(&self.clock) = Clock { active: Instant::now(), beat: SystemTime::now(), synced: None };
+                vault.unlock_if(&secret(args, "master")?, || self.still(session))?;
+                let mut clock = hold(&self.clock);
+                (clock.active, clock.synced) = (Instant::now(), None);
                 Value::Null
             }
             "lock" => {
@@ -467,31 +477,56 @@ impl Desk {
         Ok(json!({"account": present(account)?, "exists": exists, "escrow_checked": checked}))
     }
 
-    fn enroll_create(&self, master: &str) -> Result<Value> {
+    fn enroll_create(&self, session: u64, master: &str) -> Result<Value> {
         let mut slot = hold(&self.enrollment);
         let enrollment = slot.as_mut().ok_or_else(|| Error::invalid("Enrôlement non commencé"))?;
         self.check_master(master, enrollment.account())?;
-        let remote = Http::new(&enrollment.invitation().server)?;
-        let done = enrollment.create(&remote, master, (self.kdf)()?)?;
+        let done = enrollment.create(master, (self.kdf)()?)?;
         let key = done.2.to_text();
-        self.install(enrollment.token(), done, master)?;
+        let vault = self.install(enrollment.token(), done)?;
+        let opened = vault.unlock_if(master, || self.still(session));
+        if opened.is_ok() {
+            match vault.publish() {
+                Ok(()) => {}
+                // Peut-être accepté : le coffre est gardé ici, et déposé à la prochaine synchronisation.
+                Err(error @ Error::Offline(_)) => *hold(&self.problem) = Some(failure(&error)),
+                Err(error) => {
+                    vault.forget(&self.path())?;
+                    return Err(error);
+                }
+            }
+        }
         *slot = None;
+        self.keep(session, vault, opened)?;
         Ok(json!({ "account_key": key.as_str() }))
     }
 
-    fn enroll_join(&self, master: &str, account_key: &str) -> Result<Value> {
+    fn enroll_join(&self, session: u64, master: &str, account_key: &str) -> Result<Value> {
         let mut slot = hold(&self.enrollment);
         let enrollment = slot.as_ref().ok_or_else(|| Error::invalid("Enrôlement non commencé"))?;
         let done = enrollment.join(master, account_key)?;
-        self.install(enrollment.token(), done, master)?;
+        let vault = self.install(enrollment.token(), done)?;
+        let opened = vault.unlock_if(master, || self.still(session));
         *slot = None;
+        self.keep(session, vault, opened)?;
         Ok(Value::Null)
     }
 
-    fn install(&self, token: &str, done: (Account, mcp_vault_core::enroll::Keys, mcp_vault_core::crypto::AccountKey), master: &str) -> Result<()> {
+    fn install(&self, token: &str, done: (Account, mcp_vault_core::enroll::Keys, mcp_vault_core::crypto::AccountKey)) -> Result<Vault> {
         Vault::install(&self.path(), &done.0, &done.1, &done.2, token, &platform::AccountStore(self.keychain.clone()))?;
-        self.load()?;
-        self.vault()?.unlock(master)
+        self.read_vault(&done.0)
+    }
+
+    /// Le coffre neuf devient celui de ce poste. Une veille pendant sa création l'a laissé, ou le
+    /// laisse, verrouillé : la surveillance ne le voyait pas encore.
+    fn keep(&self, session: u64, vault: Vault, opened: Result<()>) -> Result<()> {
+        let vault = Arc::new(vault);
+        *hold(&self.vault) = Some(vault.clone());
+        if !self.still(session) {
+            vault.lock();
+            return Err(Error::Locked);
+        }
+        opened
     }
 
     fn forget(&self, confirm: &str) -> Result<Value> {
@@ -599,6 +634,10 @@ impl Desk {
                 Entry::Occupied(place) => {
                     if let Some(first) = place.get().map(|i| &mut kept[i]) {
                         first.favorite |= item.favorite;
+                        // Sans borne, des milliers de doublons compareraient des millions d'étiquettes.
+                        if first.tags.len() > import::MAX_PARTS {
+                            continue;
+                        }
                         let new: Vec<String> = item.tags.into_iter().filter(|t| !first.tags.contains(t)).collect();
                         first.tags.extend(new);
                     }

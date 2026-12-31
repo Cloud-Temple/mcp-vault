@@ -220,6 +220,9 @@ confondue avec la 9 d'après.
   refusée et reste sur le poste, signalée.
 - La personne choisit ou fusionne. La résolution est une écriture ordinaire, qui nomme la révision courante
   **et** les branches qu'elle remplace. Si l'une a changé entre-temps, elle est refusée et rejouée.
+- Un coffre neuf suit la même règle : ses clés sont enregistrées sur le poste **avant** d'être déposées. Si la
+  réponse du serveur se perd et que l'application se ferme, le dépôt reprend à la synchronisation suivante. Si un
+  autre poste a créé le coffre entre-temps, rien n'est remplacé et la personne en est avertie.
 - Modification contre suppression, fiche encore en corbeille : la modification gagne et la fiche revient,
   signalée comme conflit. Après la purge, elle ne revient que par une confirmation.
 - Une fiche en corbeille dont une branche porte une modification non tranchée n'est jamais purgée.
