@@ -5,8 +5,9 @@ aussi sans réseau. Mise en service côté serveur : [docs/coffres-personnels.md
 
 > [!WARNING]
 > Cryptographie **non relue par un cryptologue**. Paquets **non signés** : macOS et Windows affichent un
-> avertissement, **Linux n'en affiche aucun**. Comparer le paquet à `SHA256SUMS`, produit avec lui. À réserver
-> aux essais tant que ces deux points ne sont pas levés.
+> avertissement, **Linux n'en affiche aucun**. `SHA256SUMS`, joint au paquet, détecte une copie abîmée, **pas une
+> substitution** : comparer aux empreintes affichées par l'exécution GitHub qui l'a construit. À réserver aux essais
+> tant que ces deux points ne sont pas levés.
 
 ## Utiliser
 

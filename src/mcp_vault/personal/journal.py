@@ -92,15 +92,19 @@ def flush():
             return False
 
 
-def _flush():
-    pending = transaction(lambda conn, meta: {"epoch": meta["epoch"], "rows": conn.execute(
+def _waiting():
+    return transaction(lambda conn, meta: {"epoch": meta["epoch"], "rows": conn.execute(
         "SELECT n,event FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NULL ORDER BY n LIMIT %s",
         (store._instance(), BATCH)).fetchall()}, durable=False)
-    if not pending["rows"]:
+
+
+def _flush():
+    if not _waiting()["rows"]:
         return 0
     problem = _problem()
     if problem:
         raise MetadataUnavailable(problem)
+    pending = _waiting()  # Relu : le contrôle a pu remettre en attente des retraits que le journal a perdus.
     for row in pending["rows"]:
         _write(str(row["n"]), {"event": row["event"]}, once=True)
     last = pending["rows"][-1]
@@ -111,9 +115,27 @@ def _flush():
     return len(pending["rows"])
 
 
+def _copied(conn):
+    """Dernier retrait que la base dit recopié."""
+    return conn.execute("SELECT COALESCE(max(n),0) AS n FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NOT NULL",
+                        (store._instance(),)).fetchone()["n"]
+
+
+def _copy_again(conn, after, until):
+    """OpenBao restauré un peu en retard : la base a encore ces retraits, elle les lui rend. Sinon le numéro
+    manquerait pour toujours, et la prochaine restauration de la base ne pourrait plus rien prouver."""
+    conn.execute("UPDATE vault_personal.withdrawals SET journaled_at=NULL WHERE instance_id=%s AND n>%s AND n<=%s",
+                 (store._instance(), after, until))
+
+
 def _problem():
     """Motif de fermeture, ou None si la base est au moins aussi récente que le journal."""
     head = _read("head")
+    if head is None and transaction(lambda conn, meta: _copied(conn), durable=False):
+        # La tête est écrite avant que la base ne dise un retrait recopié : absente encore, elle est perdue.
+        head = _read("head")
+        if head is None:
+            return "personal_journal_missing"
     present = set() if head else _numbers()
     # Écrits juste avant une panne, des retraits peuvent suivre la tête sans qu'elle le dise, ou exister
     # avant qu'il y en ait une. D'ordinaire, une seule lecture, qui ne trouve rien. La base est lue APRÈS :
@@ -132,15 +154,18 @@ def _problem():
         if head:
             row = conn.execute("SELECT event FROM vault_personal.withdrawals WHERE instance_id=%s AND n=%s",
                                (store._instance(), head["n"])).fetchone()
-        copied = conn.execute("SELECT count(*) AS n FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NOT NULL",
-                              (store._instance(),)).fetchone()["n"]
-        return meta, row, copied, follows
+        return meta, row, _copied(conn), follows
     meta, row, copied, follows = transaction(run, durable=False)
-    if head is None and (copied or max(present, default=0) > last):
+    if head is None and max(present, default=0) > last:
         return "personal_journal_missing"
     if not follows or head and (row is None or _digest(row["event"]) != head["digest"]):
         return "personal_database_restored"
-    return "personal_epoch_mismatch" if head and head["epoch"] != meta["epoch"] else None
+    if head and head["epoch"] != meta["epoch"]:
+        return "personal_epoch_mismatch"
+    if head and copied > last and _read("head") == head:  # Relue : une recopie a pu aboutir entre-temps.
+        logger.warning("Journal des retraits en retard sur la base : retraits %s à %s à recopier", last + 1, copied)
+        transaction(lambda conn, meta: _copy_again(conn, last, copied))
+    return None
 
 
 def gate(*, withdrawal=False):
@@ -231,9 +256,7 @@ def reopen(*, without_proof=False):
             if not without_proof or exc.reason != "personal_journal_erased":
                 raise
             head = None
-        have, copied = transaction(lambda conn, meta: (meta["withdrawals"], conn.execute(
-            "SELECT EXISTS(SELECT 1 FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NOT NULL) AS some",
-            (store._instance(),)).fetchone()["some"]), durable=False)
+        have, copied = transaction(lambda conn, meta: (meta["withdrawals"], _copied(conn)), durable=False)
         known = head["n"] if head else 0
         missing = []
         if not without_proof:
@@ -273,6 +296,8 @@ def reopen(*, without_proof=False):
                 conn.execute("INSERT INTO vault_personal.withdrawals(instance_id,n,event,journaled_at) VALUES(%s,%s,%s,clock_timestamp())",
                              (store._instance(), n, store._json(event)))
                 replayed += 1
+            if not without_proof:
+                _copy_again(conn, taken, have)
             conn.execute("UPDATE vault_personal.meta SET withdrawals=GREATEST(withdrawals,%s),epoch=%s WHERE instance_id=%s",
                          (taken, str(uuid.uuid4()), store._instance()))
             # Une invitation consommée pendant les minutes perdues redeviendrait utilisable.

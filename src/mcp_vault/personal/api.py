@@ -124,10 +124,12 @@ async def _device_route(scope, receive):
     who = hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
 
     if (method, route) == ("GET", "sync"):
-        query = v.exact(_query(scope), ("since",), ("epoch",))
+        query = v.exact(_query(scope), ("since",), ("epoch", "full"))
         if not re.fullmatch(r"[0-9]{1,18}", query["since"]):
             v.invalid("since : entier positif")
-        result = await run_blocking(store.sync, who, query.get("epoch"), int(query["since"]))
+        if query.get("full", "1") != "1":
+            v.invalid("full : 1, ou absent")
+        result = await run_blocking(store.sync, who, query.get("epoch"), int(query["since"]), "full" in query)
         if result.pop("stale"):
             await run_blocking(store.touch, who)
         return result
@@ -281,11 +283,13 @@ async def _maintenance():
     while True:
         try:
             await run_blocking(journal.gate)
+            # Les retraits d'abord : un entretien en échec ne doit ni les retenir, ni être retenté chaque minute.
+            await run_blocking(journal.flush)
             done = {}
             if time.monotonic() >= due:
-                done = await run_blocking(store.maintain)
                 due = time.monotonic() + MAINTAIN_SECONDS
-            await run_blocking(journal.flush)
+                done = await run_blocking(store.maintain)
+                await run_blocking(journal.flush)
             if any(done.values()):
                 logger.info("Coffres personnels : %(purged)d fiches purgées, %(closed)d comptes clos", done)
         except asyncio.CancelledError:

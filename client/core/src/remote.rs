@@ -55,7 +55,9 @@ impl Http {
             // Une redirection enverrait le jeton ailleurs.
             .max_redirects(0)
             .http_status_as_error(false)
+            .timeout_resolve(Some(Duration::from_secs(10)))
             .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_send_request(Some(Duration::from_secs(60)))
             // Par étape : 8 Mio de clés à envoyer ou 4 Mio de fiches à lire prennent des minutes sur une liaison lente.
             .timeout_send_body(Some(Duration::from_secs(300)))
             .timeout_recv_response(Some(Duration::from_secs(60)))

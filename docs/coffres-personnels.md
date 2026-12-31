@@ -117,10 +117,12 @@ Après restauration de la base, les coffres personnels restent fermés s'il manq
    - un poste ajouté depuis la sauvegarde n'est plus reconnu. Avant de l'oublier pour le relier, recopier les fiches
      qui ne sont que là : **l'oubli les efface** ;
    - les demandes de récupération ouvertes sont annulées et à refaire ;
-   - une fiche effacée depuis la sauvegarde ne revient pas, un changement de clé est refait par le premier poste
+   - si le journal a été rejoué (étape 2), une fiche effacée depuis la sauvegarde ne revient pas ; après
+     l'étape 3, elle peut revenir. Un changement de clé est refait par le premier poste
      synchronisé ;
    - une récupération téléchargée depuis la sauvegarde ne leur est plus signalée, et sa trace d'audit est perdue avec
-     le reste de la base. Seule une copie externe de l'audit la garde.
+     le reste de la base. Une copie externe de l'audit en garde la date et l'auteur, **pas le coffre visé** :
+     noter chaque récupération dans le registre de l'entreprise.
 
 Faire l'exercice depuis un environnement vide avant la mise en service, puis deux fois par an.
 

@@ -176,14 +176,15 @@ fn table(text: &str) -> Result<Imported> {
 }
 
 fn bitwarden(text: &str) -> Result<Imported> {
-    let root: Value = crate::json::parse(text.as_bytes()).ok_or_else(|| Error::invalid("JSON illisible, ou trop de contenu pour un seul import"))?;
+    let read = crate::json::parse(text.as_bytes()).map(crate::json::Secret);
+    let root = &read.as_ref().ok_or_else(|| Error::invalid("JSON illisible, ou trop de contenu pour un seul import"))?.0;
     if root["encrypted"] == true {
         return Err(Error::invalid("Export Bitwarden chiffré : refaire l'export au format JSON non chiffré"));
     }
     let entries = root["items"].as_array().ok_or_else(|| Error::invalid("JSON non reconnu : export Bitwarden attendu"))?;
     // Un export d'organisation range ses fiches dans des collections, une personne dans des dossiers.
     let folders: HashMap<&str, &str> =
-        list(&root, "folders").chain(list(&root, "collections")).filter_map(|f| Some((f["id"].as_str()?, f["name"].as_str()?))).collect();
+        list(root, "folders").chain(list(root, "collections")).filter_map(|f| Some((f["id"].as_str()?, f["name"].as_str()?))).collect();
     let mut out = Imported::default();
     for entry in entries {
         // Un nom écrit une fois peut être cité mille fois par fiche : pesé avant d'être recopié.
@@ -265,7 +266,8 @@ fn one_password(bytes: &[u8]) -> Result<Imported> {
     if data.len() as u64 > MAX_FILE {
         return Err(Error::invalid("Archive trop volumineuse (64 Mio au plus)"));
     }
-    let root: Value = crate::json::parse(data.as_bytes()).ok_or_else(bad)?;
+    let read = crate::json::parse(data.as_bytes()).map(crate::json::Secret);
+    let root = &read.as_ref().ok_or_else(bad)?.0;
     let mut out = Imported::default();
     let accounts = root["accounts"].as_array().ok_or_else(bad)?;
     // Plusieurs coffres deviennent des étiquettes ; un seul n'apprend rien.

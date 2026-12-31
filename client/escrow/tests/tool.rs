@@ -87,6 +87,12 @@ fn chaque_mauvaise_part_dit_pourquoi() {
         assert!(!output.status.success() && said(&output).contains(why), "{why} : {}", said(&output));
     }
     assert!(run(&["verifier", &card], &good[2..]).status.success());
+    // Seuil possible, mais pas celui des parts : redemander la part n'aboutirait jamais.
+    let mut other_count = json_of(&card);
+    other_count["threshold"] = json!(4);
+    let path = folder.at("carte-4.json");
+    std::fs::write(&path, other_count.to_string()).unwrap();
+    assert!(said(&run(&["verifier", &path], &good)).contains("fichier modifié ou abîmé"));
     // Un seuil faux dans la carte serait affiché à tous les salariés.
     let mut wrong = json_of(&card);
     for (threshold, shares) in [(2, 5), (6, 5), (0, 5)] {
@@ -138,8 +144,16 @@ fn recuperation_d_un_export() {
     #[cfg(unix)]
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&output).unwrap().permissions()) & 0o777, 0o600);
 
-    // Jamais par-dessus un fichier existant, ni avec les parts d'une autre clé.
-    assert!(!run(&["recuperer", &source, &card, &output], &all[..3]).status.success());
+    // Jamais par-dessus un fichier existant, ni avec les parts d'une autre clé. Refusé avant toute saisie.
+    let twice = run(&["recuperer", &source, &card, &output], &[]);
+    assert!(!twice.status.success() && said(&twice).contains("existe déjà"), "{}", said(&twice));
+    // Export abîmé en fin de liste : rien n'est demandé aux porteurs, rien n'est écrit en clair.
+    let mut broken = export.clone();
+    broken["versions"][4]["item_id"] = json!("x");
+    let (bad, partial) = (folder.at("abime.json"), folder.at("partiel.json"));
+    std::fs::write(&bad, broken.to_string()).unwrap();
+    let refused = run(&["recuperer", &bad, &card, &partial], &[]);
+    assert!(said(&refused).contains("Export incomplet") && !Path::new(&partial).exists(), "{}", said(&refused));
     let other = shares::split(&random().unwrap(), 3, 5).unwrap();
     let foreign: Vec<String> = other.iter().take(3).map(|p| p.to_string()).collect();
     assert!(!run(&["recuperer", &source, &card, &folder.at("rien.json")], &foreign).status.success());

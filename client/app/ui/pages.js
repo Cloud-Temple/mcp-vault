@@ -240,9 +240,9 @@ function importFile() {
       found.count ? [["Annuler"], ["Importer", async () => {
         const done = await attempt(() => invoke("import_run", { import: found.import }));
         if (!done) return;
-        toast(`${done.added} fiches importées`);
+        toast(`Fiches importées : ${done.added}`);
         // À lire avant d'effacer l'ancien coffre : rien d'autre ne dira lesquelles manquent.
-        if (done.refused.length) dialog(`${done.refused.length} fiches non importées`, "Gardez l'ancien coffre tant qu'elles n'ont pas été recopiées.", h("div.card", done.refused.map((text) => h("p.body.small.selectable", text))), [["J'ai compris", null, "main"]]);
+        if (done.refused.length) dialog(`Fiches non importées : ${done.refused.length}`, "Gardez l'ancien coffre tant que ces fiches n'ont pas été recopiées.", h("div.card", done.refused.map((text) => h("p.body.small.selectable", text))), [["J'ai compris", null, "main"]]);
         await (S.view === "settings" ? go("all") : refresh());
         invoke("sync").then(() => refresh()).catch(() => {});
       }, "main"]] : [["Fermer"]]);

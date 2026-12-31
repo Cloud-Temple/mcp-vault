@@ -513,14 +513,15 @@ def rekey(token_hash, expected_generation, key_record, wrapped):
         # Chaque fiche reçoit un nouveau numéro de changement : les autres postes la relisent.
         # Sauf une fiche purgée, qui n'a plus de clé : renumérotée, elle ferait relire tout le coffre aux postes
         # à jour le jour où son marqueur, déjà ancien, disparaît.
-        conn.execute("WITH o AS (SELECT item_id,row_number() OVER (ORDER BY change_seq) AS k FROM vault_personal.items "
-                     "WHERE instance_id=%s AND vault_id=%s AND state<>'purged') UPDATE vault_personal.items i SET change_seq=%s+o.k FROM o "
-                     "WHERE i.instance_id=%s AND i.vault_id=%s AND i.item_id=o.item_id",
-                     (*vault, person["seq"], *vault))
-        conn.execute("UPDATE vault_personal.principals SET key_record=%s,key_generation=%s,rekey_wanted=false,"
-                     "seq=seq+(SELECT count(*) FROM vault_personal.items WHERE instance_id=%s AND vault_id=%s AND state<>'purged') "
+        # Liste lue d'abord, puis rendue : jointe à elle-même, la table demande des statistiques à jour, qu'une base
+        # restaurée n'a pas encore. Mesuré à 20 000 fiches : plus de 5 s, le délai permis, au lieu d'une fraction.
+        order = [r["i"] for r in conn.execute("SELECT item_id::text AS i FROM vault_personal.items WHERE instance_id=%s AND vault_id=%s "
+                                              "AND state<>'purged' ORDER BY change_seq", vault).fetchall()]
+        conn.execute("UPDATE vault_personal.items i SET change_seq=%s+n.k FROM unnest(%s::uuid[]) WITH ORDINALITY AS n(item_id,k) "
+                     "WHERE i.instance_id=%s AND i.vault_id=%s AND i.item_id=n.item_id", (person["seq"], order, *vault))
+        conn.execute("UPDATE vault_personal.principals SET key_record=%s,key_generation=%s,rekey_wanted=false,seq=seq+%s "
                      "WHERE instance_id=%s AND principal_id=%s",
-                     (_json(key_record), key_record["generation"], *vault, _instance(), person["principal_id"]))
+                     (_json(key_record), key_record["generation"], len(order), _instance(), person["principal_id"]))
         event(conn, "rekeyed", "device_" + device["device_id"], org_id=person["org_id"],
               principal_id=person["principal_id"], generation=key_record["generation"])
         return _keys(_principal(conn, person["principal_id"]))
@@ -628,11 +629,15 @@ def write_item(token_hash, item_id, request):
     return for_device(token_hash, run)
 
 
-def sync(token_hash, epoch, since):
-    """Changements depuis `since`, dans l'ordre. `reset` : le poste doit tout recharger."""
+def sync(token_hash, epoch, since, full=False):
+    """Changements depuis `since`, dans l'ordre. `reset` : le poste doit tout recharger.
+
+    `full` : suite d'une lecture commencée au début. Les marqueurs oubliés ne la concernent pas ; sans cela, une
+    première page plus ancienne que l'un d'eux la renverrait au début, sans fin.
+    """
     def run(conn, meta, device, person):
         vault = (_instance(), person["vault_id"])
-        reset = bool(since) and (epoch != meta["epoch"] or since < person["collected_seq"] or since > person["seq"])
+        reset = bool(since) and (epoch != meta["epoch"] or (since < person["collected_seq"] and not full) or since > person["seq"])
         start = 0 if reset else since
         heads = conn.execute(
             "SELECT i.item_id::text,i.epoch::text,i.revision,i.change_seq,i.state,i.trashed_at::text,i.purged_at::text,"

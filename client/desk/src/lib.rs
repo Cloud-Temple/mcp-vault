@@ -18,6 +18,7 @@ use mcp_vault_core::enroll::{Account, Enrollment, Invitation};
 use mcp_vault_core::error::{Error, Result};
 use mcp_vault_core::generator::{self, Recipe};
 use mcp_vault_core::import;
+pub use mcp_vault_core::json::wipe;
 use mcp_vault_core::model::Item;
 use mcp_vault_core::remote::{Http, Remote, normalize_server};
 use mcp_vault_core::service::Service;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub use platform::{Clipboard, Keychain, SystemClipboard, SystemKeychain};
 
@@ -133,7 +134,7 @@ fn value(item: impl Serialize) -> Value {
     serde_json::to_value(item).expect("types internes toujours représentables en JSON")
 }
 
-/// Fiche pour l'affichage : les valeurs masquées sont remplacées par leur seule présence.
+/// Empreinte de ce qu'on y écrit, sans le garder.
 struct Digesting(Sha256);
 
 impl std::io::Write for Digesting {
@@ -146,16 +147,7 @@ impl std::io::Write for Digesting {
     }
 }
 
-/// Efface les textes d'une demande une fois traitée : mot de passe maître, clé de compte, fiche, fichier.
-pub fn wipe(value: &mut Value) {
-    match value {
-        Value::String(text) => text.zeroize(),
-        Value::Array(list) => list.iter_mut().for_each(wipe),
-        Value::Object(map) => map.values_mut().for_each(wipe),
-        _ => {}
-    }
-}
-
+/// Fiche pour l'affichage : les valeurs masquées sont remplacées par leur seule présence.
 fn masked(item: &Item) -> Value {
     let fields: Vec<Value> = item
         .fields
@@ -524,6 +516,8 @@ impl Desk {
     }
 
     fn state(&self) -> Result<Value> {
+        // Au réveil, la fenêtre redemande l'état avant que la surveillance ne soit repassée.
+        self.tick();
         let mut out = self.stage()?;
         // Sur tout écran, accueil compris : la copie survit au verrouillage et à l'oubli du poste.
         let mut held = hold(&self.held);
@@ -585,7 +579,8 @@ impl Desk {
         }
         *slot = None;
         // Retiré quand la personne dit l'avoir notée : une veille ou un arrêt peut sauter l'écran qui la montre.
-        vault.remind("account_key")?;
+        // Sans effet sur la suite s'il ne s'enregistre pas : le coffre existe, il doit rester atteignable.
+        let _ = vault.remind("account_key");
         self.keep(session, vault, opened)?;
         Ok(json!({ "account_key": key.as_str() }))
     }

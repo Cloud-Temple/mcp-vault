@@ -581,6 +581,61 @@ fn rien_ne_part_avant_le_changement_de_cle() {
     assert_eq!(a.restart().passwords(), ["trois", "trois"]);
 }
 
+/// Serveur hostile : il retire le poste, mais ne dit pas qu'il faut changer la clé. Ou la réponse se perd.
+#[test]
+fn retrait_d_un_poste_change_la_cle_sans_que_le_serveur_le_demande() {
+    for lost in [false, true] {
+        let a = first(&world());
+        a.add(login("Banque", "un")).unwrap();
+        a.clean();
+        let b = other(&a);
+        if lost {
+            a.line.lose("DELETE", "devices", 1);
+        }
+        assert_eq!(a.revoke_device(b.account.device_id).is_err(), lost);
+        let a = a.restart();
+        a.line.on(silent);
+        a.add(login("Nouvelle", "deux")).unwrap();
+        a.clean();
+        assert_eq!(sql("SELECT DISTINCT generation FROM vault_personal.versions"), json!([["2"]]), "réponse perdue : {lost}");
+        a.clean();
+        assert_eq!(a.key_generation().unwrap(), 2, "une seule fois");
+    }
+}
+
+/// Restauration d'avant la création du coffre : ce poste rend ses clés, puis les change de lui-même.
+#[test]
+fn cles_rendues_apres_une_restauration_changees_sans_qu_on_le_demande() {
+    let (line, world) = (Line::default(), world());
+    let mut enrollment = Enrollment::new(world.invitation.clone(), "poste 1").unwrap();
+    enrollment.send(&*wire(&line)).unwrap();
+    banc("snapshot", json!({}));
+    let done = enrollment.create(MASTER, cheap()).unwrap();
+    let a = install(line, enrollment.token(), done);
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    assert_eq!(a.key_generation().unwrap(), 1, "témoin : un coffre neuf garde sa clé");
+    banc("restore", json!({}));
+    sql("UPDATE vault_personal.principals SET rekey_wanted=false");
+    a.line.on(silent);
+    a.sync().unwrap();
+    a.clean();
+    assert_eq!(a.key_generation().unwrap(), 2);
+    // Ce que le serveur a perdu est proposé, et repart sous la nouvelle clé.
+    a.accept_proposal(a.proposals().unwrap()[0].id).unwrap();
+    a.clean();
+    assert_eq!((a.passwords(), sql("SELECT DISTINCT generation FROM vault_personal.versions")), (vec!["un".to_owned()], json!([["2"]])));
+}
+
+fn silent(_: &str, _: &str, answer: Result<Answer>) -> Result<Answer> {
+    answer.map(|mut answer| {
+        if answer.body["rekey_wanted"] == true {
+            answer.body["rekey_wanted"] = json!(false);
+        }
+        answer
+    })
+}
+
 /// « Remettre » ne garde l'actuelle que si l'historique sait garder ce qui change : les mots de passe.
 #[test]
 fn proposition_remise_sans_effacer_une_note_ni_une_cle() {
@@ -685,6 +740,46 @@ fn mot_de_passe_change_sans_reponse_du_serveur() {
         a.change_password("nouveau maître", "encore un autre", cheap()).unwrap();
         assert!(!a.status().unwrap().password_changed_elsewhere);
     }
+}
+
+/// Application fermée pendant l'attente : le serveur a déjà le nouveau mot de passe, ce poste doit le connaître aussi.
+#[test]
+fn application_fermee_pendant_le_changement_de_mot_de_passe() {
+    let mut a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let (path, copy) = (a.path.clone(), a.path.with_extension("fermee.db"));
+    let kept = copy.clone();
+    a.line.on(move |method, path_of, answer| {
+        if method == "PUT" && path_of.contains("keys") {
+            // L'état du poste à cet instant : c'est tout ce qui resterait.
+            rusqlite::Connection::open(&path).unwrap().execute("VACUUM INTO ?1", [kept.to_str().unwrap()]).unwrap();
+        }
+        answer
+    });
+    a.change_password(MASTER, "nouveau maître", cheap()).unwrap();
+    a.line.off();
+    a.path = copy;
+    let a = a.restart_with("nouveau maître");
+    a.clean();
+    assert_eq!(a.passwords(), ["un"]);
+    a.change_password("nouveau maître", "encore un autre", cheap()).unwrap();
+}
+
+/// Refus certain : l'ancien mot de passe reste le seul bon.
+#[test]
+fn changement_de_mot_de_passe_refuse() {
+    let a = first(&world());
+    a.line.on(|method, path, answer| {
+        if method == "PUT" && path.contains("keys") {
+            return Ok(Answer { status: 409, body: json!({"status": "error", "error_type": "keys_changed", "message": "non"}) });
+        }
+        answer
+    });
+    assert_eq!(a.change_password(MASTER, "nouveau maître", cheap()).unwrap_err().code(), "keys_changed");
+    a.lock();
+    assert_eq!(a.unlock("nouveau maître").unwrap_err().code(), "wrong_password");
+    a.unlock(MASTER).unwrap();
 }
 
 /// Une enveloppe falsifiée n'est pas une faute de frappe : la personne chercherait son erreur pour rien.
@@ -2747,4 +2842,44 @@ fn recuperation_par_les_porteurs_puis_nouvelle_cle() {
     a.clean();
     let later = banc("recovery", json!({"principal_id": world.principal}))["export"].take();
     assert!(read(&later).is_err());
+}
+
+/// Marqueur oublié plus récent que les premières pages : le poste neuf dit qu'il poursuit une relecture, sans quoi
+/// le serveur le renverrait au début à chaque page, et ce coffre ne s'ouvrirait plus nulle part ailleurs.
+#[test]
+fn relecture_complete_au_dela_d_une_page_apres_l_oubli_d_un_marqueur() {
+    let a = first(&world());
+    let (added, _) = a.add_all((0..230).map(|n| login(&format!("Site {n}"), "secret")).collect()).unwrap();
+    assert_eq!(added, 230);
+    a.clean();
+    sql("UPDATE vault_personal.principals SET collected_seq=seq");
+    let b = other(&a);
+    b.clean();
+    assert_eq!(b.passwords().len(), 230);
+    // Et le poste d'origine, après une restauration : la nouvelle époque lui fait aussi tout relire.
+    banc("snapshot", json!({}));
+    banc("restore", json!({}));
+    a.clean();
+    assert_eq!(a.passwords().len(), 230);
+}
+
+/// Chaque fiche ajoutée ne lit que sa place dans la file : sinon un gros import tient le coffre des minutes, et la
+/// surveillance prend cette attente pour une veille.
+#[test]
+fn file_d_envoi_lue_par_index() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    let db = rusqlite::Connection::open(&a.path).unwrap();
+    let plan: String = db.query_row("EXPLAIN QUERY PLAN SELECT id FROM outbox WHERE item_id='x' ORDER BY id", [], |r| r.get(3)).unwrap();
+    assert!(plan.contains("outbox_item"), "{plan}");
+    let took = |count: usize| {
+        let post = first(&world());
+        let begun = std::time::Instant::now();
+        post.add_all((0..count).map(|n| login(&format!("Site {n}"), "secret")).collect()).unwrap();
+        begun.elapsed().as_secs_f64()
+    };
+    let (small, large) = (took(500), took(4000));
+    println!("import : 500 fiches en {small:.2} s, 4 000 en {large:.2} s");
+    // Huit fois plus de fiches : huit fois plus long, pas soixante-quatre.
+    assert!(large < 24.0 * small, "{small} s puis {large} s");
 }

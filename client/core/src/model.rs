@@ -75,7 +75,6 @@ impl Item {
         self.fields.iter().find(|f| f.name == name && !f.value.is_empty()).map(|f| f.value.as_str())
     }
 
-    /// Prépare l'enregistrement : garde les mots de passe remplacés par rapport à `before`.
     /// Les deux fiches ne diffèrent que par ce que l'historique sait garder.
     pub fn same_but_passwords(&self, other: &Self) -> bool {
         let rest = |item: &Self| {
@@ -87,6 +86,7 @@ impl Item {
         rest(self) == rest(other)
     }
 
+    /// Prépare l'enregistrement : garde les mots de passe remplacés par rapport à `before`.
     pub fn succeed(&mut self, before: Option<&Item>, now: &str) {
         self.updated_at = now.into();
         if let Some(before) = before {

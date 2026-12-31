@@ -19,7 +19,7 @@ const SECRET = 'S3cret-De-Service';
 class Node {
     constructor(tag = '') {
         Object.assign(this, { tagName: tag.toUpperCase(), children: [], attributes: {}, listeners: {}, className: '', dataset: {}, scrollTop: 0, clientHeight: 0 });
-        this.style = {};
+        Object.assign(this, { style: {}, value: '' });
         this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
     }
     append(...nodes) { for (const n of nodes) { if (n instanceof Node) n.parent = this; this.children.push(n); } }
@@ -148,6 +148,13 @@ const click = async (text) => {
         assert(root.textContent.includes('https://v.test'), 'adresse du serveur absente avant le choix du mot de passe');
         await click('Retour');
         assert(root.textContent.includes('Bienvenue'), 'impossible de revenir au lien');
+        // Le poste est déjà inscrit sous ce nom : en laisser saisir un autre ferait croire qu'il est pris.
+        const named = root.querySelectorAll('input').find((i) => i.attributes['aria-label'] === 'Nom de ce poste');
+        const typed = root.querySelector('textarea');
+        assert.equal(named.disabled, true, 'nom encore modifiable alors qu\'il ne servirait plus');
+        typed.value = 'mcpvault://autre';
+        typed.listeners.change({});
+        assert.equal(named.disabled, false, 'un autre lien doit permettre un autre nom');
         await submit();          // lien d'invitation
         await submit();          // mot de passe maître
         assert($('#app').textContent.includes(KEY), 'la clé de compte aurait dû être montrée');

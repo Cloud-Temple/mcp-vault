@@ -4,6 +4,26 @@
 //! près de 700 une fois lu. La place est donc estimée AVANT de construire quoi que ce soit.
 
 use serde_json::Value;
+use zeroize::Zeroize;
+
+/// Efface les textes d'un JSON : les libérer ne suffit pas, leur contenu resterait dans la mémoire du programme.
+pub fn wipe(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(list) => list.iter_mut().for_each(wipe),
+        Value::Object(map) => map.values_mut().for_each(wipe),
+        _ => {}
+    }
+}
+
+/// JSON plein de secrets, effacé par quelque chemin qu'on le quitte.
+pub struct Secret(pub Value);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
 
 /// Un coffre plein, ou un import de 20 000 fiches ordinaires, en demande moins de la moitié.
 const BUDGET: usize = 512 * 1024 * 1024;

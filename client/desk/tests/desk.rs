@@ -315,6 +315,10 @@ fn veille_pendant_l_ouverture() {
     post.ok("unlock", json!({ "master": MASTER }));
     post.desk.tick_at(Instant::now(), SystemTime::now());
     assert_eq!(post.stage(), "locked");
+    // La fenêtre, au réveil, demande l'état avant que la surveillance ne soit repassée.
+    post.ok("unlock", json!({ "master": MASTER }));
+    post.desk.tick_at(Instant::now(), wall - minutes(6));
+    assert_eq!(post.stage(), "locked", "secret encore à l'écran au réveil");
     // Surveillance pendant.
     std::thread::scope(|scope| {
         let opening = scope.spawn(|| post.desk.invoke("unlock", &json!({ "master": MASTER })));
@@ -681,7 +685,27 @@ fn fermeture_retenue_si_la_copie_ne_s_efface_pas() {
     refusals(0);
 }
 
-/// Veille pendant la création : la clé n'a pas été montrée. L'avis le rappelle à l'ouverture, une fois.
+/// Veille pendant la création : la clé n'est jamais montrée. Le coffre existe pourtant, verrouillé, et le rappelle.
+#[test]
+fn veille_pendant_la_creation_du_coffre() {
+    let folder = std::env::temp_dir().join(format!("mcpv-bureau-{}", uuid::Uuid::new_v4()));
+    let (keychain, board): (Arc<Memory>, Arc<Board>) = Default::default();
+    let desk = open_desk(&folder, &keychain, &board).with_kdf(|| KdfParameters::with_cost(262_144, 6, 1));
+    let post = Post { desk, board, keychain, folder };
+    post.ok("enroll", json!({"link": invitation(), "server": "", "device_name": "p"}));
+    std::thread::scope(|scope| {
+        let creating = scope.spawn(|| post.desk.invoke("enroll_create", &json!({ "master": MASTER })));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!creating.is_finished(), "dérivation trop rapide : l'essai ne prouve rien");
+        post.desk.tick_at(Instant::now(), SystemTime::now() + Duration::from_secs(720));
+        assert_eq!(creating.join().unwrap().unwrap_err()["code"], "locked", "la clé ne doit pas arriver sur un poste en veille");
+    });
+    assert_eq!(post.stage(), "locked");
+    post.ok("unlock", json!({ "master": MASTER }));
+    assert_eq!(post.ok("state", json!({}))["status"]["notices"][0]["kind"], "account_key");
+}
+
+/// L'avis reste tant que la personne n'a pas dit avoir noté sa clé.
 #[test]
 fn cle_de_compte_rappelee_tant_qu_elle_n_est_pas_notee() {
     let post = enrolled();
@@ -696,9 +720,9 @@ fn cle_de_compte_rappelee_tant_qu_elle_n_est_pas_notee() {
     assert_eq!(kinds(), [""; 0]);
 }
 
-/// Une demande traitée ne laisse pas le mot de passe maître dans la mémoire du programme.
+/// L'effacement seul : son appel, dans la fenêtre Tauri, n'est joué par aucun essai.
 #[test]
-fn demande_effacee_une_fois_traitee() {
+fn effacement_de_tous_les_textes_d_une_demande() {
     let mut args = json!({"master": MASTER, "item": {"fields": [{"value": SECRET}]}, "count": 3});
     mcp_vault_desk::wipe(&mut args);
     assert_eq!(args, json!({"master": "", "item": {"fields": [{"value": ""}]}, "count": 3}));
@@ -1108,9 +1132,11 @@ fn retrait_d_un_poste_change_la_cle_aussitot() {
     let generation = || banc("sql", json!({"query": "SELECT max(key_generation) FROM vault_personal.principals"}))["rows"][0][0].clone();
     let before = generation();
     assert_eq!(post.ok("device_revoke", json!({ "id": lost })), json!({"confirmed": true, "rekeyed": true}));
-    // Rejouée après une réponse perdue, la demande ne change plus la clé et ne le prétend pas.
-    assert_eq!(post.ok("device_revoke", json!({ "id": lost })), json!({"confirmed": true, "rekeyed": false}));
-    assert_ne!(generation(), before);
+    let after = generation();
+    assert_ne!(after, before);
+    // Rejouée après une réponse perdue, la demande change la clé une fois de plus : sans danger, et dit tel quel.
+    assert_eq!(post.ok("device_revoke", json!({ "id": lost })), json!({"confirmed": true, "rekeyed": true}));
+    assert_ne!(generation(), after);
     assert_eq!(other.ok("sync", json!({}))["problem"]["code"], "revoked");
     // Son travail reste lisible chez lui, et l'autre poste continue avec la nouvelle clé.
     assert_eq!(other.ok("reveal", json!({"id": id, "name": "password"})), SECRET);

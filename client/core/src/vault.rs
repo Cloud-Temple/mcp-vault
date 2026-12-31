@@ -254,6 +254,7 @@ CREATE TABLE IF NOT EXISTS items(item_id TEXT PRIMARY KEY, body TEXT NOT NULL) S
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, mutation_id TEXT NOT NULL,
   draft TEXT NOT NULL, trashed INTEGER NOT NULL, base TEXT, resolves TEXT NOT NULL DEFAULT '[]', request TEXT,
   accepted INTEGER NOT NULL DEFAULT 0, done TEXT, error TEXT) STRICT;
+CREATE INDEX IF NOT EXISTS outbox_item ON outbox(item_id);
 CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, mutation_id TEXT NOT NULL UNIQUE,
   draft TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL) STRICT;
 ";
@@ -293,6 +294,12 @@ fn discard(path: &Path) {
             _ => {}
         }
     }
+}
+
+/// Ce poste sait par lui-même que la clé du coffre doit changer, quoi que dise le serveur.
+fn require_rekey(db: &Connection) -> Result<()> {
+    put(db, "rekey_own", &true)?;
+    put(db, "rekey_wanted", &true)
 }
 
 /// Le droit d'écrire est pris dès le début : une transaction qui lit d'abord échouerait aussitôt, sans attendre
@@ -363,11 +370,14 @@ fn row(db: &Connection, id: Uuid) -> Result<Option<Row>> {
 }
 
 fn outbox(db: &Connection, item: Option<Uuid>) -> Result<Vec<Pending>> {
-    let mut query = db.prepare_cached(
-        "SELECT id,item_id,mutation_id,draft,trashed,base,resolves,request,accepted,done,error FROM outbox \
-         WHERE ?1 IS NULL OR item_id=?1 ORDER BY id",
-    )?;
-    let mut found = query.query([item.map(|i| i.to_string())])?;
+    const ALL: &str = "SELECT id,item_id,mutation_id,draft,trashed,base,resolves,request,accepted,done,error FROM outbox";
+    // Deux requêtes : réunies par un « ou », elles liraient toute la file à chaque fiche, et un gros import
+    // tiendrait le coffre des minutes.
+    let mut query = db.prepare_cached(&match item {
+        Some(_) => format!("{ALL} WHERE item_id=?1 ORDER BY id"),
+        None => format!("{ALL} ORDER BY id"),
+    })?;
+    let mut found = query.query(rusqlite::params_from_iter(item.map(|i| i.to_string())))?;
     let mut out = Vec::new();
     while let Some(r) = found.next()? {
         out.push(Pending {
@@ -873,6 +883,9 @@ impl Vault {
                 && check(&whole).is_ok()
         });
         let id = if target.is_some() { of } else { Uuid::new_v4() };
+        if target.is_none() {
+            inner.room_for(1)?;
+        }
         let tx = begin(&inner.db)?;
         inner.write(id, item, false, target.as_ref())?;
         tx.execute("DELETE FROM proposals WHERE id=?1", [proposal])?;
@@ -988,6 +1001,8 @@ impl Vault {
                 return Err(Error::Alert("synchronisation trop longue : interrompue".into()));
             }
             let route = match epoch {
+                // Suite d'une relecture complète : dite, sinon le serveur la prendrait pour un poste en retard.
+                Some(epoch) if full && since > 0 => format!("sync?since={since}&epoch={epoch}&full=1"),
                 Some(epoch) => format!("sync?since={since}&epoch={epoch}"),
                 None => format!("sync?since={since}"),
             };
@@ -1043,7 +1058,13 @@ impl Vault {
             if known_epoch == cursor.0 {
                 return Err(Error::Alert("le serveur ne connaît plus ce coffre, sans annoncer de restauration".into()));
             }
-            put(db, "keys", &Keys { bundle_version: 0, ..known_keys })?;
+            let tx = begin(db)?;
+            put(&tx, "keys", &Keys { bundle_version: 0, ..known_keys })?;
+            if restored {
+                // Clé rendue après une restauration : un poste retiré pendant les minutes perdues l'a peut-être connue.
+                require_rekey(&tx)?;
+            }
+            tx.commit()?;
             return Ok(false);
         };
         if !restored && keys.key_generation < known_keys.key_generation {
@@ -1459,26 +1480,36 @@ impl Vault {
             .map_err(not_opened)?;
         let bundle = identity.seal(&unlock_key(new, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, keys.bundle.rank + 1)?;
         let body = json!({"expected_version": keys.bundle_version, "bundle": bundle}).to_string();
+        // Retenu AVANT l'envoi : une application fermée pendant l'attente laisserait ici l'ancien mot de passe, quand
+        // le serveur a déjà le nouveau. Seul un refus certain rend l'ancien.
+        let unsent = {
+            let inner = self.lock_inner();
+            let unsent = get::<bool>(&inner.db, "bundle_to_restore")?.unwrap_or(false);
+            let tx = begin(&inner.db)?;
+            put(&tx, "keys", &Keys { bundle: bundle.clone(), ..keys.clone() })?;
+            put(&tx, "bundle_to_restore", &true)?;
+            tx.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
+            tx.commit()?;
+            unsent
+        };
         let mut answer = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
         if matches!(answer, Err(Error::Offline(_))) {
             answer = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
         }
         let inner = self.lock_inner();
-        match answer {
-            Ok(answer) => Self::keep_bundle(&inner, &answer, bundle)?,
+        match answer.and_then(|answer| Self::keep_bundle(&inner, &answer, bundle)) {
+            Ok(()) => put(&inner.db, "bundle_to_restore", &false),
             // Le serveur l'a peut-être reçu. Annoncer un échec ferait oublier à la personne un mot de passe
             // devenu le bon : le changement vaut ici, et repart à la prochaine synchronisation.
-            Err(Error::Offline(_)) => {
+            Err(Error::Offline(_)) => Ok(()),
+            Err(other) => {
                 let tx = begin(&inner.db)?;
-                put(&tx, "keys", &Keys { bundle, ..keys })?;
-                put(&tx, "bundle_to_restore", &true)?;
-                tx.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
-                return Ok(tx.commit()?);
+                put(&tx, "keys", &keys)?;
+                put(&tx, "bundle_to_restore", &unsent)?;
+                tx.commit()?;
+                Err(other)
             }
-            Err(other) => return Err(other),
         }
-        inner.db.execute("DELETE FROM kv WHERE name IN ('previous_keys','bundle_to_restore')", [])?;
-        Ok(())
     }
 
     pub fn devices(&self) -> Result<Value> {
@@ -1508,7 +1539,16 @@ impl Vault {
 
     /// Rend vrai si le retrait est aussi recopié hors de la base du serveur.
     pub fn revoke_device(&self, device: Uuid) -> Result<bool> {
-        self.lock_inner().opened()?;
+        // Aucune synchronisation entre-temps : elle changerait la clé avant le retrait, et ce poste aurait la nouvelle.
+        let _single = self.syncing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            // Retenu ici, et avant l'envoi : ni une réponse perdue ni un serveur qui se tait ne l'évitent.
+            let inner = self.lock_inner();
+            inner.opened()?;
+            let tx = begin(&inner.db)?;
+            require_rekey(&tx)?;
+            tx.commit()?;
+        }
         let answer = call(&*self.remote, "DELETE", &format!("devices/{device}"), Some(&self.secrets()?.token), None)?;
         Ok(answer["confirmed"] == true)
     }

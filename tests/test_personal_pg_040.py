@@ -4,6 +4,7 @@ Lancer : tests/bench/personal_pg.sh <image de test>
 """
 import asyncio
 import hashlib
+import time
 import uuid
 
 import pytest
@@ -470,6 +471,48 @@ async def test_journal_troue_ne_rouvre_pas(banc, person, device):
     assert (await again.enroll(store.invite(ALICE, person)["code"])).status == 200
 
 
+@pytest.mark.parametrize("operator", (True, False))
+async def test_openbao_restaure_en_retard_ne_laisse_pas_de_trou(banc, device, operator):
+    """Sauvegardé chaque minute, OpenBao peut revenir sans le dernier retrait, que la base a encore."""
+    first, stolen, last = [await second(banc, device) for _ in range(3)]
+    await device("DELETE", API + "devices/" + first.device_id)
+    old = snapshot(banc.db)
+    head = journal._read("head")
+    assert (await device("DELETE", API + "devices/" + stolen.device_id)).json["confirmed"]
+    banc.bao.secrets.kv.v2.delete_metadata_and_all_versions(path="personal/withdrawals/2", mount_point=banc.db)
+    journal._write("head", head)
+    journal.reset_for_tests()
+    if operator:
+        journal.reopen()
+    # Sans intervention, le service reste ouvert : la base n'a rien perdu.
+    assert (await device("GET", API + "sync?since=0")).status == 200
+    assert (await device("DELETE", API + "devices/" + last.device_id)).json["confirmed"]
+    count = 4 if operator else 3
+    assert journal._numbers() == set(range(1, count + 1)) and journal._read("head")["n"] == count
+    # La base revient à son tour en arrière : chaque retrait est encore prouvé.
+    old()
+    assert journal.reopen()["replayed"] == count - 1
+    assert [(await p("GET", API + "sync?since=0")).status for p in (device, first, stolen, last)] == [200, 401, 401, 401]
+
+
+async def test_controle_pendant_la_toute_premiere_recopie(banc, device, monkeypatch):
+    """Tête lue juste avant d'être écrite : le journal n'est pas perdu pour autant."""
+    other, real, calls = await second(banc, device), journal._read, []
+    monkeypatch.setattr(journal, "flush", lambda: False)
+    await device("DELETE", API + "devices/" + other.device_id)
+
+    def late(name):
+        value = real(name)
+        if name == "head" and not calls:
+            calls.append(value)
+            monkeypatch.setattr(journal, "_read", real)
+            assert journal._flush() == 1
+        return value
+    monkeypatch.setattr(journal, "_read", late)
+    assert journal._problem() is None
+    assert calls == [None], "la course n'a pas eu lieu"
+
+
 async def test_journal_disparu_ferme_le_service(banc, device):
     other = await second(banc, device)
     await device("DELETE", API + "devices/" + other.device_id)
@@ -537,6 +580,23 @@ async def test_openbao_en_panne_retrait_immediat_mais_non_confirme(banc, device,
     assert [(await p("GET", API + "sync?since=0")).status for p in (other, third)] == [401, 401]
     assert journal.flush() is True
     assert sql(banc, "SELECT count(*) FROM vault_personal.withdrawals WHERE journaled_at IS NULL") == [(0,)]
+
+
+async def test_openbao_en_panne_un_administrateur_coupe_un_depart(banc, administration, person, device, monkeypatch):
+    from mcp_vault.openbao import manager
+    alice, other = administration("adm-a"), await second(banc, device)
+    monkeypatch.setattr(manager, "_client", None)
+    journal._checked["at"] -= 10 * journal.CHECK_SECONDS
+    gone = await alice("DELETE", f"{ADMIN}people/{person}/devices/{other.device_id}")
+    assert (gone.status, gone.json["confirmed"]) == (200, False), gone.json
+    away = await alice("POST", f"{ADMIN}people/{person}/suspend")
+    assert (away.status, away.json["confirmed"]) == (200, False), away.json
+    # Rendre un accès attend, lui, que le journal soit lisible.
+    assert (await alice("POST", f"{ADMIN}people/{person}/resume")).status == 503
+    assert sql(banc, "SELECT status FROM vault_personal.principals") == [("suspended",)]
+    monkeypatch.setattr(manager, "_client", banc.bao)
+    journal.reset_for_tests()
+    assert [(await p("GET", API + "sync?since=0")).status for p in (device, other)] == [401, 401]
 
 
 # ── Droits et isolement ──────────────────────────────────────────────────────
@@ -978,6 +1038,8 @@ async def test_rien_ne_sert_pendant_une_intervention(banc, administration, perso
     export = lambda: administration("adm-a")("POST", f"{ADMIN}recoveries/{request}/export")   # noqa: E731
     for answer in (await export(), await device("GET", API + "sync?since=0")):
         assert (answer.status, answer.json["error_type"]) == (503, "service_closed")
+    monkeypatch.setenv("METADATA_OPERATOR_MODE", "install")  # Le seul mode où la commande est permise.
+    get_settings.cache_clear()
     assert journal.reopen()["status"] == "ok"
     monkeypatch.setenv("METADATA_OPERATOR_MODE", "disabled")
     get_settings.cache_clear()
@@ -1114,6 +1176,58 @@ async def test_marqueur_ancien_puis_changement_de_cle(banc, person, device):
     assert (after["reset"], [i["item_id"] for i in after["items"]]) == (False, [kept])
 
 
+async def test_relecture_complete_en_plusieurs_pages_apres_l_oubli_d_un_marqueur(banc, device, monkeypatch):
+    """Marqueur oublié plus récent que les fiches des premières pages : un poste neuf doit tout de même aboutir."""
+    monkeypatch.setattr(store, "SYNC_PAGE", 7)
+    items = [str(uuid.uuid4()) for _ in range(30)]
+    for item in items:
+        await device.put(item, write())
+    base = revision((await device.put(str(uuid.uuid4()), write())).json)
+    gone = sql(banc, "SELECT item_id::text FROM vault_personal.items ORDER BY change_seq DESC LIMIT 1")[0][0]
+    await device.put(gone, write(base, state="trash"))
+    sql(banc, "UPDATE vault_personal.items SET trashed_at=clock_timestamp()-interval '31 days' WHERE state='trash'")
+    store.maintain()
+    sql(banc, "UPDATE vault_personal.items SET purged_at=clock_timestamp()-interval '181 days' WHERE state='purged'")
+    store.maintain()
+    assert sql(banc, "SELECT count(*),bool_and(change_seq<collected_seq) FROM vault_personal.items,vault_personal.principals") == [(30, True)]
+    seen, cursor, epoch = [], 0, None
+    for _ in range(5):
+        page = (await device("GET", API + f"sync?since={cursor}" + (f"&epoch={epoch}&full=1" if epoch else ""))).json
+        assert not page["reset"], "relecture renvoyée au début"
+        seen += [i["item_id"] for i in page["items"]]
+        cursor, epoch = page["cursor"], page["epoch"]
+    assert seen == items and page["more"] is False
+    # Un poste en retard, lui, doit tout relire ; et une relecture commencée avant une restauration aussi.
+    assert (await device.sync(7, epoch))["reset"] is True
+    assert (await device("GET", API + f"sync?since=7&epoch={uuid.uuid4()}&full=1")).json["reset"] is True
+    assert (await device("GET", API + f"sync?since=7&epoch={epoch}&full=0")).status == 400
+
+
+async def test_changement_de_cle_d_un_coffre_plein(banc, person, device):
+    """60 000 versions, le maximum, sur une base sans statistiques, comme après une restauration : tant que ce
+    changement échoue, plus aucun poste n'envoie rien."""
+    first = str(uuid.uuid4())
+    await device.put(first, write())
+    sql(banc, "INSERT INTO vault_personal.items(instance_id,vault_id,item_id,epoch,revision,change_seq,state,current_version) "
+              "SELECT i.instance_id,i.vault_id,gen_random_uuid(),i.epoch,1,i.change_seq+n,'live',gen_random_uuid() "
+              "FROM vault_personal.items i,generate_series(1,19999) n")
+    sql(banc, "INSERT INTO vault_personal.versions(instance_id,vault_id,item_id,mutation_id,state,generation,wrapped_key,content,device_id) "
+              "SELECT i.instance_id,i.vault_id,i.item_id,CASE WHEN n=1 THEN i.current_version ELSE gen_random_uuid() END,'live',1,%s,repeat('A',1100),d.device_id "
+              "FROM vault_personal.items i,vault_personal.devices d,generate_series(1,3) n WHERE i.item_id<>%s", (b64(60), first))
+    sql(banc, "UPDATE vault_personal.principals SET seq=(SELECT max(change_seq) FROM vault_personal.items)")
+    known = [r[0] for r in sql(banc, "SELECT mutation_id::text FROM vault_personal.versions")]
+    assert len(known) == 59_998
+    order = [r[0] for r in sql(banc, "SELECT item_id FROM vault_personal.items ORDER BY change_seq")]
+    begun = time.monotonic()
+    answer = await device("POST", API + "rekey", {"expected_generation": 1, "key_record": record(2), "wrapped": {m: b64(60) for m in known}})
+    took = time.monotonic() - begun
+    assert answer.status == 200, answer.json
+    print(f"changement de clé d'un coffre plein : {took:.1f} s")
+    assert sql(banc, "SELECT DISTINCT generation FROM vault_personal.versions") == [(2,)]
+    assert [r[0] for r in sql(banc, "SELECT item_id FROM vault_personal.items ORDER BY change_seq")] == order
+    assert sql(banc, "SELECT min(change_seq)-count(*),max(change_seq)-max(seq) FROM vault_personal.items,vault_personal.principals") == [(1, 0)]
+
+
 async def test_retrait_en_attente_repris_chaque_minute_et_a_l_arret(banc, person, device, monkeypatch):
     import asyncio
     from mcp_vault.openbao import manager
@@ -1137,3 +1251,17 @@ async def test_retrait_en_attente_repris_chaque_minute_et_a_l_arret(banc, person
         await api.stop()
         assert sql(banc, pending) == [(0,)]
     assert len(maintained) == 2, "l'entretien complet reste horaire"
+
+    # Un entretien en échec ne retient pas les retraits, et n'est pas retenté chaque minute.
+    def broken():
+        maintained.append(1)
+        raise RuntimeError("entretien")
+    monkeypatch.setattr(store, "maintain", broken)
+    post = await second(banc, device)
+    monkeypatch.setattr(manager, "_client", None)
+    assert (await device("DELETE", API + "devices/" + post.device_id)).json["confirmed"] is False
+    monkeypatch.setattr(manager, "_client", banc.bao)
+    api.start()
+    await asyncio.sleep(1)
+    assert (sql(banc, pending), len(maintained)) == ([(0,)], 3)
+    await api.stop()

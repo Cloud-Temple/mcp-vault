@@ -133,7 +133,8 @@ fn ask((public, needed): (&[u8; 32], u8)) -> Result<Zeroizing<[u8; 32]>> {
         let line = Zeroizing::new(line);
         // Une part de travers se redemande seule : les autres porteurs n'ont pas à recommencer.
         let problem = match shares::check(&line, public) {
-            Ok(threshold) if threshold != needed => "cle-publique.json n'annonce pas le seuil de cette part",
+            // Aucune saisie n'y changerait rien : c'est le fichier qui ment.
+            Ok(threshold) if threshold != needed => return Err("cle-publique.json n'annonce pas le seuil de ces parts : fichier modifié ou abîmé".into()),
             Ok(_) if parts.contains(&line) => "Part déjà saisie",
             Ok(_) => {
                 parts.push(line);
@@ -163,20 +164,41 @@ fn recover(export: &str, card: &str, output: &str) -> Result<()> {
     let owner = Owner { org_id: id(&export["org"]["org_id"])?, principal_id: id(&export["principal"]["principal_id"])?, vault_id: id(&export["vault_id"])? };
     let record: KeyRecord = serde_json::from_value(export["key_record"].clone()).map_err(|_| "Export incomplet")?;
     let versions = export["versions"].as_array().ok_or("Export incomplet")?;
+    let sealed = versions.iter().map(|v| Ok((id(&v["item_id"])?, id(&v["mutation_id"])?, v))).collect::<std::result::Result<Vec<_>, &str>>()?;
+    let path = Path::new(output);
+    if path.exists() {
+        return Err(format!("{output} : existe déjà, rien n'est remplacé"));
+    }
+    // Tout ce qui peut être refusé l'est avant de demander leurs parts aux porteurs.
     let private = ask((&public, needed))?;
     let key = VaultKey::open_with_escrow(&record, &private, &owner).map_err(|e| format!("Clé du coffre : {e}"))?;
-    // Écrit fiche par fiche : gardées ensemble, celles d'un coffre fait pour cela satureraient la mémoire.
+    let done = write_plain(create_new(path)?, output, &key, &owner, &sealed, &json!({"personne": export["principal"], "recovery_id": export["recovery_id"], "export_sha256": digest}));
+    let (count, unreadable) = done.map_err(|problem| match std::fs::remove_file(path) {
+        Ok(()) => format!("{problem}. Le fichier commencé a été retiré"),
+        Err(e) => format!("{problem}. {output} contient des fiches EN CLAIR et n'a pas pu être retiré ({e}) : l'effacer"),
+    })?;
+    println!("{count} versions déchiffrées, {unreadable} illisibles, dans {output}");
+    println!("Empreinte SHA-256 de l'export : {digest}");
+    println!("À comparer à celle du fichier reçu de l'administrateur. Rien ne prouve qui a écrit ces fiches, ni qu'elles y sont");
+    println!("toutes : un serveur compromis pourrait en fabriquer, en retirer ou en rendre d'anciennes.");
+    println!("Fichier EN CLAIR : n'en garder que les fiches professionnelles nécessaires, puis l'effacer le jour même.");
+    Ok(())
+}
+
+/// Écrit fiche par fiche : gardées ensemble, celles d'un coffre fait pour cela satureraient la mémoire.
+/// Rend le nombre de versions lues et illisibles.
+fn write_plain(file: File, output: &str, key: &VaultKey, owner: &Owner, versions: &[(Uuid, Uuid, &Value)], head: &Value) -> Result<(usize, usize)> {
     let failed = |e: std::io::Error| format!("{output} : {e}");
-    let mut file = BufWriter::new(create_new(Path::new(output))?);
-    let head = json!({"personne": export["principal"], "recovery_id": export["recovery_id"], "export_sha256": digest}).to_string();
+    let mut file = BufWriter::new(file);
+    let head = head.to_string();
     write!(file, "{},\n\"versions\": [", head.strip_suffix('}').unwrap_or(&head)).map_err(failed)?;
     let (mut count, mut unreadable) = (0, Vec::new());
-    for version in versions {
+    for &(item, mutation, version) in versions {
         let text = |name: &str| version[name].as_str().unwrap_or_default().to_owned();
         let at = ItemContext {
             vault: owner.vault_id,
-            item: id(&version["item_id"])?,
-            mutation: id(&version["mutation_id"])?,
+            item,
+            mutation,
             parent: version["parent_epoch"].as_str().and_then(|e| Uuid::parse_str(e).ok()).zip(version["parent_revision"].as_u64()),
             trashed: version["state"] != "live",
         };
@@ -198,12 +220,7 @@ fn recover(export: &str, card: &str, output: &str) -> Result<()> {
     }
     writeln!(file, "],\n\"illisibles\": {}}}", json!(unreadable)).map_err(failed)?;
     file.into_inner().map_err(|e| failed(e.into_error()))?.sync_all().map_err(failed)?;
-    println!("{count} versions déchiffrées, {} illisibles, dans {output}", unreadable.len());
-    println!("Empreinte SHA-256 de l'export : {digest}");
-    println!("À comparer à celle du fichier reçu de l'administrateur. Rien ne prouve qui a écrit ces fiches, ni qu'elles y sont");
-    println!("toutes : un serveur compromis pourrait en fabriquer, en retirer ou en rendre d'anciennes.");
-    println!("Fichier EN CLAIR : n'en garder que les fiches professionnelles nécessaires, puis l'effacer le jour même.");
-    Ok(())
+    Ok((count, unreadable.len()))
 }
 
 fn main() -> ExitCode {

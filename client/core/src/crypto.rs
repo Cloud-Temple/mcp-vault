@@ -160,9 +160,8 @@ impl AccountKey {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let clean: Zeroizing<String> = Zeroizing::new(
-            text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_uppercase(),
-        );
+        let joined: Zeroizing<String> = Zeroizing::new(text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect());
+        let clean = Zeroizing::new(joined.to_uppercase());
         // `1` n'existe pas en base 32 : après le préfixe, 0 et 1 sont des fautes de lecture.
         let body = clean.strip_prefix(Self::PREFIX).ok_or(CryptoError::Malformed)?;
         let body = Zeroizing::new(body.replace('0', "O").replace('1', "I"));
@@ -170,7 +169,7 @@ impl AccountKey {
             data_encoding::BASE32_NOPAD.decode(body.as_bytes()).map_err(|_| CryptoError::Malformed)?,
         );
         let key = Self(raw.get(..16).and_then(|b| b.try_into().ok()).ok_or(CryptoError::Malformed)?);
-        if key.to_text().chars().filter(|c| *c != '-').skip(Self::PREFIX.len()).collect::<String>() != *body {
+        if !key.to_text().chars().filter(|c| *c != '-').skip(Self::PREFIX.len()).eq(body.chars()) {
             return Err(CryptoError::Malformed);
         }
         Ok(key)

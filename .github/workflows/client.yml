@@ -51,7 +51,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Essais sans serveur
-        run: cargo test --workspace --lib --bins --test crypto --locked
+        run: cargo test --workspace --lib --bins --test crypto --test tool --locked
 
       # Le trousseau et le presse-papiers réels : c'est ce qui diffère d'un système à l'autre.
       - name: Trousseau et presse-papiers réels

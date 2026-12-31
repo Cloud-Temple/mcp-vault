@@ -46,20 +46,32 @@ function step(title, text, fields, label, action, back) {
       error.textContent = problem.message;
     }
     submit.disabled = false;
-  } }, h("h2", title), h("p.soft", text), h("br"), fields, error, submit, back && h("p", button("Retour", back)));
+  } }, h("h2", title), h("p.soft", text), h("br"), fields, error, submit, back && [h("br"), button("Retour", back)]);
   return form;
 }
 
-function welcome() {
+/** `before` : lien déjà envoyé. Il ne sert qu'une fois, et ce poste est inscrit sous le nom donné avec lui. */
+function welcome(before) {
   const link = h("textarea.input.mono", { rows: 3, placeholder: "mcpvault://rejoindre?…", "aria-label": "Lien d'invitation", spellcheck: "false" });
   const server = h("input.input", { placeholder: "vault.exemple.fr", "aria-label": "Adresse du serveur" });
   const name = h("input.input", { value: (/Mac/.test(navigator.platform) ? "Mac" : /Win/.test(navigator.platform) ? "PC Windows" : "Poste Linux"), "aria-label": "Nom de ce poste", maxlength: 80 });
   const more = h("label.field", { hidden: true }, h("span", "Adresse du serveur"), server);
   link.addEventListener("input", () => (more.hidden = !link.value.trim() || /^\s*mcpvault:/i.test(link.value)));
+  const sent = () => !!before && link.value.trim() === before.link && server.value.trim() === before.server;
+  const known = h("span.small.soft", { hidden: true }, "Déjà enregistré avec ce lien : le nom ne change plus.");
+  const settle = () => { name.disabled = sent(); known.hidden = !sent(); if (sent()) name.value = before.name; };
+  if (before) {
+    Object.assign(link, { value: before.link });
+    Object.assign(server, { value: before.server });
+    more.hidden = !link.value || /^mcpvault:/i.test(link.value);
+    for (const field of [link, server]) field.addEventListener("change", settle);
+    settle();
+  }
   gate(step("Bienvenue", "Collez le lien reçu de votre administrateur, ou celui affiché sur un autre de vos postes.",
-    [h("label.field", h("span", "Lien ou code d'invitation"), link), more, h("label.field", h("span", "Nom de ce poste"), name)], "Continuer", async () => {
+    [h("label.field", h("span", "Lien ou code d'invitation"), link), more, h("label.field", h("span", "Nom de ce poste"), name, known)], "Continuer", async () => {
       const found = await invoke("enroll", { link: link.value, server: server.value, device_name: name.value.trim() || "Poste" });
-      (found.exists ? join : create)(found);
+      const back = { link: link.value.trim(), server: server.value.trim(), name: name.value.trim() || "Poste" };
+      (found.exists ? join : create)(found, () => welcome(back));
     }));
 }
 
@@ -69,14 +81,14 @@ function escrowNotice(found) {
   const agree = h("input", { type: "checkbox" });
   const node = h("div", h("div.note" + (found.escrow_checked ? "" : ".warn"), icon(found.escrow_checked ? "shield" : "clash"), h("div",
     h("b", `${account.org_name} pourra récupérer ce coffre`),
-    h("p.small", `Il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis. Vous serez averti. N'y mettez pas de secrets strictement personnels.`),
+    h("p.small", `Il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis, d'après le serveur. Vous serez averti. N'y mettez pas de secrets strictement personnels.`),
     h("p.small", "Serveur : ", h("span.mono.selectable", account.server), ". C'est celui qu'indique le lien : assurez-vous que ce lien vient bien de votre administrateur, ou d'un de vos postes."),
     h("p.small", found.escrow_checked ? "Clé de récupération, identique à celle du lien reçu : " : "À comparer avec l'empreinte donnée par votre administrateur : ", h("span.mono.selectable", account.escrow_fingerprint)))),
     !found.escrow_checked && h("label.check", agree, h("span", "J'ai comparé l'empreinte, elle est identique")), h("br"));
   return [node, () => { if (!found.escrow_checked && !agree.checked) throw { message: "Comparez d'abord l'empreinte de la clé de récupération" }; }];
 }
 
-function create(found) {
+function create(found, back) {
   const [first, master] = secretInput("Mot de passe maître");
   const [second, again] = secretInput("Encore une fois");
   const meter = h("div.meter", h("i"), h("i"), h("i"), h("i"));
@@ -99,7 +111,7 @@ function create(found) {
       S.app = await readState();
       if (S.app.stage !== "unlocked") return boot();  // Verrouillé entre-temps, par exemple par une mise en veille.
       kit(account_key);
-    }, welcome));
+    }, back));
 }
 
 function kit(key) {
@@ -112,7 +124,7 @@ function kit(key) {
     }));
 }
 
-function join(found) {
+function join(found, back) {
   const [first, master] = secretInput("Mot de passe maître");
   const key = h("input.input.mono", { placeholder: "MV1-…", "aria-label": "Clé de compte", autocomplete: "off", spellcheck: "false" });
   const [notice, check] = escrowNotice(found);
@@ -122,7 +134,7 @@ function join(found) {
       await invoke("enroll_join", { master: master.value, account_key: key.value });
       await boot();
       sync();
-    }, welcome));
+    }, back));
 }
 
 function unlock() {
