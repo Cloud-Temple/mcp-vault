@@ -35,7 +35,7 @@ const REASONS = {
   server_restored: "Le serveur a été restauré et présente une version plus ancienne",
   missing: "Cette fiche n'est plus sur le serveur",
   deleted_elsewhere: "Supprimée définitivement ailleurs, alors que ce poste en avait une version",
-  refused: "Modification de ce poste refusée par le serveur, écartée quand vous avez choisi une autre version",
+  refused: "Modification de ce poste refusée par le serveur, puis écartée au profit d'une autre version",
   too_large: "Version écartée lors d'un choix, dont les mots de passe ne tiennent pas tous dans l'historique de la fiche",
   trash_cut: "Effacée du serveur avant la fin de ses 30 jours en corbeille",
   unreadable: "La version du serveur est illisible",

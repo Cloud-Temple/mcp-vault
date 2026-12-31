@@ -629,7 +629,7 @@ fn modification_suivant_une_refusee_n_empeche_pas_de_trancher() {
     for _ in 0..2 {
         a.sync().unwrap();
         let status = a.status().unwrap();
-        assert_eq!((status.blocked, status.pending), (1, 2), "témoin : la seconde attend sans erreur");
+        assert_eq!((status.blocked, status.pending), (1, 1), "la seconde, qui contient la première, l'a remplacée");
     }
     choose().unwrap();
     a.clean();
@@ -638,6 +638,70 @@ fn modification_suivant_une_refusee_n_empeche_pas_de_trancher() {
     assert_eq!(aside.iter().map(|p| password(p.item.as_ref().unwrap())).collect::<Vec<_>>(), ["suivante"]);
     let old: Vec<String> = aside[0].item.as_ref().unwrap().history.iter().map(|h| h.value.to_string()).collect();
     assert!(old.contains(&"refusée".to_owned()), "contenue dans la suivante : {old:?}");
+}
+
+fn note(title: &str, size: usize) -> Item {
+    Item { notes: "n".repeat(size).into(), ..login(title, "secret") }
+}
+
+/// Refus dont la réponse s'est perdue : la personne a réduit sa note sans le savoir. La version trop
+/// grande ne doit pas retenir celle qui tient, ni disparaître si la suivante ne la remplace pas.
+#[test]
+fn version_refusee_ne_retient_pas_la_suivante() {
+    for (created, replaced) in [(true, true), (false, true), (false, false)] {
+        let a = first(&world());
+        a.add(login("Autre", "x")).unwrap();
+        let known = (!created).then(|| a.add(note("Note", 10)).unwrap());
+        a.clean();
+        banc("capacity", json!({"size": 20_000}));
+        let start = known.map(|id| a.get(id).unwrap());
+        let id = match (&start, known) {
+            (Some(start), Some(id)) => { a.save(id, start, note("Note", 40_000)).unwrap(); id }
+            _ => a.add(note("Note", 40_000)).unwrap(),
+        };
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let seen = refused.clone();
+        a.line.on(move |method, path, answer| {
+            if method == "PUT" && path.contains("items/") {
+                seen.lock().unwrap().push(answer?.body["error_type"].clone());
+                return Err(Error::Offline("réponse perdue".into()));
+            }
+            answer
+        });
+        assert_eq!(a.sync().unwrap_err().code(), "offline");
+        assert_eq!(*refused.lock().unwrap(), ["vault_full"], "témoin : vraiment refusée par le serveur");
+        a.line.off();
+        let from = if replaced { a.get(id).unwrap() } else { start.unwrap() };
+        a.save(id, &from, note("Note", 100)).unwrap();
+        let a = a.restart();
+        a.clean();
+        assert_eq!(a.get(id).unwrap().item.notes.len(), 100);
+        assert_eq!((a.branches(id).unwrap().len(), a.status().unwrap().conflicts), (1, 0));
+        let aside: Vec<usize> = a.proposals().unwrap().iter().map(|p| p.item.as_ref().unwrap().notes.len()).collect();
+        assert_eq!(aside, if replaced { vec![] } else { vec![40_000] });
+        assert_eq!(other(&a).get(id).unwrap().item.notes.len(), 100);
+    }
+}
+
+/// La réserve du serveur (`STATE_CHANGE_RESERVE`, 20 000 fiches) couvre tout ce que des allers-retours
+/// en corbeille ajoutent, quelle que soit la place qui restait dans le dernier palier.
+#[test]
+fn allers_retours_en_corbeille_tiennent_dans_la_reserve() {
+    let a = first(&world());
+    let ids: Vec<Uuid> = (0..8).map(|n| a.add(note("Note", n * 32)).unwrap()).collect();
+    a.clean();
+    let sizes = || -> Vec<usize> {
+        let rows = sql("SELECT octet_length(content) FROM vault_personal.versions ORDER BY item_id");
+        rows.as_array().unwrap().iter().map(|r| r[0].as_str().unwrap().parse().unwrap()).collect()
+    };
+    let before = sizes();
+    for n in 0..44 {
+        ids.iter().for_each(|id| a.set_trashed(*id, n % 2 == 0).unwrap());
+        a.clean();
+    }
+    let growth: Vec<usize> = sizes().iter().zip(&before).map(|(after, before)| after - before).collect();
+    let most = *growth.iter().max().unwrap();
+    assert!((1_700..=2_052).contains(&most), "2 052 octets au plus par fiche : {growth:?}");
 }
 
 /// Vingt anciens mots de passe de chaque côté : ceux qui n'entrent pas ne disparaissent pas en silence.
@@ -1627,6 +1691,35 @@ fn restauration_d_avant_la_creation_du_coffre() {
         b.sync().unwrap();
         assert_eq!(b.list("").unwrap().len(), a.list("").unwrap().len());
     }
+}
+
+/// Le poste qui a rendu les clés ne revient pas : un autre, qui ne les a jamais vues manquer, les change.
+#[test]
+fn cle_rendue_changee_par_un_autre_poste() {
+    let world = world();
+    let mut enrollment = Enrollment::new(world.invitation.clone(), "poste 1").unwrap();
+    enrollment.send(&*wire(&Line::default())).unwrap();
+    let a = install_only(Line::default(), enrollment.token(), enrollment.create(MASTER, cheap()).unwrap());
+    // B est reconnu avant la création ; sa réponse se perd et il termine après.
+    let code = banc("invite", json!({"principal_id": world.principal}))["code"].as_str().unwrap().into();
+    let mut second = Enrollment::new(Invitation { code, ..world.invitation.clone() }, "poste 2").unwrap();
+    let late = Line::default();
+    late.lose("POST", "enroll", 1);
+    assert_eq!(second.send(&*wire(&late)).unwrap_err().code(), "offline");
+    banc("snapshot", json!({}));
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    assert!(second.send(&*wire(&late)).unwrap().1);
+    let b = install(late, second.token(), second.join(MASTER, &a.account_key().unwrap()).unwrap());
+    banc("restore", json!({}));
+    a.line.lose("PUT", "keys", 1);
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    assert_eq!(sql("SELECT key_generation,rekey_wanted FROM vault_personal.principals"), json!([["1", "True"]]));
+    b.sync().unwrap();
+    assert_eq!(b.key_generation().unwrap(), 2);
+    a.line.off();
+    a.clean();
+    assert_eq!(a.key_generation().unwrap(), 2, "changée une seule fois");
 }
 
 /// Clés absentes sans restauration annoncée : rien n'est redéposé, la personne est prévenue.

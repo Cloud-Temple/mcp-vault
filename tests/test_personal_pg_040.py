@@ -729,6 +729,24 @@ async def test_coffre_plein_corbeille_et_retour_toujours_possibles(banc, device,
     assert (await device.put(ids[0], write(trashed, content=small, state="trash"))).json["error_type"] == "vault_full"
 
 
+async def test_reouverture_demande_de_changer_une_cle_a_rendre(banc, person):
+    """Inscrit dans la base, donc connu de tous les postes, jusqu'au changement."""
+    device = Device(banc.app)
+    assert (await device.enroll(store.invite(ALICE, person)["code"])).status == 200
+    restore = snapshot(banc.db)
+    body = {"expected_version": 0, "bundle": bundle(), "key_record": record(1)}
+    assert (await device("PUT", API + "keys", body)).status == 200
+    assert (await device.sync())["rekey_wanted"] is False
+    journal.flush()
+    restore()
+    journal.reopen()
+    assert (await device.sync())["key_generation"] == 0
+    assert (await device("PUT", API + "keys", body)).status == 200
+    assert (await device.sync())["rekey_wanted"] is True
+    assert (await device("POST", API + "rekey", {"expected_generation": 1, "key_record": record(2), "wrapped": {}})).status == 200
+    assert (await device.sync())["rekey_wanted"] is False
+
+
 async def test_cles_rendues_apres_une_restauration_d_avant_la_creation(banc, person):
     """Le poste reconnu redépose une clé déjà renouvelée ; ses écritures suivent cette génération."""
     device = Device(banc.app)

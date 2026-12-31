@@ -23,6 +23,7 @@ def new_world():
     os.environ.update(environment)
     get_settings.cache_clear()
     store._slots = None
+    store.MAX_VAULT_BYTES = world.get("capacity", store.MAX_VAULT_BYTES)
     journal.reset_for_tests()
     action("personal-schema-init", {"confirm": "personal-schema-init"})
     world["snapshots"] = []
@@ -72,7 +73,15 @@ def recovery(principal_id):
     return {"export": store.download_recovery(ACTORS[0], request)}
 
 
-ACTIONS = {f.__name__: f for f in (new_world, person, invite, sql, snapshot, restore, maintain, recovery)}
+def capacity(size):
+    """Coffre presque plein sans écrire des mégaoctets ; remis à sa valeur par `new_world`."""
+    from mcp_vault.personal import store
+    world.setdefault("capacity", store.MAX_VAULT_BYTES)
+    store.MAX_VAULT_BYTES = size
+    return {}
+
+
+ACTIONS = {f.__name__: f for f in (new_world, capacity, person, invite, sql, snapshot, restore, maintain, recovery)}
 
 
 async def control(scope, receive, send):

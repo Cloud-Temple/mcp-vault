@@ -257,6 +257,8 @@ async function render() {
   const make = PAGES[S.view];
   const content = make ? await make() : null;
   if (mine !== turn) return;
+  // Jeton de service commencé, même pendant la préparation : son formulaire reste, tel quel.
+  if (S.view === "service" && $(".token")?.value) return $(".nav").replaceWith(nav());
   // Une fiche commencée pendant la préparation reste à l'écran : la page demandée ne la remplace pas.
   if (S.editing && make) S.view = "all";
   if (make && !S.editing) app.replaceChildren(h("div.frame.solo", nav(), h("main.detail", content)));
@@ -279,9 +281,8 @@ export async function leave(action) {
 }
 
 export const go = (view, tag = null) => leave(() => open(view, tag));
-/** Suite d'une action qui a attendu : redessine cette page si la personne y est encore, sans y effacer un
- *  jeton qu'elle a commencé à saisir. */
-export const again = (view) => S.view === view && !$(".token")?.value && go(view);
+/** Suite d'une action qui a attendu : redessine cette page si la personne y est encore. */
+export const again = (view) => S.view === view && go(view);
 export const select = (id) => leave(() => show(id));
 
 async function open(view, tag) {
@@ -333,7 +334,7 @@ export async function refresh(page = false) {
   $(".nav")?.replaceWith(nav());
   $(".rows")?.draw();
   const at = document.activeElement;
-  const typing = $(".token")?.value || (at?.tagName === "INPUT" && at.value && at.closest(".detail"));
+  const typing = at?.tagName === "INPUT" && at.value && at.closest(".detail");
   if (page && PAGES[S.view] && !typing) return render();
   if (S.selected && !S.catalog.some((i) => i.id === S.selected)) S.selected = null;
   if (!PAGES[S.view]) await renderDetail();

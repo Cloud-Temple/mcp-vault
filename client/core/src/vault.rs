@@ -227,7 +227,7 @@ pub struct Vault {
 /// deux postes concernés et du serveur peuvent différer.
 const TRASH_KEPT: time::Duration = time::Duration::days(29);
 
-/// Un coffre plein (64 Mio, 60 000 versions) et ses marqueurs, avec de la marge. Vaut pour un
+/// Un coffre plein (104 Mio avec la réserve, 60 000 versions) et ses marqueurs, avec de la marge. Vaut pour un
 /// transfert, gardé en mémoire jusqu'à la dernière page, et pour toute la copie locale.
 const PULL_WEIGHT: usize = 256 * 1024 * 1024;
 
@@ -959,10 +959,7 @@ impl Vault {
             if known_epoch == cursor.0 {
                 return Err(Error::Alert("le serveur ne connaît plus ce coffre, sans annoncer de restauration".into()));
             }
-            let tx = db.transaction()?;
-            put(&tx, "keys_returned", &known_keys.key_generation)?;
-            put(&tx, "keys", &Keys { bundle_version: 0, ..known_keys })?;
-            tx.commit()?;
+            put(db, "keys", &Keys { bundle_version: 0, ..known_keys })?;
             return Ok(false);
         };
         if !restored && keys.key_generation < known_keys.key_generation {
@@ -1096,9 +1093,7 @@ impl Vault {
         }
         put(&tx, "bundle_to_restore", &older)?;
         put(&tx, "keys", &keys)?;
-        // Des clés rendues sont à changer, comme toutes après une restauration : un poste retiré a pu les connaître.
-        let returned = get::<u32>(&tx, "keys_returned")?.is_some_and(|generation| keys.key_generation <= generation);
-        put(&tx, "rekey_wanted", &(returned || page["rekey_wanted"].as_bool().unwrap_or(false)))?;
+        put(&tx, "rekey_wanted", &page["rekey_wanted"].as_bool().unwrap_or(false))?;
         put(&tx, "cursor", &cursor)?;
         put(&tx, "notices", &notices)?;
         put(&tx, "notified", &notified)?;
@@ -1188,7 +1183,10 @@ impl Vault {
                             sent = true;
                         }
                         _ => {
-                            inner.db.execute("UPDATE outbox SET request=NULL,error=?2 WHERE id=?1", params![id, message])?;
+                            let tx = inner.db.unchecked_transaction()?;
+                            tx.execute("UPDATE outbox SET request=NULL,error=?2 WHERE id=?1", params![id, message])?;
+                            again |= Self::give_way(&tx, inner.opened()?, item_id, id)?;
+                            tx.commit()?;
                         }
                     }
                 }
@@ -1200,6 +1198,24 @@ impl Vault {
             self.lock_inner().refresh([id])?;
         }
         Ok((sent, again))
+    }
+
+    /// Une version refusée et déjà suivie d'une autre ne retient pas celle-ci : la personne a pu la corriger
+    /// avant de connaître le refus. Elle reste en proposition si la suivante ne la remplace pas.
+    fn give_way(tx: &Transaction, open: &Open, item_id: Uuid, id: i64) -> Result<bool> {
+        let mut after = outbox(tx, Some(item_id))?.into_iter().skip_while(|p| p.id != id);
+        let (Some(refused), Some(next)) = (after.next(), after.next()) else { return Ok(false) };
+        let unreadable = || Error::Storage("modification locale illisible".into());
+        let item = open.open_draft(item_id, &next.draft).ok_or_else(unreadable)?;
+        if item.replaces.contains(&refused.mutation_id) {
+            let resolves: BTreeSet<Uuid> = refused.resolves.iter().chain(&next.resolves).copied().collect();
+            tx.execute("UPDATE outbox SET base=?2,resolves=?3 WHERE id=?1", params![next.id, refused.base.as_ref().map(text), text(&resolves)])?;
+        } else {
+            let kept = open.open_draft(item_id, &refused.draft).ok_or_else(unreadable)?;
+            open.propose(tx, item_id, refused.mutation_id, &kept, "refused")?;
+        }
+        tx.execute("DELETE FROM outbox WHERE id=?1", [refused.id])?;
+        Ok(true)
     }
 
     /// Demande exacte à envoyer, enregistrée avant l'envoi pour pouvoir être rejouée.

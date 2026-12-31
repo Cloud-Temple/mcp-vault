@@ -593,7 +593,26 @@ const click = async (text) => {
                 await refresh(true);
                 await settle();
                 assert(typed.isConnected && typed.value === 'SECONDE-SAISIE', 'jeton en cours de saisie effacé');
-                typed.value = '';
+                // Commencé pendant que la page se prépare, quel que soit ce qui la redessine.
+                for (const redraw of [() => refresh(true), () => go('service')]) {
+                    await go('generator');
+                    await go('service');
+                    const field = $('.token');
+                    const absent = answers.service_vaults;
+                    let refuse = null;
+                    answers.service_vaults = () => new Promise((_, no) => { refuse = () => no({ code: 'service_absent', message: 'x' }); });
+                    const drawing = redraw();
+                    await settle();
+                    assert(refuse && field.isConnected, 'témoin : page en préparation, ancien formulaire encore là');
+                    field.value = 'PENDANT';
+                    refuse();
+                    await drawing;
+                    answers.service_vaults = absent;
+                    assert(field.isConnected && field.value === 'PENDANT', 'jeton saisi pendant le redessin effacé');
+                }
+                // Aller ailleurs reste possible.
+                await go('generator');
+                assert(!$('.token') && $('#app').textContent.includes('Générateur'));
                 answers.service_vaults = usual;
             }
 

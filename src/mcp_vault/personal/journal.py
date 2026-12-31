@@ -238,6 +238,10 @@ def reopen(*, without_proof=False):
             store.close_recoveries(conn)
             if without_proof:
                 _revoke_everything(conn)
+            # Coffre revenu à avant sa création : un poste va rendre ses clés, qu'un poste retiré a pu connaître.
+            # Inscrit ici, le changement est demandé à tous ses postes, pas au seul qui les rend.
+            conn.execute("UPDATE vault_personal.principals SET rekey_wanted=true WHERE instance_id=%s AND key_generation=0",
+                         (store._instance(),))
             store.withdraw(conn, kind="all_revoked" if without_proof else "reopened", principal_id=str(uuid.UUID(int=0)))
             store.event(conn, "service_reopened", "operator", proof=not without_proof, replayed=replayed)
             row = conn.execute("SELECT epoch::text,withdrawals FROM vault_personal.meta WHERE instance_id=%s", (store._instance(),)).fetchone()

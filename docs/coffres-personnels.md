@@ -132,7 +132,7 @@ Faire l'exercice depuis un environnement vide avant la mise en service, puis deu
   seraient refusés au hasard. Toute autre écriture de ces adresses reste inspectée.
 - Corps : 1 Mio, 8 Mio pour un changement de clés. Limites de débit communes au reste du service.
 - Par personne : 20 postes, 20 demandes d'ajout de poste par jour, 20 000 fiches, 60 000 versions (conflits
-  compris), 64 Mio (72 avec la réserve de la corbeille). Un coffre plein peut toujours être allégé.
+  compris), 64 Mio (104 avec la réserve de la corbeille). Un coffre plein peut toujours être allégé.
 - Le nombre d'écritures d'un poste n'est borné que par le débit du pare-feu. Un poste enrôlé et malveillant peut
   faire grossir la base : surveiller sa taille, suspendre la personne.
 - `PERSONAL_SQL_CONCURRENCY` (8 par défaut) : connexions PostgreSQL ajoutées à celles des métadonnées. À compter

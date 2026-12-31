@@ -19,9 +19,9 @@ MAX_ITEMS = 20_000
 MAX_BRANCHES = 10
 MAX_VERSIONS = 60_000  # Une clé enveloppée par version : le changement de clé doit tenir dans 8 Mio.
 MAX_VAULT_BYTES = 64 * 1024 * 1024
-# Mettre à la corbeille ou en sortir alourdit un peu la fiche (elle nomme la version qu'elle remplace, puis est
-# complétée au palier suivant : 344 octets, pour 20 000 fiches au plus). Place réservée à ces seuls gestes.
-STATE_CHANGE_RESERVE = 8 * 1024 * 1024
+# Mettre à la corbeille ou en sortir alourdit un peu la fiche : elle nomme les 32 dernières versions qu'elle
+# remplace. Soit 2 052 octets au plus, une fois complétée et encodée, pour 20 000 fiches. Place réservée à ces gestes.
+STATE_CHANGE_RESERVE = 40 * 1024 * 1024
 MAX_DEVICES = 20
 SYNC_PAGE = 200
 SYNC_PAGE_BYTES = 4 * 1024 * 1024
