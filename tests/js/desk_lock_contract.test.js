@@ -32,6 +32,7 @@ class Node {
     focus() {}
     click() { picked = this; }
     select() {}
+    closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector) ?? null; }
     get isConnected() { return this === root || !!this.parent?.isConnected; }
     insertBefore(node, next) { node.parent = this; this.children.splice(this.children.indexOf(next), 0, node); }
     get firstChild() { return this.children[0]; }
@@ -88,7 +89,7 @@ define('setInterval', (fn) => { tick = fn; return 0; });
 define('Event', class {});
 define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
 define('window', { __TAURI__: { core: { invoke: async (_, { command, args }) => {
-    if (['import_run', 'copy_text', 'save'].includes(command)) sent = args;
+    if (['import_run', 'copy_text', 'save', 'settings'].includes(command)) sent = args;
     asked.push(command);
     const answer = answers[command]();
     if (command === held) await new Promise((done) => { release = done; });
@@ -261,7 +262,107 @@ const click = async (text) => {
         await settle();
         assert(editor(), 'la saisie commencée ensuite a été fermée');
         S.editing = S.dirty = false;
+        // Entre la fin de l'enregistrement, ou un départ, et l'écran suivant : plus de formulaire où taper.
+        for (const [slow, action] of [['state', () => editor().listeners.submit({ preventDefault() {} })], ['list', () => click('Cartes')]]) {
+            await start();
+            held = slow;
+            const leaving = action();
+            await settle();
+            assert.equal(asked.at(-1), slow, 'témoin : la suite attend bien cette réponse');
+            assert(!root.querySelector('form.page'), `saisie encore possible, puis perdue, pendant « ${slow} »`);
+            held = null;
+            release();
+            await leaving;
+            await settle();
+        }
+
+        // Une réponse lente ne remplace jamais un formulaire ouvert entre-temps.
+        const late = async (command, before, meanwhile, text) => {
+            held = command;
+            await before();
+            const first = release;
+            held = null;
+            await meanwhile();
+            const open = editor();
+            assert(open, `témoin : formulaire ouvert (${text})`);
+            first();
+            await settle();
+            assert.equal(editor(), open, text);
+            S.editing = S.dirty = false;
+        };
+        const show = async () => { await boot(); await select('f'); await settle(); };
+        const add = async () => { await click('Nouvelle fiche'); await click('Texte confidentiel'); };
+        await show();
+        await late('edit', () => click('Modifier'), () => click('Modifier'), 'second clic sur « Modifier »');
+        await show();
+        card.conflict = true;
+        answers.branches = () => [];
+        await late('branches', async () => { select('f'); await settle(); }, () => click('Modifier'), 'versions en conflit affichées trop tard');
+        card.conflict = false;
+        await show();
+        await late('health', () => click('Santé'), add, 'page préparée trop tard');
+        assert.equal(S.view, 'all');
+        await show();
+        await late('list', () => click('Cartes'), add, 'liste relue trop tard');
+        // « Annuler » : le formulaire part tout de suite.
+        await start();
+        held = 'open';
+        await click('Annuler');
+        assert(!editor(), 'saisie possible après « Annuler »');
+        held = null;
+        release();
+        await settle();
         Object.assign(answers, { list: () => [] });
+
+        // Deux réglages changés coup sur coup : le second ne remet pas l'ancienne valeur du premier.
+        await boot();
+        await click('Réglages');
+        const kept = [];
+        answers.settings = () => { kept.push(sent.settings); return null; };
+        const choose = (name, value) => root.querySelectorAll('select').find((n) => n.attributes['aria-label'] === name).listeners.change({ target: { value } });
+        choose('lock_minutes', '1');
+        choose('clipboard_seconds', '15');
+        await settle();
+        assert.deepEqual([kept.at(-1).lock_minutes, kept.at(-1).clipboard_seconds], [1, 15]);
+
+        // Générateur : rien à utiliser tant qu'aucun tirage n'est revenu, puis seulement le dernier demandé.
+        const { generator } = await import(pathToFileURL(path.join(folder, 'item.js')));
+        const used = [];
+        let draw = 0;
+        Object.assign(answers, { generate: () => `tirage${++draw}`, strength: () => 4 });
+        held = 'generate';
+        const box = generator((text) => used.push(text));
+        const press = (text) => box.querySelectorAll('button').find((b) => b.textContent.includes(text)).listeners.click();
+        await settle();
+        const older = release;
+        press('Utiliser');
+        held = null;
+        press('Autre');
+        await settle();
+        older();
+        await settle();
+        press('Utiliser');
+        assert.deepEqual(used, ['tirage2']);
+
+        // Recherche : une réponse ancienne n'est pas gardée pour la nouvelle question.
+        await boot();
+        const search = root.querySelectorAll('input').find((n) => n.attributes['aria-label'] === 'Rechercher');
+        answers.list = () => [{ ...card, title: S.query || 'tout' }];
+        held = 'list';
+        S.query = 'an';
+        const typing = search.listeners.input({ target: { value: 'an' } });
+        await settle();
+        release();
+        await settle();          // la recherche « an » est maintenant retenue
+        const old = release;
+        held = null;
+        await search.listeners.input({ target: { value: 'anne' } });
+        old();
+        await typing;
+        await settle();
+        assert.equal(S.items[0].title, 'anne');
+        S.query = '';
+        answers.list = () => [];
 
         // Deux aperçus ouverts : accepter le premier désigne bien le premier.
         stage = 'unlocked';

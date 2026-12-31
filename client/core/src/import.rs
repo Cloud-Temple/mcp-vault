@@ -50,7 +50,8 @@ pub fn read(bytes: &[u8]) -> Result<Imported> {
 
 fn add(item: &mut Item, name: &str, kind: &str, label: &str, value: &str) {
     // Un de trop est gardé : `finish` refuse alors le fichier, rien n'est écarté en silence.
-    if !value.trim().is_empty() && item.fields.len() <= MAX_PARTS {
+    // Un mot de passe fait seulement d'espaces en est un : la valeur est reprise telle quelle.
+    if !value.is_empty() && item.fields.len() <= MAX_PARTS {
         item.fields.push(Field { label: label.into(), ..Field::new(name, kind, value) });
     }
 }
@@ -371,6 +372,8 @@ mod tests {
         // Une virgule fait partie de l'adresse, sauf dans une colonne qui en réunit plusieurs.
         let item = &read(b"name,url,username,password,archived\nCarte,\"https://ex.fr/a,b?c=1,2\",u,p,true\n").unwrap().items[0];
         assert_eq!((item.field("url"), item.fields.len(), item.tags.as_slice()), (Some("https://ex.fr/a,b?c=1,2"), 3, ["Archivé".to_owned()].as_slice()));
+        let item = &read(b"name,username,password\nEspaces,u,\"  \"\n").unwrap().items[0];
+        assert_eq!(item.field("password"), Some("  "), "un mot de passe fait d'espaces n'est pas vide");
         let bitwarden = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\nPro,1,login,Banque,n,code: 12,0,\"https://a.fr,https://b.fr\",u,p,GEZDGNBV\n";
         let item = &read(bitwarden.as_bytes()).unwrap().items[0];
         assert_eq!((item.favorite, item.tags.as_slice(), item.field("totp")), (true, ["Pro".to_owned()].as_slice(), Some("GEZDGNBV")));

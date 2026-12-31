@@ -241,14 +241,22 @@ async function render() {
   const make = PAGES[S.view];
   const content = make ? await make() : null;
   if (mine !== turn) return;
-  if (make) app.replaceChildren(h("div.frame.solo", nav(), h("main.detail", content)));
+  // Une fiche commencée pendant la préparation reste à l'écran : la page demandée ne la remplace pas.
+  if (S.editing && make) S.view = "all";
+  if (make && !S.editing) app.replaceChildren(h("div.frame.solo", nav(), h("main.detail", content)));
   else {
-    app.replaceChildren(h("div.frame", nav(), list(), h("main.detail")));
+    app.replaceChildren(h("div.frame", nav(), list(), S.editing ? $(".detail") : h("main.detail")));
     renderDetail();
   }
 }
 
-/** Une saisie en cours n'est jamais abandonnée sans accord. */
+/** Le formulaire disparaît tout de suite : ce qui y serait tapé pendant la suite serait perdu. */
+export function endEditing() {
+  S.editing = S.dirty = false;
+  $("form.page")?.remove();
+}
+
+/** Une saisie en cours n'est jamais abandonnée sans accord, sauf au verrouillage, qui n'attend pas. */
 export async function leave(action) {
   if (!S.editing || !S.dirty) return action();
   confirmDialog("Abandonner la modification ?", "Ce que vous venez de saisir n'est pas enregistré.", "Abandonner", async () => { S.dirty = false; await action(); }, "bad");
@@ -258,14 +266,14 @@ export const go = (view, tag = null) => leave(() => open(view, tag));
 export const select = (id) => leave(() => show(id));
 
 async function open(view, tag) {
-  S.editing = false;
+  endEditing();
   Object.assign(S, { view, tag, selected: null });
   await load();
   await render();
 }
 
 async function show(id) {
-  S.editing = false;
+  endEditing();
   S.selected = id;
   const rows = $(".rows");
   if (rows) {
@@ -282,7 +290,10 @@ async function show(id) {
 
 async function load() {
   S.catalog = await invoke("list", { query: "" });
-  S.items = S.query && !PAGES[S.view] ? await invoke("list", { query: S.query }) : S.catalog;
+  const query = S.query;
+  const items = query && !PAGES[S.view] ? await invoke("list", { query }) : S.catalog;
+  if (query !== S.query) return load(); // la recherche a changé entre-temps
+  S.items = items;
 }
 
 /** Relit tout. Une fiche en cours de modification n'est jamais redessinée. */
@@ -293,7 +304,9 @@ export async function refresh(page = false) {
   await load();
   $(".nav")?.replaceWith(nav());
   $(".rows")?.draw();
-  if (page && PAGES[S.view]) return render();
+  const at = document.activeElement;
+  const typing = at?.tagName === "INPUT" && at.value && at.closest(".detail");
+  if (page && PAGES[S.view] && !typing) return render();
   if (S.selected && !S.catalog.some((i) => i.id === S.selected)) S.selected = null;
   if (!PAGES[S.view]) await renderDetail();
 }
@@ -318,7 +331,7 @@ export async function boot() {
     // Verrouillé, ou poste oublié : rien de ce qui a été demandé avant ne doit plus s'afficher.
     forgetAnswers();
     turn += 1; // une page en préparation ne recouvrira pas cet écran
-    Object.assign(S, { view: "all", tag: null, query: "", items: [], catalog: [], selected: null, editing: false });
+    Object.assign(S, { view: "all", tag: null, query: "", items: [], catalog: [], selected: null, editing: false, service: { vault: null, prefix: "" } });
     S.app.service = null;
     return S.app.stage === "locked" ? unlock() : welcome();
   }

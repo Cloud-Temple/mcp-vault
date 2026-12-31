@@ -92,7 +92,7 @@ export async function busy(node, action) {
 /** Ouvre une fenêtre ; rend la fonction de fermeture. */
 export function dialog(title, text, body, buttons = []) {
   const before = document.activeElement;
-  const close = () => { veil.remove(); before?.focus?.(); };
+  const close = () => { if (veil.isConnected) { veil.remove(); before?.focus?.(); } };
   const box = h("div.dialog", { role: "dialog", "aria-modal": "true", "aria-label": title },
     h("h2", title), text && h("p", text), body,
     h("div.foot", buttons.map(([label, action, kind]) => button(label, async () => { if (!box.inert && (await busy(box, async () => action?.())) !== false) close(); }, kind))));

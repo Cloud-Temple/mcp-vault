@@ -35,6 +35,7 @@ L'application le rappelle avant la copie.
   publique de la clé de récupération, les réglages, des identifiants, des dates et des compteurs. Jeton du poste et clé de compte sont dans le trousseau du système.
 - Un poste compromis pendant que le coffre est ouvert peut tout lire. Aucun gestionnaire de mots de passe ne
   l'empêche.
+- Une modification non enregistrée est perdue au verrouillage et à la fermeture : verrouiller n'attend aucune réponse.
 - Toute copie faite dans l'application s'efface après le délai, y compris par le clavier ou le menu. Sous Linux,
   sélectionner un texte le place aussi dans la sélection du système (clic du milieu), que l'application n'efface pas.
 - Un poste retiré garde sa copie chiffrée. Le mot de passe maître et le trousseau de ce poste l'ouvrent encore.

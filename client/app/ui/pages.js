@@ -11,9 +11,9 @@ const pickItem = (id, note) => {
   return item && h("button.pick", { type: "button", onclick: async () => { await go("all"); select(id); } }, tile(item), h("div", h("b", item.title), h("span.soft.small", note || item.subtitle)), icon("next"));
 };
 
-// Une page de milliers de lignes figerait la fenêtre : les suivantes viennent à mesure.
+// Une page de milliers de lignes figerait la fenêtre : les suivantes viennent quand celles-ci sont traitées.
 const SHOWN = 200;
-const rest = (all, shown = SHOWN) => all.length > shown && h("p.body.soft.small", `Et ${all.length - shown} autres, affichées à mesure.`);
+const rest = (all, shown = SHOWN) => all.length > shown && h("p.body.soft.small", `${shown} affichées sur ${all.length}. Les suivantes apparaîtront quand celles-ci seront traitées.`);
 
 export async function health() {
   const found = await attempt(() => invoke("health"));
@@ -67,7 +67,7 @@ export async function service() {
     return page("Coffres de service", intro, h("div.card", h("form.body", { onsubmit: async (e) => {
       e.preventDefault();
       const found = await attempt(() => invoke("service_connect", { token: token.value }), "Coffres de service reliés");
-      if (found) { S.app.service = found; go("service"); }
+      if (found) { S.app.service = found; if (S.view === "service") go("service"); }
     } }, h("p", h("b", error.code === "service_absent" ? "Relier ce poste" : error.message)),
       h("label.field", h("span", "Jeton remis par votre administrateur, gardé dans le trousseau de ce poste"), token), h("button.btn.main", { type: "submit" }, "Relier"))));
   }
@@ -110,10 +110,14 @@ async function showSecret(vault, path) {
 
 export async function settings() {
   const { account, settings: current, status, version } = S.app;
-  const save = async (change) => {
+  // L'un après l'autre : deux changements rapprochés partiraient sinon des mêmes réglages, et le second annulerait le premier.
+  let saving = Promise.resolve();
+  const save = (change) => (saving = saving.then(async () => {
     const next = { ...S.app.settings, ...change };
-    if ((await attempt(() => invoke("settings", { settings: next }))) !== undefined) { S.app.settings = next; applyTheme(); }
-  };
+    if ((await attempt(() => invoke("settings", { settings: next }))) === undefined) return S.view === "settings" && go("settings");
+    S.app.settings = next;
+    applyTheme();
+  }));
   const choice = (name, options) => h("select.input", { "aria-label": name, onchange: (e) => save({ [name]: typeof current[name] === "number" ? Number(e.target.value) : e.target.value }) },
     options.map(([value, text]) => h("option", { value, selected: current[name] === value }, text)));
   const row = (title, text, ...action) => h("div.set", h("div", h("b", title), text && h("p.soft.small", text)), ...action);

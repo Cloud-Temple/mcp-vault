@@ -1,7 +1,7 @@
 // Une fiche : lecture, modification, conflit.
 import { busy, $, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
 import { KINDS, LABELS, S, TEMPLATES, attempt, copy, invoke, labelOf, when } from "./state.js";
-import { leave, refresh, renderDetail, select } from "./app.js";
+import { endEditing, leave, refresh, renderDetail, select } from "./app.js";
 
 export function tile(item, big = false) {
   const text = item.title || "?";
@@ -21,7 +21,7 @@ const HINTS = ["Très faible", "Faible", "Moyen"];
 function secretLine(id, field, index) {
   const value = h("div.value.mono", "••••••••••••");
   let shown = false;
-  const eye = iconButton("eye", "Afficher", async () => {
+  const eye = iconButton("eye", "Afficher", () => busy(eye, async () => {
     if (!shown) {
       const text = await attempt(() => invoke("reveal", { id, index }));
       if (text == null) return;
@@ -35,7 +35,7 @@ function secretLine(id, field, index) {
     eye.replaceChildren(icon(shown ? "hide" : "eye"));
     eye.title = shown ? "Masquer" : "Afficher";
     eye.setAttribute("aria-label", eye.title);
-  });
+  }));
   const weak = field.strength != null && field.strength < 3;
   return h("div.line",
     h("div", h("span.label", labelOf(field), weak && h("span.hint", HINTS[field.strength])), value),
@@ -78,10 +78,14 @@ function plainLine(id, field, index) {
     iconButton("copy", "Copier " + labelOf(field), () => copy("copy", { id, index })));
 }
 
+let drawing = 0;
 export async function renderItem(host, id) {
+  const mine = ++drawing;
+  // Une réponse plus ancienne, ou un formulaire ouvert depuis : ne plus rien dessiner.
+  const late = () => mine !== drawing || S.selected !== id || S.editing;
   const summary = S.items.find((i) => i.id === id);
   const item = await attempt(() => invoke("open", { id }));
-  if (!item || S.selected !== id || S.editing) return;
+  if (!item || late()) return;
   const page = h("div.page");
   if (item.kind === "unreadable") {
     page.append(h("div.note.bad", icon("clash"), h("div", h("b", "Cette fiche est illisible"),
@@ -103,6 +107,7 @@ export async function renderItem(host, id) {
     page.append(h("div.note.bad", icon("clash"), h("div", h("b", "Cette modification n'est pas envoyée. "), summary.error)));
   }
   if (summary?.conflict) page.append(await conflict(id));
+  if (late()) return;
   if (item.fields.length) {
     page.append(h("div.card", item.fields.map((f, i) => (f.kind === "totp" ? totpLine : f.secret ? secretLine : plainLine)(id, f, i))));
   }
@@ -169,7 +174,8 @@ function create(kind) {
 
 async function edit(id) {
   const opened = await attempt(() => invoke("edit", { id }));
-  if (opened) form(structuredClone(opened.item), async (item) => { await invoke("save", { id, opened, item }); return id; });
+  // Un second clic, ou une autre fiche choisie depuis : ne pas remplacer ce qui est à l'écran.
+  if (opened && !S.editing && S.selected === id) form(structuredClone(opened.item), async (item) => { await invoke("save", { id, opened, item }); return id; });
 }
 
 function form(item, save) {
@@ -217,12 +223,13 @@ function form(item, save) {
     if (id === undefined) return;
     // Quittée pendant l'enregistrement : ne rien changer à ce que la personne fait maintenant.
     if (!page.isConnected) return refresh();
-    S.editing = S.dirty = false;
+    endEditing();
+    S.selected = id;
     await refresh();
-    await select(id);
+    if (!S.editing && S.selected === id) await select(id);
     invoke("sync").then(() => refresh()).catch(() => {});
   };
-  const cancel = () => leave(() => { S.editing = false; renderDetail(); });
+  const cancel = () => leave(() => { endEditing(); renderDetail(); });
   const touch = () => (S.dirty = true);
   const page = h("form.page", { oninput: touch, onsubmit: (e) => { e.preventDefault(); submit(); }, onkeydown: (e) => {
     if (e.key === "Escape") cancel();
@@ -245,12 +252,16 @@ export function generator(use) {
   const meter = h("div.meter", h("i"), h("i"), h("i"), h("i"));
   const range = h("input", { type: "range", min: 8, max: 64, value: 20, "aria-label": "Longueur" });
   const size = h("span.small.soft");
-  let current = "";
+  let current = "", last = 0;
   const run = async () => {
+    const mine = ++last;
     size.textContent = recipe.length + (recipe.spoken ? " groupes" : " caractères");
-    current = (await attempt(() => invoke("generate", { recipe }))) || "";
+    const text = await attempt(() => invoke("generate", { recipe }));
+    if (mine !== last || !text) return; // un tirage plus récent est demandé
+    current = text;
     output.replaceChildren(...coloured(current));
-    meter.dataset.score = await invoke("strength", { password: current }).catch(() => 0);
+    const score = await invoke("strength", { password: text }).catch(() => 0);
+    if (mine === last) meter.dataset.score = score;
   };
   const option = (name, text) => h("label.check", h("input", { type: "checkbox", checked: true, onchange: (e) => { recipe[name] = e.target.checked; run(); } }), text);
   const symbols = option("symbols", "Symboles");
@@ -266,5 +277,5 @@ export function generator(use) {
   range.addEventListener("input", () => { recipe.length = Number(range.value); run(); });
   mode(false);
   return h("div.gen", output, meter, h("div.opts", seg, range, size), h("div.opts", option("digits", "Chiffres"), symbols),
-    h("div.opts", use ? button("Utiliser", () => use(current), "main") : button("Copier", () => copy("copy_text", { text: current }), "main", "copy"), button("Autre", run, "", "sync")));
+    h("div.opts", use ? button("Utiliser", () => current && use(current), "main") : button("Copier", () => current && copy("copy_text", { text: current }), "main", "copy"), button("Autre", run, "", "sync")));
 }
