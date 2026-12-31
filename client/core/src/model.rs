@@ -69,14 +69,27 @@ impl Item {
     /// Prépare l'enregistrement : garde les mots de passe remplacés par rapport à `before`.
     pub fn succeed(&mut self, before: Option<&Item>, now: &str) {
         self.updated_at = now.into();
-        let Some(before) = before else { return };
-        self.history = before.history.clone();
-        for old in before.fields.iter().filter(|f| f.name == "password" && !f.value.is_empty()) {
+        if let Some(before) = before {
+            self.absorb(before, now);
+        }
+    }
+
+    /// Reprend les mots de passe d'une version que celle-ci remplace : l'actuel et les anciens.
+    pub fn absorb(&mut self, other: &Item, now: &str) {
+        let mut all = other.history.clone();
+        all.append(&mut self.history);
+        // Du plus récent au plus ancien : les dates sont au même format, en temps universel.
+        all.sort_by(|a, b| b.until.cmp(&a.until));
+        for old in other.fields.iter().filter(|f| f.name == "password" && !f.value.is_empty()) {
             if !self.fields.iter().any(|f| f.name == "password" && f.value == old.value) {
-                self.history.insert(0, Former { value: old.value.clone(), until: now.into() });
+                all.insert(0, Former { value: old.value.clone(), until: now.into() });
             }
         }
-        self.history.truncate(HISTORY);
+        for former in all {
+            if self.history.len() < HISTORY && !self.history.iter().any(|h| h.value == former.value) {
+                self.history.push(former);
+            }
+        }
     }
 
     /// Ligne secondaire de la liste ; jamais un secret, un numéro de carte est réduit.

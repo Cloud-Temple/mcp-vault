@@ -117,24 +117,31 @@ impl Clipboard for SystemClipboard {
 pub(crate) type Copied = std::sync::Arc<std::sync::Mutex<(u64, Option<Zeroizing<String>>)>>;
 
 pub(crate) fn clear_now(board: &dyn Clipboard, copied: &Copied) {
-    if let Some(text) = crate::hold(copied).1.take() {
+    let mut last = crate::hold(copied);
+    if let Some(text) = last.1.take() {
         board.clear_if(&text);
     }
 }
 
-/// Efface plus tard, sur un autre fil, sauf si une autre valeur a été copiée entre-temps.
-pub(crate) fn clear_later(board: std::sync::Arc<dyn Clipboard>, copied: &Copied, text: Zeroizing<String>, after: Duration) {
+/// Copie, puis efface plus tard sur un autre fil, sauf si une autre valeur a été copiée
+/// entre-temps. Le verrou couvre la copie elle-même : la valeur suivie est toujours la dernière
+/// posée, même quand deux copies se croisent.
+pub(crate) fn copy_for(board: std::sync::Arc<dyn Clipboard>, copied: &Copied, text: Zeroizing<String>, after: Duration) -> Result<()> {
     let mine = {
         let mut last = crate::hold(copied);
+        board.copy(&text)?;
         *last = (last.0 + 1, Some(text));
         last.0
     };
     let copied = copied.clone();
     std::thread::spawn(move || {
         std::thread::sleep(after);
-        let text = Some(&mut *crate::hold(&copied)).filter(|last| last.0 == mine).and_then(|last| last.1.take());
-        if let Some(text) = text {
+        let mut last = crate::hold(&copied);
+        if last.0 == mine
+            && let Some(text) = last.1.take()
+        {
             board.clear_if(&text);
         }
     });
+    Ok(())
 }

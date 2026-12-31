@@ -172,7 +172,7 @@ def list_principals(org_id=None):
             " (SELECT max(d.last_seen_at)::text FROM vault_personal.devices d WHERE d.instance_id=p.instance_id"
             "   AND d.principal_id=p.principal_id) AS last_seen_at"
             " FROM vault_personal.principals p WHERE p.instance_id=%s AND (%s::uuid IS NULL OR p.org_id=%s)"
-            " ORDER BY p.display_name,p.principal_id LIMIT 5000", (_instance(), org_id, org_id)).fetchall()
+            " ORDER BY p.display_name,p.principal_id", (_instance(), org_id, org_id)).fetchall()
         return {"people": rows}
     return transaction(run, durable=False)
 
@@ -646,7 +646,7 @@ def sync(token_hash, epoch, since):
             head["branches"] = [r for r in rows if r["mutation_id"] != current]
         more = len(page) < len(heads)
         notices = conn.execute("SELECT recovery_id::text,created_at::text,downloaded_at::text FROM vault_personal.recoveries "
-                               "WHERE instance_id=%s AND principal_id=%s AND downloaded_at IS NOT NULL ORDER BY downloaded_at",
+                               "WHERE instance_id=%s AND principal_id=%s AND downloaded_at IS NOT NULL ORDER BY downloaded_at DESC LIMIT 50",
                                (_instance(), person["principal_id"])).fetchall()
         return {"epoch": meta["epoch"], "reset": reset, "items": page, "more": more,
                 "cursor": page[-1]["change_seq"] if more else person["seq"],

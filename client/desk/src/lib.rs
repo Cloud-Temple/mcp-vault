@@ -387,10 +387,11 @@ impl Desk {
             }
             "device_revoke" => {
                 let vault = self.vault()?;
+                let before = vault.key_generation()?;
                 let confirmed = vault.revoke_device(id()?)?;
                 // La clé du coffre est changée tout de suite, sans attendre le prochain passage.
                 self.sync(&vault);
-                json!({ "confirmed": confirmed, "rekeyed": hold(&self.problem).is_none() })
+                json!({ "confirmed": confirmed, "rekeyed": hold(&self.problem).is_none() && vault.key_generation()? > before })
             }
             "account_key" => value(self.vault()?.account_key()?.as_str()),
             "change_password" => {
@@ -527,8 +528,7 @@ impl Desk {
 
     fn copy(&self, text: Zeroizing<String>) -> Result<Value> {
         let seconds = hold(&self.settings).clipboard_seconds;
-        self.clipboard.copy(&text)?;
-        platform::clear_later(self.clipboard.clone(), &self.copied, text, Duration::from_secs(seconds.into()));
+        platform::copy_for(self.clipboard.clone(), &self.copied, text, Duration::from_secs(seconds.into()))?;
         Ok(json!({ "seconds": seconds }))
     }
 

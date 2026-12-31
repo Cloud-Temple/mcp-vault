@@ -893,3 +893,12 @@ async def test_retrait_copie_sans_que_la_tete_ait_suivi(banc, person, device, mo
     assert (await again.enroll(store.invite(ALICE, person)["code"])).status == 200
     store.revoke_device(ALICE, person, again.device_id)
     assert journal.flush() is True
+
+
+# ── Quatrième relecture ──────────────────────────────────────────────────────
+
+def test_inventaire_des_personnes_jamais_tronque(banc, person):
+    org = store.list_principals(None)["people"][0]["org_id"]
+    sql(banc, "INSERT INTO vault_personal.principals(instance_id,principal_id,org_id,vault_id,display_name,email) "
+              "SELECT 'banc',gen_random_uuid(),%s,gen_random_uuid(),'P'||n,'' FROM generate_series(1,5001) n", (org,))
+    assert len(store.list_principals(None)["people"]) == 5002

@@ -96,6 +96,16 @@ const click = async (text) => {
         await import(pathToFileURL(path.join(folder, 'app.js')));
         await settle();
         const submit = async () => { await root.querySelector('form').listeners.submit({ preventDefault() {} }); await settle(); };
+        // Mise en veille pendant la création : le coffre est déjà verrouillé quand la clé arrive.
+        const { enroll_create: created, unlock: opened } = answers;
+        answers.enroll_create = () => { stage = 'locked'; return { account_key: KEY }; };
+        await submit();
+        await submit();
+        assert(!$('#app').textContent.includes(KEY), 'clé de compte affichée alors que le coffre est déjà verrouillé');
+        answers.unlock = () => { stage = 'welcome'; return null; };  // retour au point de départ
+        await submit();
+        Object.assign(answers, { enroll_create: created, unlock: opened });
+
         await submit();          // lien d'invitation
         await submit();          // mot de passe maître
         assert($('#app').textContent.includes(KEY), 'la clé de compte aurait dû être montrée');

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -34,22 +35,29 @@ impl Keychain for Memory {
     }
 }
 
+/// `slow` : la prochaine copie rend la main tard, alors que la valeur est déjà posée.
 #[derive(Default)]
-struct Board(Mutex<String>);
+struct Board {
+    text: Mutex<String>,
+    slow: AtomicBool,
+}
 
 impl Board {
     fn now(&self) -> String {
-        self.0.lock().unwrap().clone()
+        self.text.lock().unwrap().clone()
     }
 }
 
 impl Clipboard for Board {
     fn copy(&self, text: &str) -> Result<()> {
-        *self.0.lock().unwrap() = text.into();
+        *self.text.lock().unwrap() = text.into();
+        if self.slow.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(400));
+        }
         Ok(())
     }
     fn clear_if(&self, text: &str) {
-        let mut now = self.0.lock().unwrap();
+        let mut now = self.text.lock().unwrap();
         if *now == text {
             now.clear();
         }
@@ -379,6 +387,23 @@ fn copie_effacee_sauf_si_autre_chose_a_ete_copie() {
 }
 
 #[test]
+fn deux_copies_croisees_ne_laissent_rien() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    post.board.slow.store(true, Ordering::SeqCst);
+    std::thread::scope(|threads| {
+        threads.spawn(|| post.ok("copy_text", json!({"text": "première"})));
+        while post.board.now() != "première" {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        post.ok("copy", json!({"id": id, "name": "password"}));
+    });
+    assert_eq!(post.board.now(), SECRET, "la dernière copie demandée l'emporte");
+    post.desk.leave();
+    assert_eq!(post.board.now(), "");
+}
+
+#[test]
 fn reglages_gardes_et_bornes() {
     let mut post = enrolled();
     let good = json!({"lock_minutes": 5, "clipboard_seconds": 60, "theme": "dark"});
@@ -459,11 +484,25 @@ fn retrait_d_un_poste_change_la_cle_aussitot() {
     let lost = devices.as_array().unwrap().iter().find(|d| d["name"] == "perdu").unwrap()["device_id"].clone();
     let generation = || banc("sql", json!({"query": "SELECT max(key_generation) FROM vault_personal.principals"}))["rows"][0][0].clone();
     let before = generation();
-    assert_eq!(post.ok("device_revoke", json!({ "id": lost }))["confirmed"], true);
+    assert_eq!(post.ok("device_revoke", json!({ "id": lost })), json!({"confirmed": true, "rekeyed": true}));
+    // Rejouée après une réponse perdue, la demande ne change plus la clé et ne le prétend pas.
+    assert_eq!(post.ok("device_revoke", json!({ "id": lost })), json!({"confirmed": true, "rekeyed": false}));
     assert_ne!(generation(), before);
     assert_eq!(other.ok("sync", json!({}))["problem"]["code"], "revoked");
     // Son travail reste lisible chez lui, et l'autre poste continue avec la nouvelle clé.
     assert_eq!(other.ok("reveal", json!({"id": id, "name": "password"})), SECRET);
     add(&post, "Après");
     assert_eq!(post.ok("sync", json!({}))["status"]["pending"], 0);
+
+    // Changement de clé impossible pour l'instant : le retrait vaut, mais rien n'est promis de plus.
+    let third = Post::new();
+    third.ok("enroll", json!({"link": post.ok("device_invite", json!({}))["link"], "server": "", "device_name": "troisième"}));
+    third.ok("enroll_join", json!({"master": MASTER, "account_key": post.ok("account_key", json!({}))}));
+    let unseen = add(&third, "Pas encore vue");
+    third.ok("sync", json!({}));
+    banc("sql", json!({"query": format!("UPDATE vault_personal.items SET change_seq=0 WHERE item_id='{unseen}'")}));
+    let devices = post.ok("devices", json!({}));
+    let lost = devices.as_array().unwrap().iter().find(|d| d["name"] == "troisième").unwrap()["device_id"].clone();
+    assert_eq!(post.ok("device_revoke", json!({ "id": lost })), json!({"confirmed": true, "rekeyed": false}));
+    assert_eq!(post.ok("state", json!({}))["problem"]["code"], "rekey_pending");
 }

@@ -396,6 +396,34 @@ fn deux_postes_hors_ligne_gardent_les_deux_versions() {
 }
 
 #[test]
+fn trancher_un_conflit_ne_perd_aucun_mot_de_passe() {
+    for keep in ["A2", "B2"] {
+        let a = first(&world());
+        let id = a.add(login("Banque", "origine")).unwrap();
+        a.clean();
+        let b = other(&a);
+        for (post, words) in [(&a, ["A1", "A2"]), (&b, ["B1", "B2"])] {
+            words.iter().for_each(|w| post.edit(id, w));
+            post.clean();
+        }
+        a.clean();
+        let branches = a.branches(id).unwrap();
+        let seen: Vec<Uuid> = branches.iter().map(|v| v.tag).collect();
+        let chosen = branches.into_iter().filter_map(|v| v.item).find(|i| password(i) == keep).unwrap();
+        a.resolve(id, chosen, false, &seen).unwrap();
+        a.clean();
+        b.clean();
+        let item = b.get(id).unwrap().item;
+        assert_eq!(password(&item), keep);
+        let mut old: Vec<&str> = item.history.iter().map(|h| h.value.as_str()).collect();
+        assert!(item.history.is_sorted_by(|x, y| x.until >= y.until), "du plus récent au plus ancien");
+        old.sort_unstable();
+        let expected: Vec<&str> = ["A1", "A2", "B1", "B2", "origine"].into_iter().filter(|w| *w != keep).collect();
+        assert_eq!(old, expected, "version gardée : {keep}");
+    }
+}
+
+#[test]
 fn resolution_pendant_qu_une_troisieme_version_arrive() {
     let a = first(&world());
     let id = a.add(login("Banque", "origine")).unwrap();
@@ -562,6 +590,39 @@ fn changement_de_cle_dont_la_reponse_se_perd() {
     a.clean();
     assert_eq!(a.passwords(), ["un", "deux"]);
     assert_eq!(sql("SELECT key_generation FROM vault_personal.principals"), json!([["2"]]));
+}
+
+#[test]
+fn changement_de_cle_toujours_refuse_est_annonce() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let (b, c) = (other(&a), other(&a));
+    let hidden = b.add(login("Écrite ailleurs", "deux")).unwrap();
+    b.clean();
+    a.revoke_device(c.account.device_id).unwrap();
+    // A n'a jamais toutes les fiches quand il propose la nouvelle clé : le vrai serveur la refuse.
+    let refused = Arc::new(Mutex::new(0));
+    let count = refused.clone();
+    a.line.on(move |_, path, answer| {
+        answer.map(|mut answer| {
+            if path.contains("sync") {
+                answer.body["items"].as_array_mut().unwrap().retain(|i| i["item_id"] != json!(hidden));
+            } else if path.contains("rekey") {
+                assert_eq!(answer.body["error_type"], "content_changed");
+                *count.lock().unwrap() += 1;
+            }
+            answer
+        })
+    });
+    assert_eq!(a.sync().unwrap_err().code(), "rekey_pending");
+    assert_eq!((*refused.lock().unwrap(), a.key_generation().unwrap()), (3, 1));
+    a.line.off();
+    sql("UPDATE vault_personal.items SET change_seq=change_seq+1000");
+    sql("UPDATE vault_personal.principals SET seq=seq+1000");
+    a.clean();
+    assert_eq!(a.key_generation().unwrap(), 2);
+    assert_eq!(a.passwords(), ["un", "deux"]);
 }
 
 #[test]
@@ -749,6 +810,59 @@ fn serveur_qui_envoie_trop_abandonne_avant_de_remplir_la_memoire() {
 }
 
 #[test]
+fn avis_du_serveur_bornes() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let flood = |count: usize, at: &'static str| {
+        a.line.on(move |_, path, answer| {
+            answer.map(|mut page| {
+                if path.contains("sync") {
+                    page.body["recoveries"] = (0..count).map(|_| json!({"recovery_id": Uuid::new_v4(), "downloaded_at": at})).collect();
+                }
+                page
+            })
+        });
+        a.sync().map(|s| s.notices.len()).map_err(|e| e.code().to_owned())
+    };
+    const AT: &str = "2026-12-31 10:00:00+00";
+    assert_eq!(flood(100_000, AT), Err("alert".into()));
+    assert_eq!(flood(1, Box::leak("x".repeat(1_000_000).into_boxed_str())), Err("alert".into()));
+    assert_eq!(a.status().unwrap().notices, [], "rien n'est gardé d'une page refusée");
+    // Peu à la fois, mais toujours de nouvelles.
+    assert_eq!((flood(50, AT), flood(50, AT), flood(50, AT)), (Ok(50), Ok(100), Err("alert".into())));
+    assert_eq!(a.status().unwrap().notices.len(), 100);
+    // La personne écarte les avis : le poste repart, sans réafficher les mêmes.
+    for notice in a.status().unwrap().notices {
+        a.dismiss_notice(&notice.id).unwrap();
+    }
+    a.line.off();
+    assert_eq!(a.clean().notices, []);
+}
+
+#[test]
+fn restaurations_annoncees_en_boucle_un_seul_avis() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    for _ in 0..3 {
+        a.line.on(|_, path, answer| {
+            answer.map(|mut page| {
+                if path.contains("sync") {
+                    page.body["epoch"] = json!(Uuid::new_v4());
+                }
+                page
+            })
+        });
+        let _ = a.sync();
+    }
+    a.line.off();
+    a.clean();
+    assert_eq!(a.status().unwrap().notices.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["server_restored"]);
+    assert_eq!(a.passwords(), ["un"]);
+}
+
+#[test]
 fn accuse_de_reception_mensonger_la_fiche_reste_proposee() {
     let a = first(&world());
     a.line.on(|method, path, answer| {
@@ -882,6 +996,9 @@ fn recuperation_par_les_porteurs_puis_nouvelle_cle() {
     // La personne est avertie, et la clé que les porteurs ont vue ne sert plus.
     let status = a.clean();
     assert!(status.notices.iter().any(|n| n.kind == "recovered"));
+    // Écarté, l'avis ne revient pas tant que le serveur répète la même récupération.
+    status.notices.iter().for_each(|n| a.dismiss_notice(&n.id).unwrap());
+    assert_eq!(a.clean().notices, []);
     a.edit(id, "après");
     a.clean();
     let later = banc("recovery", json!({"principal_id": world.principal}))["export"].take();

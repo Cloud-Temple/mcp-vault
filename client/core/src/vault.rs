@@ -153,6 +153,12 @@ pub struct Proposal {
     pub item: Option<Item>,
 }
 
+#[derive(Deserialize)]
+struct Recovery {
+    recovery_id: Uuid,
+    downloaded_at: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Notice {
     pub id: String,
@@ -205,6 +211,9 @@ pub struct Vault {
 /// Un coffre plein (64 Mio, 60 000 versions) et ses marqueurs, avec de la marge : rien n'est
 /// appliqué avant la dernière page, tout est donc en mémoire.
 const PULL_WEIGHT: usize = 256 * 1024 * 1024;
+
+/// Le serveur annonce au plus 50 récupérations ; au-delà de cent avis en attente, il ment.
+const MAX_NOTICES: usize = 100;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
@@ -586,11 +595,12 @@ impl Vault {
         self.write(id, opened.item.clone(), trashed, Some(&opened), Vec::new())
     }
 
-    /// Retient `item` et écarte les autres versions que la personne a VUES (`seen`).
-    pub fn resolve(&self, id: Uuid, item: Item, trashed: bool, seen: &[Uuid]) -> Result<()> {
+    /// Retient `item` et écarte les autres versions que la personne a VUES (`seen`). Leurs mots de
+    /// passe restent dans l'historique : un mauvais choix se rattrape.
+    pub fn resolve(&self, id: Uuid, mut item: Item, trashed: bool, seen: &[Uuid]) -> Result<()> {
         let (opened, resolves) = {
             let inner = self.lock_inner();
-            inner.opened()?;
+            let (open, vault) = (inner.opened()?, inner.account()?.vault_id);
             let row = row(&inner.db, id)?.ok_or_else(|| Error::invalid("Fiche inconnue"))?;
             if !outbox(&inner.db, Some(id))?.is_empty() {
                 return Err(Error::invalid("Une modification de cette fiche est en cours d'envoi : réessayer après la synchronisation"));
@@ -599,7 +609,11 @@ impl Vault {
             if !seen.contains(&current.mutation_id) {
                 return Err(Error::invalid("Cette fiche vient de changer : relire les versions"));
             }
-            let resolves = row.branches.iter().map(|b| b.mutation_id).filter(|m| seen.contains(m)).collect();
+            let dropped: Vec<_> = row.branches.iter().filter(|b| seen.contains(&b.mutation_id)).collect();
+            for branch in dropped.iter().filter_map(|b| b.open(&open.key, vault, id)) {
+                item.absorb(&branch, &now());
+            }
+            let resolves = dropped.iter().map(|b| b.mutation_id).collect();
             (Opened { item: Item::default(), tag: current.mutation_id, base: Some((row.epoch, row.revision)) }, resolves)
         };
         self.write(id, item, trashed, Some(&opened), resolves)
@@ -762,20 +776,22 @@ impl Vault {
 
         let tx = db.transaction()?;
         let mut notices: Vec<Notice> = get(&tx, "notices")?.unwrap_or_default();
-        let mut notified: BTreeSet<String> = get(&tx, "notified")?.unwrap_or_default();
-        let mut notify = |id: String, kind: &str, at: String| {
-            if notified.insert(id.clone()) {
-                notices.push(Notice { id, kind: kind.into(), at });
-            }
-        };
         if restored {
             // Toujours montré : un serveur malveillant pourrait s'en servir pour revenir en arrière.
-            notify(format!("epoch-{}", cursor.0.unwrap_or_default()), "server_restored", now());
+            // Un seul à la fois : le dernier dit tout.
+            notices.retain(|n| n.kind != "server_restored");
+            notices.push(Notice { id: format!("epoch-{}", cursor.0.unwrap_or_default()), kind: "server_restored".into(), at: now() });
         }
-        for recovery in page["recoveries"].as_array().into_iter().flatten() {
-            if let Some(id) = recovery["recovery_id"].as_str() {
-                notify(format!("recovery-{id}"), "recovered", recovery["downloaded_at"].as_str().unwrap_or_default().into());
-            }
+        // Le serveur rend à chaque fois ses dernières récupérations : seules celles-là sont à retenir.
+        let recoveries: Vec<Recovery> = serde_json::from_value(page["recoveries"].clone())
+            .map_err(|_| Error::Alert("page de synchronisation illisible".into()))?;
+        let already: BTreeSet<Uuid> = get(&tx, "notified")?.unwrap_or_default();
+        let notified: BTreeSet<Uuid> = recoveries.iter().map(|r| r.recovery_id).collect();
+        for recovery in recoveries.iter().filter(|r| !already.contains(&r.recovery_id)) {
+            notices.push(Notice { id: format!("recovery-{}", recovery.recovery_id), kind: "recovered".into(), at: recovery.downloaded_at.clone() });
+        }
+        if recoveries.len() > MAX_NOTICES || notices.len() > MAX_NOTICES || recoveries.iter().any(|r| r.downloaded_at.len() > 40) {
+            return Err(Error::Alert("le serveur annonce un nombre anormal de récupérations".into()));
         }
 
         let mut touched: BTreeSet<Uuid> = found.keys().copied().collect();
@@ -1049,7 +1065,19 @@ impl Vault {
                 Err(other) => return Err(other),
             }
         }
+        if get::<bool>(&self.lock_inner().db, "rekey_wanted")?.unwrap_or(false) {
+            return Err(Error::Refused {
+                status: 409,
+                reason: "rekey_pending".into(),
+                message: "La clé du coffre n'a pas encore pu être changée : un autre poste écrivait en même temps. Nouvel essai à la prochaine synchronisation".into(),
+            });
+        }
         Ok(())
+    }
+
+    /// Augmente à chaque changement de clé réussi.
+    pub fn key_generation(&self) -> Result<u32> {
+        Ok(self.lock_inner().keys()?.key_generation)
     }
 
     pub fn change_password(&self, old: &str, new: &str, kdf: KdfParameters) -> Result<()> {

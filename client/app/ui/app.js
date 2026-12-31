@@ -84,6 +84,7 @@ function create(found) {
       const { account_key } = await invoke("enroll_create", { master: master.value });
       // Coffre ouvert : la surveillance du verrouillage retirera aussi l'écran de la clé.
       S.app = await invoke("state");
+      if (S.app.stage !== "unlocked") return boot();  // Verrouillé entre-temps, par exemple par une mise en veille.
       kit(account_key);
     }));
 }
