@@ -53,7 +53,7 @@ pub struct Former {
     pub until: String,
 }
 
-const HISTORY: usize = 20;
+pub const HISTORY: usize = 20;
 
 /// Au-delà, un poste resté absent pendant plus de 32 écritures sur une même fiche verra sa version
 /// proposée alors qu'elle est bien remplacée : une question de trop, jamais une perte.

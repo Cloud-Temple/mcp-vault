@@ -8,10 +8,11 @@ use std::io::{Cursor, Read};
 
 use serde::Serialize;
 use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
-use crate::model::{Field, Item, fold};
+use crate::model::{Field, Former, HISTORY, Item, fold};
 
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Un coffre n'en admet pas davantage (`store.MAX_ITEMS`).
@@ -29,6 +30,8 @@ pub struct Imported {
     /// Lignes ou fiches non reprises, avec leur titre quand il est connu.
     pub skipped: Vec<String>,
     pub attachments: usize,
+    /// Clés d'accès (passkeys), types inconnus et anciens mots de passe au-delà de vingt.
+    pub omitted: usize,
     #[serde(skip)]
     weight: usize,
 }
@@ -52,6 +55,22 @@ fn add(item: &mut Item, name: &str, kind: &str, label: &str, value: &str) {
     }
 }
 
+/// Anciens mots de passe, le plus récent d'abord. Dates remises au format du coffre, qui les compare.
+fn history<'a>(out: &mut Imported, item: &mut Item, old: impl Iterator<Item = (&'a str, Option<time::OffsetDateTime>)>) {
+    let mut all: Vec<_> = old.filter(|(value, _)| !value.is_empty()).collect();
+    all.sort_by_key(|(_, until)| std::cmp::Reverse(*until));
+    out.omitted += all.len().saturating_sub(HISTORY);
+    item.history = all.into_iter().take(HISTORY).map(|(value, until)| Former { value: Zeroizing::new(value.into()), until: written(until) }).collect();
+}
+
+fn written(date: Option<time::OffsetDateTime>) -> String {
+    date.and_then(|d| d.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()).unwrap_or_default()
+}
+
+fn list<'a>(value: &'a Value, name: &str) -> impl Iterator<Item = &'a Value> {
+    value[name].as_array().into_iter().flatten()
+}
+
 fn str_of<'a>(value: &'a Value, name: &str) -> &'a str {
     value[name].as_str().unwrap_or_default()
 }
@@ -62,6 +81,7 @@ fn finish(out: &mut Imported, mut item: Item) -> Result<()> {
         return Err(Error::invalid(format!("Fichier refusé : une fiche compte plus de {MAX_PARTS} champs ou étiquettes")));
     }
     out.weight += item.title.len() + item.notes.len() + item.tags.iter().map(String::len).sum::<usize>();
+    out.weight += item.history.iter().map(|h| h.value.len()).sum::<usize>();
     out.weight += item.fields.iter().map(|f| f.label.len() + f.value.len()).sum::<usize>();
     if out.weight > MAX_WEIGHT || out.items.len() + out.skipped.len() >= MAX_ITEMS {
         return Err(Error::invalid(format!("Trop de contenu pour un seul import ({MAX_ITEMS} fiches au plus) : l'exporter en plusieurs fois")));
@@ -69,7 +89,7 @@ fn finish(out: &mut Imported, mut item: Item) -> Result<()> {
     if item.title.trim().is_empty() {
         item.title = item.host().unwrap_or_else(|| "Sans titre".into());
     }
-    if item.fields.is_empty() && item.notes.trim().is_empty() {
+    if item.fields.is_empty() && item.notes.trim().is_empty() && item.history.is_empty() {
         out.skipped.push(item.title);
     } else {
         out.items.push(item);
@@ -138,15 +158,19 @@ fn bitwarden(text: &str) -> Result<Imported> {
         return Err(Error::invalid("Export Bitwarden chiffré : refaire l'export au format JSON non chiffré"));
     }
     let entries = root["items"].as_array().ok_or_else(|| Error::invalid("JSON non reconnu : export Bitwarden attendu"))?;
+    // Un export d'organisation range ses fiches dans des collections, une personne dans des dossiers.
     let folders: HashMap<&str, &str> =
-        root["folders"].as_array().into_iter().flatten().filter_map(|f| Some((f["id"].as_str()?, f["name"].as_str()?))).collect();
+        list(&root, "folders").chain(list(&root, "collections")).filter_map(|f| Some((f["id"].as_str()?, f["name"].as_str()?))).collect();
     let mut out = Imported::default();
     for entry in entries {
         let mut item = Item {
             title: str_of(entry, "name").into(),
             favorite: entry["favorite"] == true,
             notes: Zeroizing::new(str_of(entry, "notes").into()),
-            tags: entry["folderId"].as_str().and_then(|id| folders.get(id)).map(|name| (*name).to_owned()).into_iter().collect(),
+            tags: std::iter::once(&entry["folderId"])
+                .chain(list(entry, "collectionIds").take(MAX_PARTS))
+                .filter_map(|id| folders.get(id.as_str()?).map(|name| (*name).to_owned()))
+                .collect(),
             ..Default::default()
         };
         item.kind = match entry["type"].as_u64() {
@@ -158,6 +182,7 @@ fn bitwarden(text: &str) -> Result<Imported> {
                     add(&mut item, "url", "url", "", str_of(uri, "uri"));
                 }
                 add(&mut item, "totp", "totp", "", str_of(login, "totp"));
+                out.omitted += list(login, "fido2Credentials").count();
                 "login"
             }
             Some(3) => {
@@ -169,6 +194,7 @@ fn bitwarden(text: &str) -> Result<Imported> {
                     add(&mut item, "expiry", "text", "", &format!("{month:0>2}/{year}"));
                 }
                 add(&mut item, "cvv", "secret", "", str_of(card, "code"));
+                add(&mut item, "", "text", "Marque", str_of(card, "brand"));
                 "card"
             }
             Some(5) => {
@@ -176,7 +202,9 @@ fn bitwarden(text: &str) -> Result<Imported> {
                 add(&mut item, "public_key", "text", "", str_of(&entry["sshKey"], "publicKey"));
                 "key"
             }
-            _ => {
+            kind => {
+                // 2 : note, 4 : identité. Un type plus récent garde ses notes et ses champs libres.
+                out.omitted += usize::from(!matches!(kind, Some(2 | 4)));
                 for (name, value) in entry["identity"].as_object().into_iter().flatten() {
                     add(&mut item, "", "text", name, value.as_str().unwrap_or_default());
                 }
@@ -190,6 +218,8 @@ fn bitwarden(text: &str) -> Result<Imported> {
             add(&mut item, "", kind, str_of(field, "name"), str_of(field, "value"));
         }
         out.attachments += entry["attachments"].as_array().map_or(0, Vec::len);
+        let old = list(entry, "passwordHistory");
+        history(&mut out, &mut item, old.map(|h| (str_of(h, "password"), time::OffsetDateTime::parse(str_of(h, "lastUsedDate"), &Rfc3339).ok())));
         finish(&mut out, item)?;
     }
     Ok(out)
@@ -208,9 +238,16 @@ fn one_password(bytes: &[u8]) -> Result<Imported> {
     let root: Value = crate::json::parse(data.as_bytes()).ok_or_else(bad)?;
     let mut out = Imported::default();
     let accounts = root["accounts"].as_array().ok_or_else(bad)?;
-    for vault in accounts.iter().flat_map(|a| a["vaults"].as_array().into_iter().flatten()) {
-        for entry in vault["items"].as_array().into_iter().flatten() {
-            finish(&mut out, one_password_item(entry))?;
+    // Plusieurs coffres deviennent des étiquettes ; un seul n'apprend rien.
+    let several = accounts.iter().flat_map(|a| list(a, "vaults")).nth(1).is_some();
+    for vault in accounts.iter().flat_map(|a| list(a, "vaults")) {
+        let name = str_of(&vault["attrs"], "name");
+        for entry in list(vault, "items") {
+            let mut item = one_password_item(&mut out, entry);
+            if several && !name.is_empty() && !item.tags.iter().any(|t| t == name) {
+                item.tags.push(name.into());
+            }
+            finish(&mut out, item)?;
             let files = entry["details"]["sections"].as_array().into_iter().flatten();
             out.attachments += usize::from(entry["details"]["documentAttributes"].is_object())
                 + files.flat_map(|s| s["fields"].as_array().into_iter().flatten()).filter(|f| f["value"]["file"].is_object()).count();
@@ -219,7 +256,7 @@ fn one_password(bytes: &[u8]) -> Result<Imported> {
     Ok(out)
 }
 
-fn one_password_item(entry: &Value) -> Item {
+fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
     let (overview, details) = (&entry["overview"], &entry["details"]);
     let mut item = Item {
         title: str_of(overview, "title").into(),
@@ -239,10 +276,15 @@ fn one_password_item(entry: &Value) -> Item {
         match str_of(field, "designation") {
             "username" => add(&mut item, "username", "text", "", str_of(field, "value")),
             "password" => add(&mut item, "password", "secret", "", str_of(field, "value")),
+            // Autre champ du formulaire du site ; ni case à cocher, ni bouton, ni choix.
+            _ if !["C", "B", "I", "S"].contains(&str_of(field, "fieldType")) => add(&mut item, "", "secret", str_of(field, "name"), str_of(field, "value")),
             _ => {}
         }
     }
     add(&mut item, "password", "secret", "", str_of(details, "password"));
+    out.omitted += usize::from(details["passkey"].is_object());
+    let old = list(details, "passwordHistory");
+    history(out, &mut item, old.map(|h| (str_of(h, "value"), h["time"].as_i64().and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok()))));
     let urls = overview["urls"].as_array().filter(|u| !u.is_empty());
     match urls {
         Some(urls) => urls.iter().for_each(|u| add(&mut item, "url", "url", "", str_of(u, "url"))),
@@ -267,7 +309,12 @@ fn one_password_item(entry: &Value) -> Item {
                 Value::Object(object) if kind == "address" => {
                     object.values().filter_map(Value::as_str).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(", ")
                 }
-                Value::Object(_) | Value::Null => continue,
+                Value::Null => continue,
+                Value::Object(_) => {
+                    // Un fichier est déjà compté parmi les pièces jointes.
+                    out.omitted += usize::from(kind != "file");
+                    continue;
+                }
                 other => other.to_string(),
             };
             let (name, shape) = match (kind.as_str(), str_of(field, "id")) {
@@ -321,6 +368,40 @@ mod tests {
         assert!(out.items[1].tags.is_empty());
         assert_eq!((out.items[2].field("expiry"), out.items[2].subtitle()), (Some("03/2030"), "•••• 1111".into()));
         assert!(read(br#"{"encrypted":true,"items":[]}"#).is_err());
+    }
+
+    /// Rien n'est écarté en silence : repris, ou compté pour que la personne garde l'ancien coffre.
+    #[test]
+    fn ce_qui_accompagne_une_fiche_est_repris_ou_annonce() {
+        let former = |item: &Item| item.history.iter().map(|h| (h.value.to_string(), h.until.clone())).collect::<Vec<_>>();
+        let pair = |value: &str, until: &str| (value.to_owned(), until.to_owned());
+        let text = r#"{"collections":[{"id":"c","name":"Équipe"}],"items":[
+          {"type":1,"name":"Site","collectionIds":["c"],"login":{"username":"u","password":"p","fido2Credentials":[{"credentialId":"x"}]},
+           "passwordHistory":[{"lastUsedDate":"2023-01-02T03:04:05.000Z","password":"vieux"},{"lastUsedDate":"2024-01-02T05:04:05+02:00","password":"ancien"}]},
+          {"type":3,"name":"Carte","card":{"number":"4","brand":"Visa"}},
+          {"type":9,"name":"Futur","notes":"n"},
+          {"type":2,"name":"Seulement un ancien","passwordHistory":[{"lastUsedDate":null,"password":"seul"}]}]}"#;
+        let out = read(text.as_bytes()).unwrap();
+        assert_eq!(former(&out.items[0]), [pair("ancien", "2024-01-02T03:04:05Z"), pair("vieux", "2023-01-02T03:04:05Z")]);
+        assert_eq!((out.items[0].tags.as_slice(), out.items.len()), (["Équipe".to_owned()].as_slice(), 4));
+        assert!(out.items[1].fields.iter().any(|f| f.value.as_str() == "Visa"));
+        assert_eq!(former(&out.items[3]), [pair("seul", "")]);
+        assert_eq!(out.omitted, 2, "une clé d'accès et une fiche d'un type inconnu");
+
+        let old: Vec<String> = (1..=25).map(|n| format!(r#"{{"value":"p{n}","time":{n}}}"#)).collect();
+        let data = format!(r#"{{"accounts":[{{"vaults":[{{"attrs":{{"name":"Privé"}},"items":[{{"categoryUuid":"001","overview":{{"title":"Site"}},"details":{{
+            "loginFields":[{{"designation":"password","value":"p"}},{{"name":"code_client","value":"123","fieldType":"T"}},{{"name":"rester","value":"✓","fieldType":"C"}}],
+            "passkey":{{"credentialId":"x"}},"passwordHistory":[{}],
+            "sections":[{{"fields":[{{"title":"lien","value":{{"inconnu":{{"a":1}}}}}},{{"title":"scan","value":{{"file":{{"fileName":"a"}}}}}}]}}]}}}}]}},{{"attrs":{{"name":"Travail"}},"items":[]}}]}}]}}"#, old.join(","));
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("export.data", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+        let out = read(&zip.finish().unwrap().into_inner()).unwrap();
+        let site = &out.items[0];
+        assert_eq!((former(site).len(), &former(site)[0]), (20, &pair("p25", "1970-01-01T00:00:25Z")));
+        assert_eq!(site.tags, ["Privé"]);
+        assert_eq!(site.fields.iter().filter(|f| f.name.is_empty()).map(|f| (f.label.as_str(), f.value.as_str(), f.is_secret())).collect::<Vec<_>>(), [("code_client", "123", true)]);
+        assert_eq!((out.omitted, out.attachments), (5 + 2, 1), "cinq anciens mots de passe, une clé d'accès, un type inconnu");
     }
 
     /// Un nom écrit une fois dans le fichier est recopié dans chaque fiche : 1,5 Mio en demanderait 10 000.

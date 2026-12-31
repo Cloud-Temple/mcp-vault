@@ -66,7 +66,8 @@ pub struct Desk {
     kdf: fn() -> mcp_vault_core::crypto::Result<KdfParameters>,
     vault: Mutex<Option<Arc<Vault>>>,
     enrollment: Mutex<Option<Enrollment>>,
-    imported: Mutex<Vec<Item>>,
+    /// Dernier fichier lu, avec le numéro de l'aperçu montré à la personne.
+    imported: Mutex<Option<(Uuid, Vec<Item>)>>,
     settings: Mutex<Settings>,
     clock: Mutex<Clock>,
     problem: Mutex<Option<Value>>,
@@ -149,7 +150,7 @@ impl Desk {
             kdf: KdfParameters::generate,
             vault: Mutex::new(None),
             enrollment: Mutex::new(None),
-            imported: Mutex::new(Vec::new()),
+            imported: Mutex::new(None),
             settings: Mutex::new(settings),
             clock: Mutex::new(Clock { active: Instant::now(), beat: SystemTime::now(), synced: None }),
             problem: Mutex::new(None),
@@ -260,7 +261,7 @@ impl Desk {
         // D'abord la session : une copie qui attend son tour doit déjà la voir périmée.
         self.session.fetch_add(1, Ordering::SeqCst);
         vault.lock();
-        hold(&self.imported).clear();
+        *hold(&self.imported) = None;
     }
 
     /// Une panne de réseau n'est pas une erreur pour la personne : son travail est déjà gardé.
@@ -433,7 +434,7 @@ impl Desk {
             }
 
             "import_read" => return self.import_read(session, &secret(args, "data")?),
-            "import_run" => return self.import_run(),
+            "import_run" => return self.import_run(arg(args, "import")?),
 
             command if command.starts_with("service_") => return self.service(session, command, args),
             _ => return Err(Error::invalid("Commande inconnue")),
@@ -537,7 +538,7 @@ impl Desk {
                 }
                 vault.forget(&self.path())?;
                 self.session.fetch_add(1, Ordering::SeqCst);
-                hold(&self.imported).clear();
+                *hold(&self.imported) = None;
                 *hold(&self.problem) = None;
                 Ok(Value::Null)
             }
@@ -609,7 +610,9 @@ impl Desk {
         let print = |item: &Item| {
             let mut fields: Vec<[&str; 4]> = item.fields.iter().map(|f| [&f.name, &f.label, &f.kind, f.value.as_str()]).collect();
             fields.sort_unstable();
-            value((&item.kind, &item.title, fields, &item.notes)).to_string()
+            // Un ancien mot de passe que seule une des deux fiches garde serait perdu.
+            let former: std::collections::BTreeSet<&str> = item.history.iter().map(|h| h.value.as_str()).collect();
+            value((&item.kind, &item.title, fields, &item.notes, former)).to_string()
         };
         // Déjà dans le coffre (None), ou à cette place dans la liste gardée.
         let mut seen = std::collections::HashMap::new();
@@ -643,19 +646,22 @@ impl Desk {
         for item in &found.items {
             *kinds.entry(&item.kind).or_default() += 1;
         }
-        let out = json!({"count": found.items.len(), "duplicates": total - found.items.len(), "kinds": kinds,
-                         "skipped": found.skipped, "attachments": found.attachments});
+        let id = Uuid::new_v4();
+        let out = json!({"import": id, "count": found.items.len(), "duplicates": total - found.items.len(), "kinds": kinds,
+                         "skipped": found.skipped, "attachments": found.attachments, "omitted": found.omitted});
         let mut waiting = hold(&self.imported);
         if !self.still(session) {
             return Err(Error::Locked);
         }
-        *waiting = found.items;
+        *waiting = Some((id, found.items));
         Ok(out)
     }
 
-    fn import_run(&self) -> Result<Value> {
+    /// `id` : l'aperçu que la personne accepte. Un autre fichier a pu être lu depuis.
+    fn import_run(&self, id: Uuid) -> Result<Value> {
         let vault = self.vault()?;
-        let items = std::mem::take(&mut *hold(&self.imported));
+        let accepted = hold(&self.imported).take_if(|(shown, _)| *shown == id);
+        let (_, items) = accepted.ok_or_else(|| Error::invalid("Cet aperçu ne vaut plus : choisir de nouveau le fichier"))?;
         let (mut added, mut refused) = (0, Vec::new());
         for item in items {
             let title = item.title.clone();

@@ -192,11 +192,13 @@ function importFile() {
       dialog(found.count ? `${found.count} fiches à importer` : "Rien de nouveau", kinds, h("div",
         found.duplicates > 0 && h("p", `${found.duplicates} déjà présentes, ignorées.`),
         found.attachments > 0 && h("div.note.warn", icon("info"), h("div", `${found.attachments} pièces jointes ne sont pas reprises. Gardez-les ailleurs avant d'effacer l'ancien coffre.`)),
+        found.omitted > 0 && h("div.note.warn", icon("info"), h("div", `${found.omitted} éléments ne sont pas repris : clés d'accès, types inconnus ou très anciens mots de passe. Gardez l'ancien coffre tant qu'ils vous servent.`)),
         found.skipped.length > 0 && h("p", `Sans contenu, non reprises : ${found.skipped.slice(0, 8).join(", ")}${found.skipped.length > 8 ? "…" : ""}`),
         h("p.soft.small", "Après l'import, effacez le fichier : il contient vos mots de passe en clair.")),
       found.count ? [["Annuler"], ["Importer", async () => {
-        const done = await attempt(() => invoke("import_run"));
-        if (done) toast(`${done.added} fiches importées` + (done.refused.length ? `, ${done.refused.length} refusées` : ""), done.refused.length > 0);
+        const done = await attempt(() => invoke("import_run", { import: found.import }));
+        if (!done) return;
+        toast(`${done.added} fiches importées` + (done.refused.length ? `, ${done.refused.length} refusées` : ""), done.refused.length > 0);
         await go("all");
         invoke("sync").then(() => refresh()).catch(() => {});
       }, "main"]] : [["Fermer"]]);

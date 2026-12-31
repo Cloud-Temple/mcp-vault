@@ -479,14 +479,14 @@ fn connexion_de_service_tardive_sans_effet() {
     assert_eq!((reopened.unwrap_err().as_str(), kept()), ("locked", None));
     // Fichier lu, puis poste oublié : rien n'en reste en mémoire pour le compte suivant.
     let csv = "name,url,username,password,note\nAutre,https://a.test,b,c,\n";
-    post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }));
+    let shown = post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }))["import"].clone();
     // « Oublier ce poste » attend qu'aucune commande ne puisse plus réécrire le trousseau.
     let _ = during(&|| assert_eq!(post.code("forget", json!({ "confirm": "oublier ce poste" })), "invalid"));
     post.ok("forget", json!({ "confirm": "oublier ce poste" }));
     assert!(post.keychain.0.lock().unwrap().is_empty());
     post.ok("enroll", json!({"link": invitation(), "server": "", "device_name": "p"}));
     post.ok("enroll_create", json!({ "master": MASTER }));
-    assert_eq!(post.ok("import_run", json!({}))["added"], 0);
+    assert_eq!(post.code("import_run", json!({ "import": shown })), "invalid");
 }
 
 #[test]
@@ -664,15 +664,49 @@ fn import_rejoue_sans_doublon() {
     let found = read();
     assert_eq!((&found["count"], &found["duplicates"]), (&json!(2), &json!(1)));
     assert_eq!(post.ok("list", json!({ "query": "" })).as_array().unwrap().len(), 1, "rien n'est ajouté avant l'accord");
-    assert_eq!(post.ok("import_run", json!({})), json!({"added": 2, "refused": []}));
-    assert_eq!(read()["count"], 0);
-    assert_eq!(post.ok("import_run", json!({}))["added"], 0);
+    assert_eq!(post.ok("import_run", json!({ "import": found["import"] })), json!({"added": 2, "refused": []}));
+    assert_eq!(post.code("import_run", json!({ "import": found["import"] })), "invalid", "accepté une seule fois");
+    let found = read();
+    assert_eq!(found["count"], 0);
+    assert_eq!(post.ok("import_run", json!({ "import": found["import"] }))["added"], 0);
     // Un fichier lu puis un verrouillage : les mots de passe lus ne restent pas en attente.
     let csv = "name,url,username,password,note\nAutre,https://a.test,b,c,\n";
-    post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }));
+    let shown = post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }))["import"].clone();
     post.ok("lock", json!({}));
     post.ok("unlock", json!({ "master": MASTER }));
-    assert_eq!(post.ok("import_run", json!({}))["added"], 0);
+    assert_eq!(post.code("import_run", json!({ "import": shown })), "invalid");
+}
+
+/// Deux fichiers lus coup sur coup : accepter l'aperçu du premier n'importe pas le second.
+#[test]
+fn import_de_l_apercu_accepte_et_de_lui_seul() {
+    let post = enrolled();
+    let [first, second] = ["Premier", "Second"].map(|name| {
+        let csv = format!("name,url,username,password,note\n{name},https://a.test,b,c,\n");
+        post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }))["import"].clone()
+    });
+    let titles = || post.ok("list", json!({ "query": "" })).as_array().unwrap().iter().map(|i| i["title"].clone()).collect::<Vec<_>>();
+    assert_eq!(post.code("import_run", json!({ "import": first })), "invalid");
+    assert!(titles().is_empty());
+    assert_eq!(post.ok("import_run", json!({ "import": second }))["added"], 1);
+    assert_eq!(titles(), ["Second"]);
+}
+
+/// Deux fiches identiques, sauf un ancien mot de passe que seule l'une garde.
+#[test]
+fn import_garde_chaque_ancien_mot_de_passe() {
+    let post = enrolled();
+    let entry = |old: Value| json!({"type": 1, "name": "Forum", "login": {"username": "alex", "password": "actuel"}, "passwordHistory": old});
+    let old = json!([{"lastUsedDate": "2024-01-02T03:04:05.000Z", "password": "ancien"}]);
+    let file = json!({"encrypted": false, "items": [entry(json!([])), entry(old.clone()), entry(old)]});
+    let read = || post.ok("import_read", json!({ "data": encode(file.to_string().as_bytes()) }));
+    let found = read();
+    assert_eq!((&found["count"], &found["duplicates"]), (&json!(2), &json!(1)));
+    post.ok("import_run", json!({ "import": found["import"] }));
+    assert_eq!(read()["count"], 0, "relu après enregistrement, l'historique est toujours là");
+    let shown: Vec<Value> = post.ok("list", json!({ "query": "" })).as_array().unwrap().iter().map(|i| i["id"].clone()).collect();
+    let kept = shown.iter().find(|id| !post.ok("open", json!({ "id": id }))["history"].as_array().unwrap().is_empty()).expect("historique perdu");
+    assert_eq!(post.ok("reveal", json!({ "id": kept, "history": 0 })), "ancien");
 }
 
 #[test]
@@ -684,7 +718,7 @@ fn import_d_une_fiche_rangee_dans_deux_dossiers() {
                       "items": [entry("a", false), entry("b", true)]});
     let found = post.ok("import_read", json!({ "data": encode(file.to_string().as_bytes()) }));
     assert_eq!((&found["count"], &found["duplicates"]), (&json!(1), &json!(1)));
-    post.ok("import_run", json!({}));
+    post.ok("import_run", json!({ "import": found["import"] }));
     let list = post.ok("list", json!({ "query": "" }));
     assert_eq!((&list[0]["tags"], &list[0]["favorite"]), (&json!(["Perso", "Travail"]), &json!(true)));
 }

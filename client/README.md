@@ -13,7 +13,8 @@ aussi sans réseau. Mise en service côté serveur : [docs/coffres-personnels.md
 2. **Imprimer ou noter la clé de compte.** Elle est demandée avec le mot de passe maître sur tout nouveau poste.
    Sans poste ouvert, perdre l'un des deux impose une [récupération](../docs/coffres-personnels.md#récupérer-un-coffre).
 3. Importer ses fiches : 1Password (`.1pux`), Bitwarden (`.json` non chiffré) ou CSV. Le fichier exporté est en
-   clair : l'effacer ensuite.
+   clair : l'effacer ensuite. Pièces jointes, clés d'accès (passkeys) et types inconnus ne sont pas repris :
+   l'application les compte avant l'import, garder l'ancien coffre tant qu'ils servent.
 
 | Présent | Absent |
 |---|---|

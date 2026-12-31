@@ -61,13 +61,14 @@ const answers = {
         account: { display_name: 'Dominique', org_name: 'Exemple', email: '', server: 'https://v.test' },
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
-    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
+    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
     enroll: () => ({ exists: false, escrow_checked: true, account: { org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
     enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; },
     unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
 };
 let reader = null;          // lecture de fichier en cours
 const asked = [];           // commandes reçues
+let sent = null;            // paramètres de la dernière demande d'import
 let held = null;            // commande dont la réponse est retenue
 let release = () => {};
 const define = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -79,7 +80,8 @@ define('addEventListener', () => {});
 define('requestAnimationFrame', () => {});
 define('setInterval', (fn) => { tick = fn; return 0; });
 define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
-define('window', { __TAURI__: { core: { invoke: async (_, { command }) => {
+define('window', { __TAURI__: { core: { invoke: async (_, { command, args }) => {
+    if (command === 'import_run') sent = args;
     asked.push(command);
     const answer = answers[command]();
     if (command === held) await new Promise((done) => { release = done; });
@@ -185,6 +187,23 @@ const click = async (text) => {
             await settle();
             assert.equal(asked.includes('import_read'), !moment, moment ? `fichier du coffre d'avant importé (${moment})` : 'témoin : le fichier aurait dû être lu');
         }
+
+        // Deux aperçus ouverts : accepter le premier désigne bien le premier.
+        stage = 'unlocked';
+        await boot();
+        await click('Réglages');
+        for (const id of ['A', 'B']) {
+            answers.import_read = () => ({ import: id, count: 1, duplicates: 0, attachments: 0, omitted: 0, skipped: [], kinds: {} });
+            await click('Choisir un fichier');
+            picked.files = [{ size: 10 }];
+            picked.listeners.change();
+            reader.result = 'data:,AAAA';
+            await reader.onload();
+            await settle();
+        }
+        const [first] = $('#layer').children;
+        await first.querySelectorAll('button').find((b) => b.textContent.includes('Importer')).listeners.click({});
+        assert.equal(sent.import, 'A', 'l\'aperçu accepté doit être nommé');
 
         // Clé de compte demandée, puis poste oublié : elle ne s'affiche pas sur l'écran d'accueil.
         for (const forgotten of [false, true]) {
