@@ -19,6 +19,7 @@
  * Sortie : exit 0 si tous les cas passent, exit 1 sinon (consommé par le wrapper
  * pytest tests/test_frontend_secret_masking.py). */
 'use strict';
+process.exitCode = 1;  // Une attente jamais résolue arrête Node sans erreur : l'échec est la règle.
 
 const path = require('path');
 const fs = require('fs');
@@ -545,6 +546,7 @@ async function main() {
         console.error(`${failed} cas en échec, ${passed} cas réussis`);
         process.exit(1);
     }
+    process.exitCode = 0;
     console.log(`OK — ${passed} cas de contrat de masquage des secrets vérifiés`);
 }
 

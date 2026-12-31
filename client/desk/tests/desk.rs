@@ -316,6 +316,16 @@ fn relay(wait: Arc<std::sync::Barrier>) -> String {
                     let _ = write!(client, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
                     return;
                 }
+                // Liste des coffres de service : le jeton LENT attend, les autres non.
+                if head.starts_with(b"GET /admin/api/vaults ") {
+                    if String::from_utf8_lossy(&head[..size]).contains("Bearer LENT") {
+                        wait.wait();
+                        wait.wait();
+                    }
+                    let body = json!({"status": "ok", "vaults": []}).to_string();
+                    let _ = write!(client, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                    return;
+                }
                 let mut upstream = TcpStream::connect(behind).unwrap();
                 upstream.write_all(&head[..size]).unwrap();
                 let (mut from, mut to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
@@ -328,8 +338,8 @@ fn relay(wait: Arc<std::sync::Barrier>) -> String {
     address
 }
 
-#[test]
-fn secret_de_service_recu_apres_verrouillage_jamais_rendu() {
+/// Poste enrôlé à travers le relais.
+fn relayed() -> (Arc<std::sync::Barrier>, String, Arc<Post>) {
     let wait = Arc::new(std::sync::Barrier::new(2));
     let address = relay(wait.clone());
     let mut found = Invitation::parse(&invitation()).unwrap();
@@ -337,6 +347,45 @@ fn secret_de_service_recu_apres_verrouillage_jamais_rendu() {
     let post = Arc::new(Post::new());
     post.ok("enroll", json!({"link": found.link(), "server": "", "device_name": "p"}));
     post.ok("enroll_create", json!({ "master": MASTER }));
+    (wait, address, post)
+}
+
+/// Une connexion lente ne remet pas dans le trousseau un jeton retiré ou remplacé depuis.
+#[test]
+fn connexion_de_service_tardive_sans_effet() {
+    let (wait, address, post) = relayed();
+    let kept = || post.keychain.get("coffres-de-service").unwrap().map(|t| t.to_string());
+    let saved = |token: &str| Some(format!("{address} {token}"));
+    let during = |act: &dyn Fn()| {
+        let slow = post.clone();
+        let connecting = std::thread::spawn(move || slow.desk.invoke("service_connect", &json!({ "token": "LENT" })));
+        wait.wait(); // la demande est arrivée au serveur
+        act();
+        wait.wait(); // il répond
+        connecting.join().unwrap().map_err(|e| e["code"].as_str().unwrap().to_owned())
+    };
+    assert!(during(&|| {}).is_ok());
+    assert_eq!(kept(), saved("LENT"), "témoin : sans rien entre-temps, le jeton est gardé");
+    assert_eq!(during(&|| { post.ok("service_disconnect", json!({})); }).unwrap_err(), "invalid");
+    assert_eq!(kept(), None, "le jeton retiré est revenu");
+    assert_eq!(during(&|| { post.ok("service_connect", json!({ "token": "RAPIDE" })); }).unwrap_err(), "invalid");
+    assert_eq!(kept(), saved("RAPIDE"), "le dernier jeton saisi l'emporte");
+    post.ok("service_disconnect", json!({}));
+    // Verrouillé, puis rouvert avant la réponse : la demande d'avant ne vaut plus.
+    let reopened = during(&|| {
+        post.ok("lock", json!({}));
+        post.ok("unlock", json!({ "master": MASTER }));
+    });
+    assert_eq!((reopened.unwrap_err().as_str(), kept()), ("locked", None));
+    // « Oublier ce poste » attend qu'aucune commande ne puisse plus réécrire le trousseau.
+    let _ = during(&|| assert_eq!(post.code("forget", json!({ "confirm": "oublier ce poste" })), "invalid"));
+    post.ok("forget", json!({ "confirm": "oublier ce poste" }));
+    assert!(post.keychain.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn secret_de_service_recu_apres_verrouillage_jamais_rendu() {
+    let (wait, address, post) = relayed();
     post.keychain.set("coffres-de-service", &format!("{address} JETON")).unwrap();
     for locked in [false, true] {
         let reader = post.clone();
@@ -407,6 +456,31 @@ fn copie_en_cours_a_la_fermeture_ne_laisse_rien() {
     assert_eq!(post.board.now(), "");
 }
 
+/// Une copie qui attend son tour pendant que le coffre se verrouille ne pose rien ensuite.
+#[test]
+fn copie_en_attente_au_verrouillage_refusee() {
+    for reopened in [false, true] {
+        let post = enrolled();
+        let id = add(&post, "Banque");
+        post.board.slow.store(true, Ordering::SeqCst);
+        std::thread::scope(|threads| {
+            threads.spawn(|| post.ok("copy_text", json!({"text": "première"})));
+            while post.board.now() != "première" {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Le secret est lu coffre ouvert, puis attend que la première copie finisse.
+            let second = threads.spawn(|| post.code("copy", json!({"id": id, "name": "password"})));
+            std::thread::sleep(Duration::from_millis(150));
+            post.ok("lock", json!({}));
+            if reopened {
+                post.ok("unlock", json!({ "master": MASTER }));
+            }
+            assert_eq!(second.join().unwrap(), "locked");
+        });
+        assert_eq!(post.board.now(), "première");
+    }
+}
+
 #[test]
 fn deux_copies_croisees_ne_laissent_rien() {
     let post = enrolled();
@@ -475,6 +549,28 @@ fn import_rejoue_sans_doublon() {
     post.ok("lock", json!({}));
     post.ok("unlock", json!({ "master": MASTER }));
     assert_eq!(post.ok("import_run", json!({}))["added"], 0);
+}
+
+#[test]
+fn import_d_une_fiche_rangee_dans_deux_dossiers() {
+    let post = enrolled();
+    let entry = |folder: &str, favorite: bool| json!({"type": 1, "name": "Forum", "notes": "", "folderId": folder, "favorite": favorite,
+        "login": {"username": "alex", "password": "Abc-123-xyz", "uris": []}});
+    let file = json!({"encrypted": false, "folders": [{"id": "a", "name": "Perso"}, {"id": "b", "name": "Travail"}],
+                      "items": [entry("a", false), entry("b", true)]});
+    let found = post.ok("import_read", json!({ "data": encode(file.to_string().as_bytes()) }));
+    assert_eq!((&found["count"], &found["duplicates"]), (&json!(1), &json!(1)));
+    post.ok("import_run", json!({}));
+    let list = post.ok("list", json!({ "query": "" }));
+    assert_eq!((&list[0]["tags"], &list[0]["favorite"]), (&json!(["Perso", "Travail"]), &json!(true)));
+}
+
+#[test]
+fn fichier_d_import_demesure_refuse_avant_decodage() {
+    let post = enrolled();
+    // Pas du base64 : seul un refus fondé sur la taille peut parler de volume.
+    let error = post.desk.invoke("import_read", &json!({ "data": "!".repeat(90 * 1024 * 1024) })).unwrap_err();
+    assert!(error["message"].as_str().unwrap().contains("volumineux"), "{error}");
 }
 
 #[test]

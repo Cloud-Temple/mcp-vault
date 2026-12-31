@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+process.exitCode = 1;  // Une attente jamais résolue arrête Node sans erreur : l'échec est la règle.
 /* Contrat de la page PKI de la console (#217), exécuté sous Node.
  *
  * Les VRAIS gestionnaires de static/js/pki.js tournent contre un DOM minimal et
@@ -303,5 +304,6 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     assert.strictEqual(sent(`/pki/certs/${encodeURIComponent('</code><img src=x onerror=alert(1)>')}/revoke`).length, 1);
     assert.deepStrictEqual(alerts, ['absente de la liste'], 'une révocation non publiée est annoncée');
 
+    process.exitCode = 0;
     console.log('pki_console_contract : OK');
 })().catch((e) => { console.error(e); process.exit(1); });

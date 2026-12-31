@@ -43,6 +43,8 @@ service. Le client le propose, dit clairement que le serveur pourra lire cette c
 | Mot de passe maître faible, essayé hors ligne depuis le serveur | Oui | Clé de compte de 128 bits en plus, jamais envoyée |
 | Serveur compromis qui remplace une clé publique | Oui, si l'empreinte est vérifiée | Empreinte du séquestre transportée par l'invitation (§4) |
 | Serveur compromis qui rend une ancienne version | Détecté | Chaque version chiffrée nomme celles qu'elle remplace (§6). Une version disparue sans y figurer est proposée à la personne ; un changement d'époque est toujours affiché |
+| Serveur compromis qui cherche à saturer le poste | Oui | Copie locale, propositions, versions en conflit et textes bornés ; une synchronisation qui dépasse est refusée en entier |
+| Demande lente qui aboutit après un verrouillage ou une fermeture | Oui | Chaque commande appartient à une session, revérifiée juste avant tout effet hors du programme (presse-papiers, trousseau) |
 | Poste compromis, coffre ouvert | **Non** | Aucun gestionnaire de mots de passe ne le peut |
 | Assez de porteurs du séquestre qui s'entendent | **Non** | C'est le principe du séquestre ; la trace couvre l'accès au chiffré |
 

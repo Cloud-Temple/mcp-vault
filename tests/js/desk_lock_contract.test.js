@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+process.exitCode = 1;  // Une attente jamais résolue arrête Node sans erreur : l'échec est la règle.
 /* Application de bureau (v0.40.0), exécutée sous Node avec les VRAIS fichiers de client/app/ui.
  *
  * Une réponse arrivée après un verrouillage ne doit rien afficher : ni la fenêtre d'un secret de
@@ -106,6 +107,22 @@ const click = async (text) => {
         await submit();
         Object.assign(answers, { enroll_create: created, unlock: opened });
 
+        // Verrouillage constaté pendant que l'état demandé juste après la création tarde à revenir.
+        const { boot } = await import(pathToFileURL(path.join(folder, 'app.js')));
+        const { forgetAnswers } = await import(pathToFileURL(path.join(folder, 'state.js')));
+        await submit();
+        held = 'state';
+        const creating = submit();  // ne finira qu'une fois la réponse rendue
+        await settle();
+        forgetAnswers();
+        release();
+        await creating;
+        assert(!$('#app').textContent.includes(KEY), 'clé de compte affichée par une réponse d\'avant le verrouillage');
+        held = null;
+        stage = 'welcome';       // retour au point de départ
+        await boot();
+        await settle();
+
         await submit();          // lien d'invitation
         await submit();          // mot de passe maître
         assert($('#app').textContent.includes(KEY), 'la clé de compte aurait dû être montrée');
@@ -147,5 +164,6 @@ const click = async (text) => {
     } finally {
         fs.rmSync(folder, { recursive: true });
     }
+    process.exitCode = 0;
     console.log('✓ aucune réponse tardive affichée après un verrouillage');
 })().catch((error) => { console.error(error); process.exit(1); });

@@ -3,7 +3,7 @@
 //! À lancer sur un poste isolé. N'ouvre aucune connexion réseau. Procédure : client/README.md.
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,6 +24,9 @@ Clé de récupération des coffres personnels MCP Vault. À lancer sur un poste 
       Déchiffre l'export d'un coffre avec les parts saisies.
 ";
 
+/// Un coffre plein (64 Mio, 60 000 versions), avec de la marge.
+const MAX_EXPORT: u64 = 256 * 1024 * 1024;
+
 type Result<T> = std::result::Result<T, String>;
 
 /// Crée un fichier lisible par le seul propriétaire ; refuse d'en remplacer un.
@@ -37,7 +40,11 @@ fn write_new(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 fn read_json(path: &str) -> Result<Value> {
-    let text = Zeroizing::new(std::fs::read(path).map_err(|e| format!("{path} : {e}"))?);
+    let mut text = Zeroizing::new(Vec::new());
+    std::fs::File::open(path).and_then(|f| f.take(MAX_EXPORT + 1).read_to_end(&mut text)).map_err(|e| format!("{path} : {e}"))?;
+    if text.len() as u64 > MAX_EXPORT {
+        return Err(format!("{path} : plus grand que l'export d'un coffre plein"));
+    }
     serde_json::from_slice(&text).map_err(|_| format!("{path} : JSON illisible"))
 }
 

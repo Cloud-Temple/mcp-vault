@@ -149,12 +149,16 @@ pub(crate) fn close(board: &dyn Clipboard, copied: &Copied) {
 
 /// Copie, puis efface plus tard sur un autre fil, sauf si une autre valeur a été copiée
 /// entre-temps. Le verrou couvre la copie elle-même : la valeur suivie est toujours la dernière
-/// posée, même quand deux copies se croisent.
-pub(crate) fn copy_for(board: std::sync::Arc<dyn Clipboard>, copied: &Copied, text: Zeroizing<String>, after: Duration) -> Result<()> {
+/// posée, même quand deux copies se croisent. `allowed` est relu sous ce verrou : la demande a pu
+/// attendre pendant que le coffre se verrouillait.
+pub(crate) fn copy_for(board: std::sync::Arc<dyn Clipboard>, copied: &Copied, text: Zeroizing<String>, after: Duration, allowed: impl Fn() -> bool) -> Result<()> {
     let mine = {
         let mut last = crate::hold(copied);
         if last.closed {
             return Err(Error::invalid("L'application se ferme : rien n'a été copié"));
+        }
+        if !allowed() {
+            return Err(Error::Locked);
         }
         board.copy(&text)?;
         last.order += 1;

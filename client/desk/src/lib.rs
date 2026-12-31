@@ -6,7 +6,9 @@
 
 mod platform;
 
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -70,6 +72,11 @@ pub struct Desk {
     problem: Mutex<Option<Value>>,
     /// Dernière valeur copiée, à effacer si le programme se ferme avant l'heure.
     copied: platform::Copied,
+    /// Augmente à chaque verrouillage. Une commande retient sa session au départ et la compare
+    /// avant tout effet durable : un secret lu avant le verrouillage n'agit pas après.
+    session: AtomicU64,
+    /// Change à chaque connexion ou retrait du jeton de service : seule la dernière demande compte.
+    service_turn: Mutex<u64>,
 }
 
 struct Clock {
@@ -144,6 +151,8 @@ impl Desk {
             clock: Mutex::new(Clock { active: Instant::now(), beat: SystemTime::now(), synced: None }),
             problem: Mutex::new(None),
             copied: platform::Copied::default(),
+            session: AtomicU64::new(0),
+            service_turn: Mutex::new(0),
         };
         desk.load()?;
         Ok(desk)
@@ -234,6 +243,8 @@ impl Desk {
     }
 
     fn lock_vault(&self, vault: &Vault) {
+        // D'abord la session : une copie qui attend son tour doit déjà la voir périmée.
+        self.session.fetch_add(1, Ordering::SeqCst);
         vault.lock();
         hold(&self.imported).clear();
     }
@@ -257,7 +268,12 @@ impl Desk {
         self.run(command, args).map_err(|e| failure(&e))
     }
 
+    fn still(&self, session: u64) -> bool {
+        self.session.load(Ordering::SeqCst) == session
+    }
+
     fn run(&self, command: &str, args: &Value) -> Result<Value> {
+        let session = self.session.load(Ordering::SeqCst);
         let id = || arg::<Uuid>(args, "id");
         Ok(match command {
             "state" => return self.state(),
@@ -323,18 +339,18 @@ impl Desk {
             }
 
             "reveal" => value(self.secret_of(args)?.as_str()),
-            "copy" => self.copy(self.secret_of(args)?)?,
+            "copy" => self.copy(session, self.secret_of(args)?)?,
             "copy_text" => {
                 if self.vault().is_ok_and(|v| !v.is_unlocked()) {
                     return Err(Error::Locked);
                 }
-                self.copy(secret(args, "text")?)?
+                self.copy(session, secret(args, "text")?)?
             }
             "totp" => {
                 let text = self.secret_of(args)?;
                 let code = Totp::parse(&text).ok_or_else(|| Error::invalid("Code à usage unique illisible"))?;
                 let (code, left) = code.at(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
-                if args["copy"] == true { self.copy(Zeroizing::new(code))? } else { json!({"code": code, "left": left}) }
+                if args["copy"] == true { self.copy(session, Zeroizing::new(code))? } else { json!({"code": code, "left": left}) }
             }
 
             "branches" => {
@@ -401,10 +417,10 @@ impl Desk {
                 Value::Null
             }
 
-            "import_read" => return self.import_read(&secret(args, "data")?),
+            "import_read" => return self.import_read(session, &secret(args, "data")?),
             "import_run" => return self.import_run(),
 
-            command if command.starts_with("service_") => return self.service(command, args),
+            command if command.starts_with("service_") => return self.service(session, command, args),
             _ => return Err(Error::invalid("Commande inconnue")),
         })
     }
@@ -477,12 +493,14 @@ impl Desk {
         if confirm != "oublier ce poste" {
             return Err(Error::invalid("Confirmation attendue"));
         }
-        self.vault()?;
-        // D'abord ce jeton : une panne ensuite ne le laisse pas sans compte.
-        self.keychain.delete(SERVICE_TOKEN)?;
         let vault = hold(&self.vault).take().ok_or_else(|| Error::invalid("Aucun compte sur ce poste"))?;
         match Arc::try_unwrap(vault) {
+            // Plus aucune commande en cours, et plus aucune ne peut commencer : rien ne réécrira ce jeton.
             Ok(vault) => {
+                if let Err(error) = self.keychain.delete(SERVICE_TOKEN) {
+                    *hold(&self.vault) = Some(Arc::new(vault));
+                    return Err(error);
+                }
                 vault.forget(&self.path())?;
                 Ok(Value::Null)
             }
@@ -526,16 +544,19 @@ impl Desk {
         check().map_err(|e| failure(&e))
     }
 
-    fn copy(&self, text: Zeroizing<String>) -> Result<Value> {
+    fn copy(&self, session: u64, text: Zeroizing<String>) -> Result<Value> {
         let seconds = hold(&self.settings).clipboard_seconds;
-        platform::copy_for(self.clipboard.clone(), &self.copied, text, Duration::from_secs(seconds.into()))?;
+        platform::copy_for(self.clipboard.clone(), &self.copied, text, Duration::from_secs(seconds.into()), || self.still(session))?;
         Ok(json!({ "seconds": seconds }))
     }
 
     // ── Import ───────────────────────────────────────────────────────────────
 
-    fn import_read(&self, data: &str) -> Result<Value> {
+    fn import_read(&self, session: u64, data: &str) -> Result<Value> {
         let vault = self.vault()?;
+        if data.len() as u64 > import::MAX_FILE / 3 * 4 + 4 {
+            return Err(Error::invalid("Fichier trop volumineux (64 Mio au plus)"));
+        }
         let bytes = Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| Error::invalid("Fichier illisible"))?);
         let mut found = import::read(&bytes)?;
         let print = |item: &Item| {
@@ -543,19 +564,41 @@ impl Desk {
             fields.sort_unstable();
             value((&item.kind, &item.title, fields, &item.notes)).to_string()
         };
-        let mut seen = std::collections::HashSet::new();
+        // Déjà dans le coffre (None), ou à cette place dans la liste gardée.
+        let mut seen = std::collections::HashMap::new();
         for summary in vault.list("")?.iter().filter(|s| !s.trashed) {
-            seen.insert(print(&vault.get(summary.id)?.item));
+            seen.insert(print(&vault.get(summary.id)?.item), None);
         }
         let total = found.items.len();
-        found.items.retain(|item| seen.insert(print(item)));
+        let mut kept: Vec<Item> = Vec::new();
+        for item in found.items {
+            match seen.entry(print(&item)) {
+                Entry::Vacant(place) => {
+                    place.insert(Some(kept.len()));
+                    kept.push(item);
+                }
+                // La même fiche rangée dans deux dossiers : une seule, avec les deux étiquettes.
+                Entry::Occupied(place) => {
+                    if let Some(first) = place.get().map(|i| &mut kept[i]) {
+                        first.favorite |= item.favorite;
+                        let new: Vec<String> = item.tags.into_iter().filter(|t| !first.tags.contains(t)).collect();
+                        first.tags.extend(new);
+                    }
+                }
+            }
+        }
+        found.items = kept;
         let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
         for item in &found.items {
             *kinds.entry(&item.kind).or_default() += 1;
         }
         let out = json!({"count": found.items.len(), "duplicates": total - found.items.len(), "kinds": kinds,
                          "skipped": found.skipped, "attachments": found.attachments});
-        *hold(&self.imported) = found.items;
+        let mut waiting = hold(&self.imported);
+        if !self.still(session) {
+            return Err(Error::Locked);
+        }
+        *waiting = found.items;
         Ok(out)
     }
 
@@ -576,17 +619,24 @@ impl Desk {
 
     // ── Coffres de service ───────────────────────────────────────────────────
 
-    fn service(&self, command: &str, args: &Value) -> Result<Value> {
+    fn service(&self, session: u64, command: &str, args: &Value) -> Result<Value> {
         let vault = self.vault()?;
         // Le jeton est dans le trousseau, mais seul un coffre ouvert permet de s'en servir.
         if !vault.is_unlocked() {
             return Err(Error::Locked);
         }
         if command == "service_disconnect" {
+            let mut turn = hold(&self.service_turn);
+            *turn += 1;
             self.keychain.delete(SERVICE_TOKEN)?;
             return Ok(Value::Null);
         }
         let connecting = command == "service_connect";
+        let mine = connecting.then(|| {
+            let mut turn = hold(&self.service_turn);
+            *turn += 1;
+            *turn
+        });
         let server = vault.account()?.server;
         // Rangé avec son serveur : un jeton oublié là n'est jamais présenté à un autre.
         let token = if connecting {
@@ -603,6 +653,14 @@ impl Desk {
         let out = match command {
             "service_connect" => {
                 let found = service.vaults()?;
+                // Pendant la réponse : jeton retiré, autre jeton saisi, ou coffre verrouillé.
+                let turn = hold(&self.service_turn);
+                if Some(*turn) != mine {
+                    return Err(Error::invalid("Connexion abandonnée : le jeton a été retiré ou remplacé"));
+                }
+                if !self.still(session) {
+                    return Err(Error::Locked);
+                }
                 self.keychain.set(SERVICE_TOKEN, &Zeroizing::new(format!("{server} {}", *token)))?;
                 value(found)
             }
@@ -623,7 +681,7 @@ impl Desk {
             _ => return Err(Error::invalid("Commande inconnue")),
         };
         // Verrouillé pendant que le serveur répondait : la réponse n'est pas montrée.
-        if vault.is_unlocked() { Ok(out) } else { Err(Error::Locked) }
+        if vault.is_unlocked() && self.still(session) { Ok(out) } else { Err(Error::Locked) }
     }
 }
 

@@ -193,7 +193,10 @@ function importFile() {
         invoke("sync").then(() => refresh()).catch(() => {});
       }, "main"]] : [["Fermer"]]);
     };
-    if (input.files[0]) reader.readAsDataURL(input.files[0]);
+    const file = input.files[0];
+    // Avant de le lire : un fichier démesuré remplirait la mémoire.
+    if (file?.size > 64 * 1024 * 1024) return toast("Fichier trop volumineux (64 Mio au plus)", true);
+    if (file) reader.readAsDataURL(file);
   });
   input.click();
 }

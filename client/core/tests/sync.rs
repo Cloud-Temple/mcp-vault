@@ -797,6 +797,68 @@ fn ancien_mot_de_passe_rejoue_par_le_serveur() {
     }
 }
 
+/// Dix versions en conflit au plus, toutes différentes : au-delà, tout déchiffrer occuperait le
+/// poste et l'empêcherait de se verrouiller.
+#[test]
+fn branches_hors_contrat_refusees() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    let row = capture(&a, id);
+    let mut branch = row["current"].clone();
+    branch["content"] = json!("");
+    let branches = |count: usize| (0..count).map(|_| { branch["mutation_id"] = json!(Uuid::new_v4()); branch.clone() }).collect::<Vec<_>>();
+    let mut branches = branches;
+    let (ten, eleven) = (branches(10), branches(11));
+    let twice = vec![ten[0].clone(), ten[0].clone()];
+    for bad in [eleven, twice, vec![row["current"].clone()]] {
+        let mut row = row.clone();
+        row["branches"] = json!(bad);
+        assert_eq!(tampered(&a, move |body| body["items"] = json!([row])).code(), "alert");
+    }
+    let mut row = row.clone();
+    row["branches"] = json!(ten);
+    present(&a, row);
+    assert_eq!(a.branches(id).unwrap().len(), 11, "témoin : dix versions en conflit restent admises");
+}
+
+/// Rejouer d'anciennes versions fait des propositions : elles comptent dans la même limite.
+#[test]
+fn accumulation_par_anciennes_versions_rejouees_refusee() {
+    let mut a = first(&world());
+    let version = |n: usize| Item { notes: format!("{n} {}", "x".repeat(15_000)).into(), ..login("Banque", &n.to_string()) };
+    let id = a.add(version(0)).unwrap();
+    let mut history = vec![capture(&a, id)];
+    for n in 1..10 {
+        a.save(id, &a.get(id).unwrap(), version(n)).unwrap();
+        history.push(capture(&a, id));
+    }
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_pull_limits(std::time::Duration::from_secs(60), 100_000);
+    a.unlock(MASTER).unwrap();
+    history.pop();
+    let (mut accepted, mut cursor) = (0, 1_000_000);
+    while let Some(mut row) = history.pop() {
+        cursor += 1;
+        (row["revision"], row["change_seq"]) = (json!(cursor), json!(cursor));
+        a.line.on(move |method, path, answer| {
+            answer.map(|mut page| {
+                if method == "GET" && path.contains("sync") {
+                    (page.body["items"], page.body["cursor"], page.body["reset"]) = (json!([row]), json!(cursor), json!(false));
+                }
+                page
+            })
+        });
+        match a.sync() {
+            Ok(_) => accepted += 1,
+            Err(error) => {
+                assert_eq!(error.code(), "alert");
+                break;
+            }
+        }
+    }
+    assert!((2..=4).contains(&accepted), "{accepted} retours en arrière acceptés");
+    assert_eq!(proposed(&a).len(), accepted, "le lot refusé n'a rien laissé, les propositions d'avant restent");
+}
+
 #[test]
 fn accumulation_par_synchronisations_successives_refusee() {
     let mut a = first(&world());

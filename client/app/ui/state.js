@@ -23,7 +23,7 @@ export async function invoke(command, args = {}) {
   const mine = session;
   try {
     const answer = await raw(command, args);
-    if (mine !== session && command !== "state" && command !== "unlock") throw { code: "stale", message: "Le coffre a été verrouillé" };
+    if (mine !== session && command !== "unlock") throw { code: "stale", message: "Le coffre a été verrouillé" };
     return answer;
   } catch (error) {
     const known = error && error.message ? error : { code: "internal", message: String(error) };

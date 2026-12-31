@@ -90,6 +90,13 @@ impl Row {
     fn versions(&self) -> impl Iterator<Item = &Version> {
         self.current.iter().chain(&self.branches)
     }
+
+    /// Le contrat du serveur : dix versions en conflit au plus, toutes différentes. Au-delà, une
+    /// seule fiche occuperait le poste, coffre ouvert, le temps de tout déchiffrer.
+    fn within_contract(&self) -> bool {
+        let ids: BTreeSet<Uuid> = self.versions().map(|v| v.mutation_id).collect();
+        self.branches.len() <= MAX_BRANCHES && ids.len() == self.versions().count()
+    }
 }
 
 /// Une modification en attente, ou acceptée mais pas encore relue.
@@ -211,6 +218,9 @@ pub struct Vault {
 /// Un coffre plein (64 Mio, 60 000 versions) et ses marqueurs, avec de la marge. Vaut pour un
 /// transfert, gardé en mémoire jusqu'à la dernière page, et pour toute la copie locale.
 const PULL_WEIGHT: usize = 256 * 1024 * 1024;
+
+/// Comme le serveur (`store.MAX_BRANCHES`).
+const MAX_BRANCHES: usize = 10;
 
 /// Le serveur annonce au plus 50 récupérations ; au-delà de cent avis en attente, il ment.
 const MAX_NOTICES: usize = 100;
@@ -736,6 +746,9 @@ impl Vault {
             }
             for value in page["items"].as_array().ok_or_else(broken)? {
                 let row: Row = serde_json::from_value(value.clone()).map_err(|_| broken())?;
+                if !row.within_contract() {
+                    return Err(broken());
+                }
                 // Toute la ligne compte, pas seulement son contenu : chaque texte vient du serveur.
                 weight += 1024 + text(value).len();
                 if weight > self.pull_weight {
@@ -840,11 +853,6 @@ impl Vault {
                 touched.insert(known.item_id);
             }
         }
-        // La borne d'un transfert ne suffit pas : le serveur pourrait remplir le disque peu à peu.
-        let kept: i64 = tx.query_row("SELECT COALESCE(SUM(octet_length(body)+1024),0) FROM items", [], |r| r.get(0))?;
-        if kept as usize > self.pull_weight {
-            return Err(Error::Alert("le serveur envoie plus que ce qu'un coffre peut contenir".into()));
-        }
         if keys.key_record != known_keys.key_record {
             // L'ancienne clé va disparaître d'ici : rien ne doit plus en dépendre.
             for row in rows(&tx)?.iter().filter(|r| !found.contains_key(&r.item_id)) {
@@ -865,7 +873,8 @@ impl Vault {
                 }
                 // Le serveur a pu accuser réception d'une version qu'il ne rend pas, ou plus : le
                 // brouillon en est peut-être le seul exemplaire.
-                if let Some(reason) = Self::lost(present.as_ref(), waiting.mutation_id, &new_key, account.vault_id, restored)
+                let (named, reason) = Self::named(present.as_ref(), &new_key, account.vault_id, restored);
+                if !named.contains(&waiting.mutation_id)
                     && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed)
                 {
                     open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, reason)?;
@@ -879,6 +888,16 @@ impl Vault {
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             }
             touched.insert(waiting.item_id);
+        }
+        // La borne d'un transfert ne suffit pas : le serveur pourrait remplir le disque peu à peu,
+        // par des fiches nouvelles ou en rejouant d'anciennes versions, qui font des propositions.
+        let kept: i64 = tx.query_row(
+            "SELECT (SELECT COALESCE(SUM(octet_length(body)+1024),0) FROM items) + (SELECT COALESCE(SUM(octet_length(draft)+1024),0) FROM proposals)",
+            [],
+            |r| r.get(0),
+        )?;
+        if kept as usize > self.pull_weight {
+            return Err(Error::Alert("le serveur envoie plus que ce qu'un coffre peut contenir".into()));
         }
         // L'enveloppe connue reste jusqu'à la première ouverture avec celle du serveur : sans
         // elle, un changement fait ailleurs, ou une restauration, fermerait la copie locale.
@@ -896,31 +915,30 @@ impl Vault {
         inner.refresh(touched)
     }
 
-    /// Pourquoi la version `id` n'est plus lisible dans la fiche du serveur. None si elle l'est, ou
-    /// si une version lisible dit la remplacer. Les numéros de révision ne comptent pas : c'est le
+    /// Versions que la fiche du serveur contient ou dit remplacer, de façon lisible ; toute autre est
+    /// perdue, pour la raison rendue avec. Les numéros de révision ne comptent pas : c'est le
     /// serveur qui les donne.
-    fn lost(row: Option<&Row>, id: Uuid, key: &VaultKey, vault: Uuid, restored: bool) -> Option<&'static str> {
+    fn named(row: Option<&Row>, key: &VaultKey, vault: Uuid, restored: bool) -> (BTreeSet<Uuid>, &'static str) {
+        let mut named = BTreeSet::new();
         let mut reason = if restored { "server_restored" } else { "missing" };
-        let Some(row) = row else { return Some(reason) };
+        let Some(row) = row else { return (named, reason) };
         if row.state == "purged" {
-            return Some("deleted_elsewhere");
+            return (named, "deleted_elsewhere");
         }
         for version in row.versions() {
             match version.open(key, vault, row.item_id) {
-                Some(item) if version.mutation_id == id || item.replaces.contains(&id) => return None,
-                Some(_) => {}
+                Some(item) => named.extend(item.replaces.iter().copied().chain([version.mutation_id])),
                 None => reason = "unreadable",
             }
         }
-        Some(reason)
+        (named, reason)
     }
 
     /// Avant de remplacer `known` : garde en proposition chaque version que `next` ferait perdre.
     fn keep_lost(tx: &Transaction, open: &Open, new_key: &VaultKey, account: &Account, known: &Row, next: Option<&Row>, restored: bool) -> Result<()> {
-        for version in known.versions().filter(|v| v.state == "live") {
-            if let Some(reason) = Self::lost(next, version.mutation_id, new_key, account.vault_id, restored)
-                && let Some(item) = version.open(&open.key, account.vault_id, known.item_id)
-            {
+        let (named, reason) = Self::named(next, new_key, account.vault_id, restored);
+        for version in known.versions().filter(|v| v.state == "live" && !named.contains(&v.mutation_id)) {
+            if let Some(item) = version.open(&open.key, account.vault_id, known.item_id) {
                 open.propose(tx, known.item_id, version.mutation_id, &item, reason)?;
             }
         }
@@ -939,7 +957,7 @@ impl Vault {
                 continue;
             }
             // Préparée ici et non d'avance : l'envoi précédent vient peut-être de fixer sa base.
-            let Some(request) = self.prepare(id)? else { continue };
+            let Some(request) = self.prepare(id, item_id)? else { continue };
             match call(&*self.remote, "PUT", &format!("items/{item_id}"), Some(token), Some(&request)) {
                 Ok(answer) => {
                     self.accepted(id, item_id, &answer)?;
@@ -985,10 +1003,10 @@ impl Vault {
     }
 
     /// Demande exacte à envoyer, enregistrée avant l'envoi pour pouvoir être rejouée.
-    fn prepare(&self, id: i64) -> Result<Option<String>> {
+    fn prepare(&self, id: i64, item_id: Uuid) -> Result<Option<String>> {
         let inner = self.lock_inner();
         let (open, vault) = (inner.opened()?, inner.account()?.vault_id);
-        let Some(waiting) = outbox(&inner.db, None)?.into_iter().find(|p| p.id == id) else { return Ok(None) };
+        let Some(waiting) = outbox(&inner.db, Some(item_id))?.into_iter().find(|p| p.id == id) else { return Ok(None) };
         if let Some(request) = waiting.request {
             return Ok(Some(request));
         }
