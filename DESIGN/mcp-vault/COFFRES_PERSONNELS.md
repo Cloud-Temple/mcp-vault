@@ -195,7 +195,9 @@ ne doit être perdu.
 - Après restauration, le journal est réputé complet si un exemplaire va sans trou jusqu'au plus grand dernier
   numéro connu des deux. Sinon, ou si un seul exemplaire est lisible, sa complétude est inconnue et le service
   personnel **reste fermé**. Les coffres de service rouvrent normalement.
-- En 0.40.0, toute entrée au-delà de la tête connue ferme le service, même si la tête a disparu ou est en retard.
+- En 0.40.0, une entrée du journal que la base n'a pas ferme le service, même si la tête a disparu ou est en retard.
+  À l'inverse, un journal en retard sur la base (OpenBao restauré avec quelques secondes de moins) ne ferme rien : la
+  base lui rend les retraits qui manquent. Sans aucune tête alors que la base en a recopié, il est réputé perdu.
   La réouverture rejoue à partir du dernier retrait connu de la base, et refuse si le début manque.
 - Si la preuve est définitivement perdue, la réouverture est une décision exceptionnelle, à deux approbateurs :
   chaque compte est revu un par un, tous les appareils sont enregistrés à nouveau, et chaque personne est

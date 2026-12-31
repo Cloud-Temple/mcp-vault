@@ -39,7 +39,7 @@ def http(method, path, token, body=None):
 def cli(token, *args):
     command = ["docker", "run", "--rm", "--network", NAME, "-v", f"{WORK}:/banc", "-e", "COLUMNS=220", "-e", "MCP_URL=" + URL,
                "-e", "MCP_TOKEN=" + token, "--user", str(os.getuid()), "--entrypoint", "python",
-               os.environ.get("CLI_IMAGE", "mcp-vault:t40"), "scripts/mcp_cli.py", "--url", f"http://{NAME}-waf:8085", *args]
+               os.environ["CLI_IMAGE"], "scripts/mcp_cli.py", "--url", f"http://{NAME}-waf:8085", *args]
     result = subprocess.run(command, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, (args, result.stdout, result.stderr)
     return result.stdout
@@ -182,6 +182,21 @@ def main():
     first("sync")
     assert first("state")["status"]["notices"], "la personne doit être prévenue sur son poste"
     say("récupération par 3 administrateurs et 3 porteurs ; la personne est prévenue")
+
+    # OpenBao figé, avec la vraie authentification et le vrai audit : couper un accès n'attend pas son retour.
+    freeze = 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = bao ] && kill -%s ${p#/proc/} && n=1; done; [ -n "$n" ]'
+    signal = lambda name: subprocess.run(["docker", "exec", "-u", "0", NAME + "-app", "sh", "-c", freeze % name], check=True)   # noqa: E731
+    lost = next(d["device_id"] for d in second("devices") if d["name"] == "Fixe")
+    signal("STOP")
+    try:
+        begun = time.monotonic()
+        status, cut = http("DELETE", f"{base}people/{person}/devices/{lost}", alice)
+        took = time.monotonic() - begun
+    finally:
+        signal("CONT")
+    assert (status, cut.get("confirmed")) == (200, False), (status, cut)
+    assert second("sync")["problem"]["code"] == "revoked"
+    say(f"OpenBao en panne : poste coupé par un administrateur en {took:.0f} s, retrait annoncé non confirmé")
 
     # Départ : tous les postes coupés, y compris à travers le pare-feu.
     cli(alice, "person", "suspend", person, "--yes")

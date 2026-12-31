@@ -57,6 +57,8 @@ L'application le rappelle avant la copie.
 - Toute copie faite dans l'application s'efface après le délai, y compris par le clavier ou le menu. Sous Linux,
   sélectionner un texte le place aussi dans la sélection du système (clic du milieu), que l'application n'efface pas.
   Sur macOS, si le presse-papiers universel est actif, une copie peut passer sur les autres appareils de la personne.
+- Retirer un poste attend la fin de la synchronisation en cours. Sur un réseau très lent, un administrateur peut le
+  couper sans attendre.
 - Un poste retiré garde sa copie chiffrée. Le mot de passe maître et le trousseau de ce poste l'ouvrent encore.
 - Après un changement de mot de passe, l'ancien ouvre encore les **autres** postes jusqu'à leur première
   ouverture avec le nouveau. C'est voulu : sinon un serveur hostile pourrait enfermer la personne dehors.

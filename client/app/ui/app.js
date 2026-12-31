@@ -64,13 +64,16 @@ function welcome(before) {
     Object.assign(link, { value: before.link });
     Object.assign(server, { value: before.server });
     more.hidden = !link.value || /^mcpvault:/i.test(link.value);
-    for (const field of [link, server]) field.addEventListener("change", settle);
+    for (const field of [link, server]) field.addEventListener("input", settle);
     settle();
   }
   gate(step("Bienvenue", "Collez le lien reçu de votre administrateur, ou celui affiché sur un autre de vos postes.",
     [h("label.field", h("span", "Lien ou code d'invitation"), link), more, h("label.field", h("span", "Nom de ce poste"), name, known)], "Continuer", async () => {
       const found = await invoke("enroll", { link: link.value, server: server.value, device_name: name.value.trim() || "Poste" });
-      const back = { link: link.value.trim(), server: server.value.trim(), name: name.value.trim() || "Poste" };
+      const { device_name } = found.account;
+      // Même invitation écrite autrement : le poste garde son premier nom.
+      if (before && name.value.trim() !== device_name) toast(`Poste déjà enregistré sous le nom « ${device_name} »`);
+      const back = { link: link.value.trim(), server: server.value.trim(), name: device_name };
       (found.exists ? join : create)(found, () => welcome(back));
     }));
 }

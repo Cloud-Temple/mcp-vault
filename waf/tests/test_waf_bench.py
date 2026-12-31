@@ -217,7 +217,8 @@ POSTE = "/personal/api/v1/devices/0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11"
 ADRESSES = [("PUT", FICHE), ("POST", "/personal/api/v1/enroll"), ("PUT", "/personal/api/v1/keys"),
             ("POST", "/personal/api/v1/rekey"), ("POST", "/personal/api/v1/devices/invitation"),
             ("DELETE", POSTE), ("GET", "/personal/api/v1/devices"),
-            ("GET", "/personal/api/v1/sync?since=12&epoch=0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11")]
+            ("GET", "/personal/api/v1/sync?since=12&epoch=0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11"),
+            ("GET", "/personal/api/v1/sync?since=200&epoch=0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11&full=1")]
 
 
 @pytest.mark.parametrize("nom", TEMOINS)

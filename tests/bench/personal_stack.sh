@@ -8,6 +8,7 @@ cd "$(dirname "$0")/../.."
 port=${BANC_PORT:-18190}; url="http://127.0.0.1:$port"
 docker build -q --target production -t mcp-vault:pile . >/dev/null
 docker build -q -t mcp-vault-waf:pile waf >/dev/null
+export CLI_IMAGE=${CLI_IMAGE:-$(docker build -q --target test .)}
 source tests/bench/personal_pg_start.sh
 trap 'docker rm -fv "$name-app" "$name-waf" "$name-s3" >/dev/null 2>&1 || true; docker volume rm "$name-bao" >/dev/null 2>&1 || true; clean' EXIT
 umask 077
@@ -65,7 +66,7 @@ start() { # $1 : mode opérateur
 }
 # La CLI tourne dans l'image d'essai, sur le réseau privé pour l'installation, à travers le pare-feu ensuite.
 cli() { docker run --rm --network "$name" -v "$work:/banc" -e COLUMNS=220 -e MCP_URL="$cli_url" -e MCP_TOKEN="$token" \
-  --user "$(id -u)" --entrypoint python "${CLI_IMAGE:-mcp-vault:t40}" scripts/mcp_cli.py "$@"; }
+  --user "$(id -u)" --entrypoint python "$CLI_IMAGE" scripts/mcp_cli.py "$@"; }
 token=$(sed -n 's/^ADMIN_BOOTSTRAP_KEY=//p' "$work/env"); cli_url=http://mcp-vault:8030
 start install
 cli metadata install-vault >/dev/null

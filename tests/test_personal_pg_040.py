@@ -513,6 +513,27 @@ async def test_controle_pendant_la_toute_premiere_recopie(banc, device, monkeypa
     assert calls == [None], "la course n'a pas eu lieu"
 
 
+async def test_remise_en_attente_jamais_pendant_une_recopie(banc, device, monkeypatch):
+    """Recopie glissée entre la relecture de la tête et l'écriture : la tête du journal reculerait."""
+    from concurrent.futures import ThreadPoolExecutor
+    posts, real, free = [await second(banc, device) for _ in range(2)], journal._read, []
+    await device("DELETE", API + "devices/" + posts[0].device_id)
+    head = real("head")
+    await device("DELETE", API + "devices/" + posts[1].device_id)
+    journal._write("head", head)
+    banc.bao.secrets.kv.v2.delete_metadata_and_all_versions(path="personal/withdrawals/2", mount_point=banc.db)
+    again = journal._copy_again
+
+    def observed(*args):
+        with ThreadPoolExecutor(1) as other:
+            free.append(other.submit(journal._lock.acquire, blocking=False).result())
+        return again(*args)
+    monkeypatch.setattr(journal, "_copy_again", observed)
+    assert journal._problem() is None
+    assert free == [False], "une recopie pouvait passer"
+    assert journal.flush() and journal._read("head")["n"] == 2
+
+
 async def test_journal_disparu_ferme_le_service(banc, device):
     other = await second(banc, device)
     await device("DELETE", API + "devices/" + other.device_id)

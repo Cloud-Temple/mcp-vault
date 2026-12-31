@@ -603,6 +603,24 @@ fn retrait_d_un_poste_change_la_cle_sans_que_le_serveur_le_demande() {
     }
 }
 
+/// Le serveur sert une clé que ce poste n'avait pas encore vue, mais d'AVANT le retrait : le poste retiré la connaît.
+#[test]
+fn cle_inconnue_mais_anterieure_au_retrait_changee_quand_meme() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let (b, c) = (other(&a), other(&a));
+    // B change la clé pendant que A est fermé.
+    b.revoke_device(c.account.device_id).unwrap();
+    b.clean();
+    assert_eq!((a.key_generation().unwrap(), b.key_generation().unwrap()), (1, 2));
+    a.revoke_device(b.account.device_id).unwrap();
+    a.line.on(silent);
+    a.sync().unwrap();
+    a.clean();
+    assert_eq!((a.key_generation().unwrap(), sql("SELECT key_generation FROM vault_personal.principals")), (3, json!([["3"]])));
+}
+
 /// Restauration d'avant la création du coffre : ce poste rend ses clés, puis les change de lui-même.
 #[test]
 fn cles_rendues_apres_une_restauration_changees_sans_qu_on_le_demande() {
@@ -766,7 +784,24 @@ fn application_fermee_pendant_le_changement_de_mot_de_passe() {
     a.change_password("nouveau maître", "encore un autre", cheap()).unwrap();
 }
 
-/// Refus certain : l'ancien mot de passe reste le seul bon.
+/// Réponse 200 qui ne confirme rien, d'un relais ou d'un serveur hostile : il a pourtant le nouveau mot de passe.
+#[test]
+fn changement_de_mot_de_passe_mal_confirme() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    a.line.on(|method, path, answer| match answer {
+        Ok(answer) if method == "PUT" && path.contains("keys") => Ok(Answer { body: json!({"status": "ok"}), ..answer }),
+        other => other,
+    });
+    a.change_password(MASTER, "nouveau maître", cheap()).expect("annoncer un échec ferait oublier le bon mot de passe");
+    a.line.off();
+    let a = a.restart_with("nouveau maître");
+    a.clean();
+    a.change_password("nouveau maître", "encore un autre", cheap()).unwrap();
+}
+
+/// Refus : l'ancien mot de passe reste le seul bon.
 #[test]
 fn changement_de_mot_de_passe_refuse() {
     let a = first(&world());
@@ -2144,8 +2179,13 @@ fn cle_rendue_changee_par_un_autre_poste() {
     b.sync().unwrap();
     assert_eq!(b.key_generation().unwrap(), 2);
     a.line.off();
-    a.clean();
-    assert_eq!(a.key_generation().unwrap(), 2, "changée une seule fois");
+    // A ne peut pas savoir que cette clé est postérieure à ce qu'il a rendu : il la change à son tour, une fois.
+    // Ensuite, les deux postes s'arrêtent là.
+    for _ in 0..3 {
+        a.clean();
+        b.sync().unwrap();
+    }
+    assert_eq!((a.key_generation().unwrap(), b.key_generation().unwrap()), (3, 3), "les postes se relancent");
 }
 
 /// Clés absentes sans restauration annoncée : rien n'est redéposé, la personne est prévenue.

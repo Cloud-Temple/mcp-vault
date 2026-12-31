@@ -18,7 +18,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::crypto::{AccountKey, Bundle, Identity, ItemContext, KdfParameters, SealedItem, Secret, VaultKey, decode, encode, unlock_key};
+use crate::crypto::{AccountKey, Bundle, Identity, ItemContext, KdfParameters, KeyRecord, SealedItem, Secret, VaultKey, decode, encode, unlock_key};
 use crate::enroll::{API, Account, Invitation, Keys, brief, call, not_opened, refusal};
 use crate::error::{Error, Result};
 use crate::generator::strength;
@@ -296,8 +296,10 @@ fn discard(path: &Path) {
     }
 }
 
-/// Ce poste sait par lui-même que la clé du coffre doit changer, quoi que dise le serveur.
+/// Ce poste sait par lui-même que la clé du coffre doit changer, quoi que dise le serveur. Seule une clé que ce
+/// poste aura créée ENSUITE l'en libère : toute autre peut dater d'avant, et être connue d'un poste retiré.
 fn require_rekey(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM kv WHERE name='rekey_sent'", [])?;
     put(db, "rekey_own", &true)?;
     put(db, "rekey_wanted", &true)
 }
@@ -1060,10 +1062,8 @@ impl Vault {
             }
             let tx = begin(db)?;
             put(&tx, "keys", &Keys { bundle_version: 0, ..known_keys })?;
-            if restored {
-                // Clé rendue après une restauration : un poste retiré pendant les minutes perdues l'a peut-être connue.
-                require_rekey(&tx)?;
-            }
+            // Clé rendue après une restauration : un poste retiré pendant les minutes perdues l'a peut-être connue.
+            require_rekey(&tx)?;
             tx.commit()?;
             return Ok(false);
         };
@@ -1208,8 +1208,12 @@ impl Vault {
         let highest = get::<u32>(&tx, "key_highest")?.unwrap_or(0).max(known_keys.key_generation);
         let behind = keys.key_record != known_keys.key_record && keys.key_generation <= highest;
         put(&tx, "key_highest", &highest.max(keys.key_generation))?;
-        let own = behind || (get(&tx, "rekey_own")?.unwrap_or(false) && keys.key_record == known_keys.key_record);
-        put(&tx, "rekey_own", &own)?;
+        if behind {
+            require_rekey(&tx)?;
+        } else if get::<KeyRecord>(&tx, "rekey_sent")?.is_some_and(|sent| sent == keys.key_record) {
+            tx.execute("DELETE FROM kv WHERE name IN ('rekey_own','rekey_sent')", [])?;
+        }
+        let own = get::<bool>(&tx, "rekey_own")?.unwrap_or(false);
         put(&tx, "rekey_wanted", &(own || page["rekey_wanted"].as_bool().unwrap_or(false)))?;
         put(&tx, "cursor", &cursor)?;
         put(&tx, "notices", &notices)?;
@@ -1424,6 +1428,7 @@ impl Vault {
                         wrapped.insert(version.mutation_id, new.unwrap_or_else(|_| version.wrapped_key.clone()));
                     }
                 }
+                put(&inner.db, "rekey_sent", &record)?;
                 let body = json!({"expected_generation": keys.key_generation, "key_record": record, "wrapped": wrapped}).to_string();
                 (next.generation, body)
             };
@@ -1481,7 +1486,7 @@ impl Vault {
         let bundle = identity.seal(&unlock_key(new, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, keys.bundle.rank + 1)?;
         let body = json!({"expected_version": keys.bundle_version, "bundle": bundle}).to_string();
         // Retenu AVANT l'envoi : une application fermée pendant l'attente laisserait ici l'ancien mot de passe, quand
-        // le serveur a déjà le nouveau. Seul un refus certain rend l'ancien.
+        // le serveur a déjà le nouveau. Seul un refus rend l'ancien.
         let unsent = {
             let inner = self.lock_inner();
             let unsent = get::<bool>(&inner.db, "bundle_to_restore")?.unwrap_or(false);
@@ -1497,18 +1502,19 @@ impl Vault {
             answer = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
         }
         let inner = self.lock_inner();
-        match answer.and_then(|answer| Self::keep_bundle(&inner, &answer, bundle)) {
-            Ok(()) => put(&inner.db, "bundle_to_restore", &false),
-            // Le serveur l'a peut-être reçu. Annoncer un échec ferait oublier à la personne un mot de passe
-            // devenu le bon : le changement vaut ici, et repart à la prochaine synchronisation.
-            Err(Error::Offline(_)) => Ok(()),
-            Err(other) => {
+        match answer {
+            Err(other @ (Error::Refused { .. } | Error::Revoked)) => {
                 let tx = begin(&inner.db)?;
                 put(&tx, "keys", &keys)?;
                 put(&tx, "bundle_to_restore", &unsent)?;
                 tx.commit()?;
                 Err(other)
             }
+            Ok(answer) if Self::keep_bundle(&inner, &answer, bundle).is_ok() => put(&inner.db, "bundle_to_restore", &false),
+            // Sans réponse, ou réponse qui ne le confirme pas : le serveur l'a peut-être reçu. Annoncer un échec
+            // ferait oublier à la personne un mot de passe devenu le bon. Le changement vaut ici, et la prochaine
+            // synchronisation le renvoie, ou signale ce que fait le serveur.
+            _ => Ok(()),
         }
     }
 

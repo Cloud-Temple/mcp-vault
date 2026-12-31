@@ -169,7 +169,10 @@ fn recover(export: &str, card: &str, output: &str) -> Result<()> {
     if path.exists() {
         return Err(format!("{output} : existe déjà, rien n'est remplacé"));
     }
-    // Tout ce qui peut être refusé l'est avant de demander leurs parts aux porteurs.
+    // Tout ce qui peut être refusé l'est avant de demander leurs parts aux porteurs, dossier de sortie compris.
+    // Retiré aussitôt : une saisie interrompue ne doit pas laisser un fichier vide, qui gênerait la suivante.
+    drop(create_new(path)?);
+    std::fs::remove_file(path).map_err(|e| format!("{output} : {e}"))?;
     let private = ask((&public, needed))?;
     let key = VaultKey::open_with_escrow(&record, &private, &owner).map_err(|e| format!("Clé du coffre : {e}"))?;
     let done = write_plain(create_new(path)?, output, &key, &owner, &sealed, &json!({"personne": export["principal"], "recovery_id": export["recovery_id"], "export_sha256": digest}));

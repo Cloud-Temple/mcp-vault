@@ -69,7 +69,7 @@ const answers = {
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
     service_read: () => ({ password: SECRET }), service_disconnect: () => null, generate: () => 'mot-de-passe', strength: () => 4, settings: () => ({ theme: 'dark', lock_minutes: 10, clipboard_seconds: 30 }), lock: () => { stage = 'locked'; return null; }, copy_text: () => ({ seconds: 30 }), import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
-    enroll: () => ({ exists: false, escrow_checked: true, account: { server: 'https://v.test', org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
+    enroll: () => ({ exists: false, escrow_checked: true, account: { device_name: 'Mac', server: 'https://v.test', org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
     enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; }, notice_dismiss: () => null,
     unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
 };
@@ -153,8 +153,12 @@ const click = async (text) => {
         const typed = root.querySelector('textarea');
         assert.equal(named.disabled, true, 'nom encore modifiable alors qu\'il ne servirait plus');
         typed.value = 'mcpvault://autre';
-        typed.listeners.change({});
+        typed.listeners.input({});
         assert.equal(named.disabled, false, 'un autre lien doit permettre un autre nom');
+        named.value = 'Portable';
+        await submit();
+        assert($('#toast').textContent.includes('« Mac »'), 'nom ignoré sans le dire');
+        await click('Retour');
         await submit();          // lien d'invitation
         await submit();          // mot de passe maître
         assert($('#app').textContent.includes(KEY), 'la clé de compte aurait dû être montrée');

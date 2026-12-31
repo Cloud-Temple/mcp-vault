@@ -23,7 +23,7 @@ logger = logging.getLogger("mcp-vault.personal")
 CHECK_SECONDS = 30
 BATCH = 1000
 _BASE = "personal/withdrawals"
-_lock = threading.Lock()
+_lock = threading.RLock()  # Réentrant : le contrôle peut le prendre, et la recopie l'appelle en le tenant.
 _checked = {"at": None, "problem": None}
 _JOURNAL_AWAY = {"vault_unavailable", "personal_journal_unavailable"}
 
@@ -162,9 +162,11 @@ def _problem():
         return "personal_database_restored"
     if head and head["epoch"] != meta["epoch"]:
         return "personal_epoch_mismatch"
-    if head and copied > last and _read("head") == head:  # Relue : une recopie a pu aboutir entre-temps.
-        logger.warning("Journal des retraits en retard sur la base : retraits %s à %s à recopier", last + 1, copied)
-        transaction(lambda conn, meta: _copy_again(conn, last, copied))
+    if head and copied > last:
+        with _lock:
+            if _read("head") == head:  # Relue : une recopie a pu aboutir entre-temps, et aucune ne passe ici.
+                logger.warning("Journal des retraits en retard sur la base : retraits %s à %s à recopier", last + 1, copied)
+                transaction(lambda conn, meta: _copy_again(conn, last, copied))
     return None
 
 

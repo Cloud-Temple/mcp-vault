@@ -147,6 +147,12 @@ fn recuperation_d_un_export() {
     // Jamais par-dessus un fichier existant, ni avec les parts d'une autre clé. Refusé avant toute saisie.
     let twice = run(&["recuperer", &source, &card, &output], &[]);
     assert!(!twice.status.success() && said(&twice).contains("existe déjà"), "{}", said(&twice));
+    // Dossier de sortie absent : aucune part n'a été lue.
+    let nowhere = run(&["recuperer", &source, &card, &folder.at("absent/clair.json")], &[]);
+    assert!(!nowhere.status.success() && !said(&nowhere).contains("parts"), "{}", said(&nowhere));
+    // Parts refusées : le fichier préparé ne reste pas.
+    let unused = folder.at("inutile.json");
+    assert!(!run(&["recuperer", &source, &card, &unused], &all[..1]).status.success() && !Path::new(&unused).exists());
     // Export abîmé en fin de liste : rien n'est demandé aux porteurs, rien n'est écrit en clair.
     let mut broken = export.clone();
     broken["versions"][4]["item_id"] = json!("x");

@@ -90,7 +90,9 @@ La personne est prévenue sur ses postes, et chaque étape est au journal.
   `standalone_pg.py` vérifient le schéma `vault_metadata`, **pas** celui-ci.
 - **OpenBao** contient le journal des retraits d'accès, dans le coffre technique des métadonnées. Il suit la
   sauvegarde S3 habituelle, toutes les 60 secondes. C'est un seul exemplaire : si la base **et** OpenBao
-  sont restaurés à une date antérieure, les retraits faits entre-temps sont perdus.
+  sont restaurés à une date antérieure, les retraits faits entre-temps sont perdus. Si OpenBao **seul** revient un
+  peu en arrière, la base lui rend ce qui manque, avec un avertissement dans les journaux du service. S'il revient
+  d'avant le tout premier retrait, le journal est réputé perdu (étape 3 ci-dessous).
 
 Après restauration de la base, les coffres personnels restent fermés s'il manque des retraits d'accès (503,
 « fermés après une restauration »). Les coffres de service, eux, fonctionnent.
