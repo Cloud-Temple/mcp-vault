@@ -71,7 +71,7 @@ const answers = {
     service_read: () => ({ password: SECRET }), service_disconnect: () => null, generate: () => 'mot-de-passe', strength: () => 4, settings: () => ({ theme: 'dark', lock_minutes: 10, clipboard_seconds: 30 }), lock: () => { stage = 'locked'; return null; }, copy_text: () => ({ seconds: 30 }), import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
     enroll: () => ({ exists: false, escrow_checked: true, account: { device_name: 'Mac', server: 'https://v.test', org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
     enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; }, notice_dismiss: () => null,
-    unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
+    unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ total: 0, weak: [], reused: [], insecure_url: [] }),
 };
 let reader = null;          // lecture de fichier en cours
 const asked = [];           // commandes reçues
@@ -974,7 +974,7 @@ const click = async (text) => {
         assert(editor(), 'la saisie commencée ensuite a été fermée');
         S.editing = S.dirty = false;
         // Entre la fin de l'enregistrement, ou un départ, et l'écran suivant : plus de formulaire où taper.
-        for (const [slow, action] of [['state', () => editor().listeners.submit({ preventDefault() {} })], ['list', () => click('Cartes')]]) {
+        for (const [slow, action] of [['state', () => editor().listeners.submit({ preventDefault() {} })], ['list', () => click('Favoris')]]) {
             await start();
             held = slow;
             const leaving = action();
@@ -1014,7 +1014,7 @@ const click = async (text) => {
         await late('health', () => click('Santé'), add, 'page préparée trop tard');
         assert.equal(S.view, 'all');
         await show();
-        await late('list', () => click('Cartes'), add, 'liste relue trop tard');
+        await late('list', () => click('Favoris'), add, 'liste relue trop tard');
         // « Annuler » : le formulaire part tout de suite.
         await start();
         held = 'open';
@@ -1034,6 +1034,21 @@ const click = async (text) => {
             sent = null;
             await click(label);
             assert.equal(sent?.tag, 'v7', `« ${label} » sans la version affichée`);
+        }
+        // La copie rapide vise le champ utile du type, et seuls les types présents sont dans la barre.
+        for (const [kind, name, entry] of [['card', 'number', 'Cartes bancaires'], ['api', 'api_key', "Clés d'API"], ['server', 'password', 'Serveurs']]) {
+            const mine = { ...card, kind };
+            Object.assign(answers, { list: () => [mine], open: () => ({ ...mine, tag: 'v8', history: [], fields: [] }) });
+            await show();
+            const entries = root.querySelectorAll('.nav-item').map((n) => n.textContent);
+            assert(entries.some((e) => e.includes(entry)) && !entries.some((e) => e.includes('Passeports')), entries.join(' | '));
+            const row = root.querySelector('.row');
+            for (const quick of [() => heard.keydown({ metaKey: true, key: 'c', preventDefault() {} }), () => row.listeners.dblclick()]) {
+                sent = null;
+                quick();
+                await settle();
+                assert.deepEqual(sent, { id: card.id, name }, `${kind} : copie rapide`);
+            }
         }
         Object.assign(answers, { list: () => [] });
 

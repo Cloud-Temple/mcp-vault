@@ -1,6 +1,6 @@
 // Une fiche : lecture, modification, conflit.
 import { busy, $, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
-import { KINDS, LABELS, S, TEMPLATES, attempt, copy, invoke, labelOf, when } from "./state.js";
+import { EXAMPLES, FAMILIES, KINDS, LABELS, LONG, S, TEMPLATES, attempt, copy, invoke, labelOf, when } from "./state.js";
 import { endEditing, leave, refresh, renderDetail, select } from "./app.js";
 
 export function tile(item, big = false) {
@@ -166,8 +166,8 @@ function copyToService(id, item) {
 export const chooseKind = () => leave(pickKind);
 
 function pickKind() {
-  const close = dialog("Nouvelle fiche", null, h("div.menu", Object.entries(KINDS).map(([kind, k]) =>
-    h("button", { type: "button", onclick: () => { close(); create(kind); } }, h("span.tile.t1", icon(k.icon)), h("span", h("b", k.one), h("span.soft.small", k.hint))))), [["Annuler"]]);
+  const close = dialog("Nouvelle fiche", null, FAMILIES.map(([name, kinds], n) => [h("h3", name), h("div.menu", kinds.map((kind) =>
+    h("button", { type: "button", onclick: () => { close(); create(kind); } }, h("span.tile.t" + [1, 3, 5][n], icon(KINDS[kind].icon)), h("span", h("b", KINDS[kind].one), h("span.soft.small", KINDS[kind].hint)))))]), [["Annuler"]], "wide");
 }
 
 function create(kind) {
@@ -209,9 +209,9 @@ function form(item, save) {
   const rows = [];
 
   const add = (field, focus) => {
-    const long = ["private_key", "public_key"].includes(field.name) || field.value.includes("\n");
+    const long = LONG.includes(field.name) || field.value.includes("\n");
     const hidden = !["text", "url"].includes(field.kind);
-    const input = h(long ? "textarea.input.mono" : "input.input" + (hidden ? ".mono" : ""), { value: field.value, "aria-label": labelOf(field), autocomplete: "off", spellcheck: "false" });
+    const input = h(long ? "textarea.input.mono" : "input.input" + (hidden ? ".mono" : ""), { value: field.value, placeholder: EXAMPLES[field.name], "aria-label": labelOf(field), autocomplete: "off", spellcheck: "false" });
     if (hidden && !long) input.type = "password";
     const label = field.name ? h("span.label-input", labelOf(field)) : h("input.label-input", { value: field.label, placeholder: "Nom du champ", "aria-label": "Nom du champ", autocomplete: "off" });
     const row = { field, input, label };
@@ -229,7 +229,7 @@ function form(item, save) {
     if (focus) (field.name ? input : label).focus();
   };
   const more = (text, field) => h("button.link", { type: "button", onclick: () => add(field(), true) }, "+ " + text);
-  const foot = h("div.card-foot", item.kind === "login" && [more("Site", () => ({ name: "url", label: "", kind: "url", value: "" })), more("Code à usage unique", () => ({ name: "totp", label: "", kind: "totp", value: "" }))],
+  const foot = h("div.card-foot", item.kind !== "note" && [more("Site", () => ({ name: "url", label: "", kind: "url", value: "" })), more("Code à usage unique", () => ({ name: "totp", label: "", kind: "totp", value: "" }))],
     more("Texte", () => ({ name: "", label: "", kind: "text", value: "" })), more("Champ secret", () => ({ name: "", label: "", kind: "secret", value: "" })));
   lines.append(foot);
   item.fields.forEach((f) => add(f));

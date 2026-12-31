@@ -118,6 +118,13 @@ fn convert(item: &Item) -> (&'static str, Map<String, Value>) {
         "card" => &[("number", "number"), ("expiry", "expiry"), ("cvv", "cvv"), ("holder", "cardholder")],
         "key" => &[("private_key", "private_key"), ("public_key", "public_key"), ("passphrase", "passphrase")],
         "login" => &[("username", "username"), ("password", "password"), ("url", "url"), ("totp", "totp_secret")],
+        "api" => &[("api_key", "key"), ("api_secret", "secret"), ("url", "endpoint")],
+        "server" => &[("host", "host"), ("port", "port"), ("username", "username"), ("password", "password"), ("private_key", "private_key")],
+        "database" => &[("host", "host"), ("port", "port"), ("database", "database"), ("username", "username"), ("password", "password"), ("connection_string", "connection_string")],
+        "certificate" => &[("certificate", "certificate"), ("private_key", "private_key"), ("chain", "chain"), ("expiry", "expiry")],
+        "wifi" => &[("ssid", "ssid"), ("password", "password"), ("security", "security_type")],
+        "identity" => &[("name", "name"), ("email", "email"), ("phone", "phone"), ("address", "address"), ("company", "company")],
+        "crypto" => &[("seed_phrase", "seed_phrase"), ("private_key", "private_key"), ("wallet_address", "address")],
         _ => &[],
     };
     let notes = !item.notes.trim().is_empty();
@@ -126,7 +133,11 @@ fn convert(item: &Item) -> (&'static str, Map<String, Value>) {
         // Un champ libre ne prend ni la place d'un champ du type, ni celle des notes.
         let free = known.is_none();
         let reserved = |key: &str| free && (names.iter().any(|(_, to)| *to == key) || (notes && key == "notes"));
-        let mut key = known.unwrap_or_else(|| if field.label.is_empty() { "champ".into() } else { field.label.clone() });
+        let mut key = known.unwrap_or_else(|| match (field.label.as_str(), field.name.as_str()) {
+            ("", "") => "champ".into(),
+            ("", name) => name.to_owned(),
+            (label, _) => label.to_owned(),
+        });
         // `_type` et les autres noms réservés du serveur commencent par un trait bas.
         key = key.trim_start_matches('_').to_owned();
         let base = key.clone();
@@ -137,6 +148,11 @@ fn convert(item: &Item) -> (&'static str, Map<String, Value>) {
         }
         data.insert(key, Value::String(field.value.to_string()));
     }
+    if item.kind == "identity" {
+        // Le serveur veut un nom : celui de la personne, à défaut le titre de la fiche.
+        let whole = [item.field("first_name"), item.field("last_name")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        data.entry("name").or_insert(Value::String(if whole.is_empty() { item.title.clone() } else { whole }));
+    }
     let has = |names: &[&str]| names.iter().all(|n| data.contains_key(*n));
     let kind = match item.kind.as_str() {
         "login" if has(&["username", "password"]) => "login",
@@ -144,6 +160,13 @@ fn convert(item: &Item) -> (&'static str, Map<String, Value>) {
         "card" if has(&["number", "expiry", "cvv"]) => "credit_card",
         "key" if has(&["private_key"]) => "ssh_key",
         "note" if data.is_empty() => "secure_note",
+        "api" if has(&["key"]) => "api_key",
+        "server" if has(&["host", "username"]) => "server",
+        "database" if has(&["host", "username", "password"]) => "database",
+        "certificate" if has(&["certificate", "private_key"]) => "certificate",
+        "wifi" if has(&["ssid", "password"]) => "wifi",
+        "identity" => "identity",
+        "crypto" => "crypto_wallet",
         _ => "custom",
     };
     if notes {
@@ -172,6 +195,40 @@ mod tests {
         login.notes = "texte".to_owned().into();
         let (_, data) = convert(&login);
         assert_eq!(Value::Object(data), json!({"notes": "texte", "notes 2": "libre", "password": "vrai", "password 2": "libre"}));
+    }
+
+    /// Un type du serveur exige ses champs : chaque fiche complète y entre, une fiche incomplète reste libre.
+    #[test]
+    fn chaque_type_du_serveur_recoit_ses_champs() {
+        let cases: [(&str, &[&str], &str, &[&str]); 7] = [
+            ("api", &["api_key", "api_secret", "url"], "api_key", &["key", "secret", "endpoint"]),
+            ("server", &["host", "port", "username", "password"], "server", &["host", "port", "username", "password"]),
+            ("database", &["engine", "host", "port", "database", "username", "password"], "database", &["engine", "host", "port", "database", "username", "password"]),
+            ("certificate", &["host", "certificate", "private_key", "chain", "expiry"], "certificate", &["host", "certificate", "private_key", "chain", "expiry"]),
+            ("wifi", &["ssid", "password", "security"], "wifi", &["ssid", "password", "security_type"]),
+            ("crypto", &["seed_phrase", "wallet_address"], "crypto_wallet", &["seed_phrase", "address"]),
+            ("bank", &["bank", "iban"], "custom", &["bank", "iban"]),
+        ];
+        for (kind, names, expected, keys) in cases {
+            let fields: Vec<Field> = names.iter().map(|n| Field::new(n, "secret", format!("v-{n}"))).collect();
+            let of = |fields: Vec<Field>| convert(&Item { kind: kind.into(), title: "t".into(), fields, ..Default::default() });
+            let (found, data) = of(fields.clone());
+            assert_eq!(found, expected);
+            for (name, key) in names.iter().zip(keys) {
+                assert_eq!(data[*key], json!(format!("v-{name}")), "{kind}.{name}");
+            }
+            assert_eq!(data.len(), names.len(), "{kind}");
+            if !["crypto", "bank"].contains(&kind) {
+                // Sans son dernier champ exigé, le serveur refuserait le type.
+                let needed = if kind == "api" { "api_key" } else if kind == "certificate" { "private_key" } else if kind == "server" { "username" } else { "password" };
+                assert_eq!(of(fields.into_iter().filter(|f| f.name != needed).collect()).0, "custom", "{kind} sans {needed}");
+            }
+        }
+        let person = |fields: Vec<Field>| convert(&Item { kind: "identity".into(), title: "Moi".into(), fields, ..Default::default() });
+        assert_eq!(person(vec![]).1["name"], "Moi", "le serveur exige un nom");
+        let free = Field { label: "name".into(), ..Field::new("", "text", "libre") };
+        let (_, data) = person(vec![free, Field::new("first_name", "text", "Ada"), Field::new("last_name", "text", "Lovelace")]);
+        assert_eq!((&data["name"], &data["name 2"]), (&json!("Ada Lovelace"), &json!("libre")));
     }
 
     struct Fixed(Value);

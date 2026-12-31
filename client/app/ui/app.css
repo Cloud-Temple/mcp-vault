@@ -255,8 +255,10 @@ select.input { cursor: default; }
 .dialog h2 { font-size: 19px; font-weight: 660; margin-bottom: 8px; }
 .dialog > p { color: var(--soft); margin-bottom: 18px; }
 .dialog .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
-.menu { display: grid; gap: 4px; }
-.menu button { display: flex; align-items: center; gap: 14px; padding: 10px; border-radius: 12px; }
+.dialog.wide { width: min(780px, 100%); }
+.dialog h3 { padding: 14px 10px 4px; color: var(--soft); font-size: 12px; font-weight: 600; }
+.menu { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 2px; }
+.menu button { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 12px; }
 .menu button:hover { background: var(--hover); }
 .menu b { display: block; font-weight: 590; }
 #toast { position: fixed; left: 50%; bottom: 26px; z-index: 20; transform: translate(-50%, 20px); padding: 10px 18px; border-radius: 24px; background: #0d1b2c; color: white; font-weight: 550; box-shadow: var(--deep); opacity: 0; pointer-events: none; transition: .18s; max-width: 80vw; }

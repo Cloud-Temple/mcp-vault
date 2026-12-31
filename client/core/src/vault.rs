@@ -202,6 +202,8 @@ pub struct Status {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Health {
+    /// Fiches portant un mot de passe, quel que soit leur type.
+    pub total: usize,
     pub weak: Vec<Uuid>,
     /// Groupes de fiches partageant un même mot de passe.
     pub reused: Vec<Vec<Uuid>>,
@@ -761,6 +763,7 @@ impl Vault {
                 out.insecure_url.push(id);
             }
             let Some(password) = item.field("password") else { continue };
+            out.total += 1;
             if strength(password, &[&item.title, item.field("username").unwrap_or_default()]) < 3 {
                 out.weak.push(id);
             }

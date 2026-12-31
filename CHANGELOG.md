@@ -9,7 +9,8 @@
 - Chaque personne peut avoir son coffre, ouvert par une application pour macOS, Windows et Linux. Le chiffrement
   se fait sur le poste : le serveur ne peut pas lire les fiches.
 - L’application fonctionne sans réseau, synchronise plusieurs postes et montre les conflits au lieu de les
-  trancher. Import depuis 1Password, Bitwarden et CSV. Accès aux coffres de service selon les droits du jeton.
+  trancher. Vingt types de fiche, du compte bancaire au certificat ; l’import depuis 1Password et Bitwarden les
+  reconnaît. Import CSV. Accès aux coffres de service selon les droits du jeton.
 - L’organisation garde une clé de récupération partagée entre plusieurs porteurs. Récupérer un coffre demande
   trois administrateurs distincts, puis les porteurs. La personne est prévenue.
 - Suspendre une personne coupe tous ses postes immédiatement. Après une restauration ancienne de la base, les

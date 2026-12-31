@@ -23,7 +23,7 @@ export async function health() {
   if (!found) return page("Santé des mots de passe", null, unread("health"));
   const reused = found.reused.flat();
   const troubled = new Set([...found.weak, ...reused]);
-  const total = S.items.filter((i) => !i.trashed && i.kind === "login").length;
+  const total = found.total;
   const share = total ? Math.max(0, 1 - troubled.size / total) : 1;
   const block = (title, text, all, draw, rows = all.slice(0, SHOWN).map(draw)) => rows.length > 0 && h("div.card", h("h2", title), h("p.body.soft.small", text), rows, rest(all, rows.length));
   return page("Santé des mots de passe", "Calculée sur ce poste. Rien n'est envoyé, ni au serveur, ni ailleurs.",

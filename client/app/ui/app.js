@@ -175,6 +175,8 @@ const VIEWS = [["all", "Toutes les fiches", "all"], ["star", "Favoris", "star"],
 const shown = () => S.items.filter((i) =>
   S.view === "trash" ? i.trashed : !i.trashed && (S.view === "all" || (S.view === "star" ? i.favorite : S.view === "tag" ? i.tags.includes(S.tag) : i.kind === S.view)));
 
+const copyMain = (item) => item && copy("copy", { id: item.id, name: KINDS[item.kind]?.main || "password" });
+
 const TAGS = 100;
 function nav() {
   const { account, status, problem } = S.app;
@@ -190,7 +192,9 @@ function nav() {
   const [dot, text] = problem ? (problem.code === "offline" ? ["off", status.pending ? `Hors ligne, ${status.pending} à envoyer` : "Hors ligne"] : ["bad", "Synchronisation arrêtée"]) : status.pending ? ["off", `${status.pending} à envoyer`] : ["", "À jour"];
   return h("nav.nav", { "aria-label": "Coffre" },
     h("div.who", { "data-tauri-drag-region": "deep" }, h("div.face", [...account.display_name][0]?.toUpperCase()), h("div", h("b", account.display_name), h("small", account.org_name))),
-    h("div.nav-scroll", VIEWS.map(([key, text, name]) => entry(key, text, name, count(key))),
+    h("div.nav-scroll", VIEWS.map(([key, text, name]) => [key, text, name, count(key)])
+      // Vingt types : seuls ceux qui servent, et celui qui est ouvert.
+      .filter(([key, , , number]) => number > 0 || !KINDS[key] || S.view === key).map((view) => entry(...view)),
       tags.length > 0 && [h("h3", "Étiquettes"), tags.map(([tag, number]) => entry("tag", tag, "tag", number, tag)),
         uses.size > tags.length && h("p.soft.small", `Les plus utilisées, sur ${uses.size}. La recherche trouve les autres.`)],
       h("h3", "Outils"), status.proposals > 0 && entry("review", "À vérifier", "clash", status.proposals, null, true),
@@ -213,7 +217,7 @@ function list() {
     const first = Math.max(0, Math.floor(rows.scrollTop / ROW) - 5);
     const last = Math.min(items.length, first + Math.ceil((rows.clientHeight || 900) / ROW) + 10);
     canvas.replaceChildren(...items.slice(first, last).map((item, i) => {
-      const row = h("div.row", { role: "option", id: "f-" + item.id, "aria-selected": String(item.id === S.selected), onclick: () => select(item.id), ondblclick: () => item.kind === "login" && copy("copy", { id: item.id, name: "password" }) },
+      const row = h("div.row", { role: "option", id: "f-" + item.id, "aria-selected": String(item.id === S.selected), onclick: () => select(item.id), ondblclick: () => item.kind !== "note" && copyMain(item) },
         tile(item), h("div", h("b", item.title), h("small", item.subtitle || KINDS[item.kind]?.one || "")),
         h("span.marks", item.error || item.conflict ? icon("clash", "clash") : item.pending ? icon("clock") : null, item.favorite && icon("star", "star")));
       row.style.top = (first + i) * ROW + "px";
@@ -461,7 +465,7 @@ addEventListener("keydown", (e) => {
   else if (command && e.key === "n" && !S.editing && S.view !== "trash" && $(".rows")) { e.preventDefault(); chooseKind(); }
   else if (command && e.key === "l") { e.preventDefault(); lock(); }
   else if (command && e.key === ",") { e.preventDefault(); go("settings"); }
-  else if (command && e.key === "c" && S.selected && !typing && !String(getSelection())) { e.preventDefault(); copy("copy", { id: S.selected, name: "password" }); }
+  else if (command && e.key === "c" && S.selected && !typing && !String(getSelection())) { e.preventDefault(); copyMain(S.catalog.find((i) => i.id === S.selected)); }
   else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && $(".rows") && !S.editing && (!typing || document.activeElement.type === "search")) {
     const items = $(".rows").items;
     const at = items.findIndex((i) => i.id === S.selected);

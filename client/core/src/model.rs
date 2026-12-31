@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub const KINDS: [&str; 4] = ["login", "note", "card", "key"];
-
 /// `kind` et `Field::kind` restent des textes : une version plus récente du client peut en
 /// ajouter, et celle-ci doit rendre la fiche intacte après une modification.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -138,6 +136,11 @@ impl Item {
 
     /// Ligne secondaire de la liste ; jamais un secret, un numéro de carte est réduit.
     pub fn subtitle(&self) -> String {
+        // Un champ rendu secret par la personne ne doit pas réapparaître dans la liste.
+        let shown = |names: &[&str]| {
+            let of = |name: &&str| self.fields.iter().find(|f| f.name == **name && !f.is_secret() && !f.value.is_empty());
+            names.iter().find_map(of).map(|f| f.value.to_string()).unwrap_or_default()
+        };
         match self.kind.as_str() {
             "card" => match self.field("number") {
                 Some(number) => {
@@ -148,12 +151,22 @@ impl Item {
                 None => String::new(),
             },
             "note" => String::new(),
-            _ => self
-                .field("username")
-                .or_else(|| self.field("url"))
-                .or_else(|| self.fields.iter().find(|f| !f.is_secret() && !f.value.is_empty()).map(|f| f.value.as_str()))
-                .unwrap_or_default()
-                .into(),
+            "identity" => {
+                format!("{} {}", shown(&["first_name"]), shown(&["last_name"])).trim().into()
+            }
+            "code" => shown(&["place"]),
+            "membership" => shown(&["organisation"]),
+            "bank" => shown(&["bank", "holder"]),
+            "passport" | "id_card" | "driver" | "medical" => shown(&["holder"]),
+            "server" | "database" | "certificate" => shown(&["host"]),
+            "wifi" => shown(&["ssid"]),
+            "email" => shown(&["email", "username"]),
+            "software" => shown(&["version", "holder"]),
+            "crypto" => shown(&["wallet_address"]),
+            _ => match shown(&["username", "url"]) {
+                found if !found.is_empty() => found,
+                _ => self.fields.iter().find(|f| !f.is_secret() && !f.value.is_empty()).map(|f| f.value.to_string()).unwrap_or_default(),
+            },
         }
     }
 
@@ -183,6 +196,33 @@ mod tests {
     fn known(password: &str, history: &[(&str, &str)]) -> Item {
         let history = history.iter().map(|(v, until)| Former { value: Zeroizing::new((*v).into()), until: (*until).into() }).collect();
         Item { fields: vec![Field::new("password", "secret", password)], history, ..Default::default() }
+    }
+
+    /// La liste et la recherche s'affichent sans rien demander : aucune valeur masquée n'y passe, pour
+    /// aucun type, même si la personne a masqué un champ d'ordinaire affiché.
+    #[test]
+    fn aucun_type_ne_montre_un_secret_dans_la_liste() {
+        let screen = include_str!("../../app/ui/state.js");
+        let forms = screen.split("export const TEMPLATES").nth(1).unwrap().split("}).map").next().unwrap();
+        let mut seen = 0;
+        for line in forms.lines().filter_map(|l| l.trim().strip_suffix("\",")) {
+            let (kind, names) = line.split_once(": \"").unwrap();
+            let fill = |hide_all: bool| Item {
+                kind: kind.into(),
+                fields: names.split(' ').filter(|n| !n.is_empty()).map(|n| {
+                    let hidden = hide_all || n.ends_with('!');
+                    Field::new(n.trim_end_matches('!'), if hidden { "secret" } else { "text" }, if hidden { "SECRET-123456789012" } else { "visible" })
+                }).collect(),
+                ..Default::default()
+            };
+            for item in [fill(false), fill(true)] {
+                let subtitle = item.subtitle();
+                assert!(!subtitle.contains("SECRET") && !item.search_text().contains("secret"), "{kind} : {subtitle}");
+            }
+            assert_eq!(fill(false).subtitle().is_empty(), ["note"].contains(&kind), "{kind} : une ligne qui aide à reconnaître la fiche");
+            seen += 1;
+        }
+        assert_eq!(seen, 20);
     }
 
     /// Les dates viennent des postes : une horloge qui recule ne doit faire passer aucun mot de passe

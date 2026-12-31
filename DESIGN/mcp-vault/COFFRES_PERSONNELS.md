@@ -298,7 +298,7 @@ valeur demandée, au moment où elle l'est.
 
 | Version | Contenu |
 |---|---|
-| 1 | Identifiants, notes, cartes, clés ; recherche ; générateur ; copie effacée après 30 s ; verrouillage ; Touch ID et Windows Hello ; import 1Password, Bitwarden, CSV ; coffres de service visibles selon les droits |
+| 1 | Vingt types de fiche (quotidien, papiers et argent, technique) ; recherche ; générateur ; copie effacée après 30 s ; verrouillage ; Touch ID et Windows Hello ; import 1Password, Bitwarden, CSV ; coffres de service visibles selon les droits |
 | 2 | **Lien avec les agents locaux** : serveur MCP local, approbation par la personne à chaque accès ; `run` qui place un secret dans l'environnement d'une commande sans le montrer au modèle ; agent SSH |
 | 3 | Extension de navigateur, partage entre personnes |
 

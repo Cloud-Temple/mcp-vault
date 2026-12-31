@@ -23,6 +23,13 @@ const PATHS = {
   all: "M4 5h16M4 12h16M4 19h16", star: "m12 3 2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 16.9l-5.4 2.9 1.1-6.1L3.2 9.4l6.1-.8z",
   login: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4 20c.8-3.6 4-5.5 8-5.5s7.200 1.900 8 5.500", card: "M3 6.500h18v11H3zM3 10h18M6.500 14.500h3",
   note: "M6 3h8l5 5v13H6zM14 3v5h5M9 13h7M9 17h5", key: "M15 9a4 4 0 1 0-3.500 4L13 14.500h2v2h2v2h3v-3L15.200 10.800M9.500 8.500h.01",
+  person: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M5 20c.7-3.500 3.500-5.500 7-5.500s6.300 2 7 5.500", code: "M6 3h12v18H6zM9.500 7.500h5M9.500 12h.01M12 12h.01M14.500 12h.01M9.500 16h.01M12 16h.01M14.500 16h.01",
+  badge: "M3 5.500h18v13H3zM8.500 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4M5.500 16c.4-1.600 1.500-2.300 3-2.300s2.600.700 3 2.300M14.500 9.500h4M14.500 13h4", bank: "M3 9.500 12 4l9 5.500zM5.500 10v7M10 10v7M14 10v7M18.500 10v7M3 20h18",
+  passport: "M5 3h14v18H5zM12 14a3.500 3.500 0 1 0 0-7 3.500 3.500 0 0 0 0 7M8.500 10.500h7M9 17.500h6", car: "M3 17v-4.500l2-1L7.500 6.500h7l3.500 5 3 1V17h-2M15 17H9M5 17H3M7 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4M17 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4M5 11.500h13M11 6.500v5",
+  health: "M12 20S4 15 4 9.300A4.300 4.300 0 0 1 12 7a4.300 4.300 0 0 1 8 2.300C20 15 12 20 12 20M12 9.500v5M9.500 12h5", coin: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M9.500 8h4a2 2 0 0 1 0 4h-4zM9.500 12h4.500a2 2 0 0 1 0 4H9.500zM11.500 6.500V8M11.500 16v1.500",
+  database: "M12 9c4.400 0 7.500-1.200 7.500-3S16.400 3 12 3 4.500 4.200 4.500 6 7.600 9 12 9M4.500 6v12c0 1.800 3.100 3 7.500 3s7.500-1.200 7.500-3V6M4.500 12c0 1.800 3.100 3 7.500 3s7.500-1.200 7.500-3", api: "m8.500 7-5 5 5 5M15.500 7l5 5-5 5M13.500 5l-3 14",
+  certificate: "M4 4h16v11h-5M9 15H4V4M8 8h8M12 17.500a3 3 0 1 0 0-6 3 3 0 0 0 0 6M10.300 17l-.8 4 2.500-1.300 2.500 1.300-.8-4", wifi: "M3 9.500a13 13 0 0 1 18 0M6 13a8.500 8.500 0 0 1 12 0M9 16.300a4.300 4.300 0 0 1 6 0M12 19.500h.01",
+  mail: "M3 5.500h18v13H3zM3.500 6.500 12 13l8.500-6.500", software: "M4 4h16v12H4zM9 20h6M12 16v4M8 10l2.500 2.500L16 7.500",
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5", tag: "M3 12V4h8l9.500 9.500-8 8zM7.500 8h.01",
   shield: "M12 3 4.500 6v5.500c0 4.600 3 7.900 7.500 9.500 4.500-1.600 7.500-4.900 7.500-9.500V6zM9 12l2 2 4-4.500", server: "M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01",
   dice: "M5 5h14v14H5zM9 9h.01M15 15h.01M15 9h.01M9 15h.01", gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M12 3v2.500M12 18.500V21M3 12h2.500M18.500 12H21M5.600 5.600l1.800 1.800M16.600 16.600l1.800 1.800M5.600 18.400l1.800-1.800M16.600 7.400l1.800-1.800",
@@ -100,10 +107,10 @@ export async function busy(node, action) {
 }
 
 /** Ouvre une fenêtre ; rend la fonction de fermeture. */
-export function dialog(title, text, body, buttons = []) {
+export function dialog(title, text, body, buttons = [], size = "") {
   const before = document.activeElement;
   const close = () => { if (veil.isConnected) { veil.remove(); before?.focus?.(); } };
-  const box = h("div.dialog", { role: "dialog", "aria-modal": "true", "aria-label": title },
+  const box = h("div.dialog" + (size && "." + size), { role: "dialog", "aria-modal": "true", "aria-label": title },
     h("h2", title), text && h("p", text), body,
     h("div.foot", buttons.map(([label, action, kind]) => button(label, async () => { if (!box.inert && (await busy(box, async () => action?.())) !== false) close(); }, kind))));
   const veil = h("div.veil", {
