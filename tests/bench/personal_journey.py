@@ -140,7 +140,7 @@ def main():
     assert isinstance(raw, str), sorted(token)
     assert [v["id"] for v in first("service_connect", token=raw)] == ["equipe"]
     fiche = first("add", item={**item("Compte de service", username="robot", password="pour-l-equipe"), "notes": ""})["id"]
-    first("service_copy_item", vault="equipe", path="web/robot", id=fiche)
+    first("service_copy_item", vault="equipe", path="web/robot", id=fiche, tag=first("open", id=fiche)["tag"])
     assert "pour-l-equipe" in json.dumps(first("service_read", vault="equipe", path="web/robot"))
     first("service_copy_item", refused=True, vault="equipe", path="web/robot", id=fiche)
     first("service_read", refused=True, vault="metadonnees", path="sql/app")
