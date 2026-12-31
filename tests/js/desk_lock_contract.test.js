@@ -89,7 +89,7 @@ define('setInterval', (fn) => { tick = fn; return 0; });
 define('Event', class {});
 define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
 define('window', { __TAURI__: { core: { invoke: async (_, { command, args }) => {
-    if (['import_run', 'copy_text', 'save', 'settings'].includes(command)) sent = args;
+    if (['import_run', 'copy_text', 'save', 'settings', 'copy', 'reveal', 'open_url'].includes(command)) sent = args;
     asked.push(command);
     const answer = answers[command]();
     if (command === held) await new Promise((done) => { release = done; });
@@ -210,12 +210,23 @@ const click = async (text) => {
             return [kept, sent?.text];
         };
         const field = { selectionStart: 2, selectionEnd: 5, value: 'abSECde', type: 'text', events: 0,
-            setRangeText(_, a, b) { this.value = this.value.slice(0, a) + this.value.slice(b); }, dispatchEvent() { this.events += 1; } };
+            setRangeText(_, a, b) { this.value = this.value.slice(0, a) + this.value.slice(b); }, dispatchEvent() { this.events += 1; }, closest: () => null };
         assert.deepEqual(await native('copy', body, SECRET), [false, SECRET]);
         assert.deepEqual(await native('copy', field), [false, 'SEC']);
         assert.equal(field.value, 'abSECde');
         assert.deepEqual(await native('copy', { ...field, type: 'password' }), [false, undefined], 'une valeur masquée ne se copie pas');
         assert.deepEqual(await native('copy', body), [true, undefined], 'sans sélection, rien à faire');
+        // Pendant une coupe, le formulaire attend : enregistré, il partirait avec le texte coupé.
+        const around = new Node('form');
+        const cutting = { ...field, value: 'abSECde', closest: () => around };
+        held = 'copy_text';
+        const cut = native('cut', cutting);
+        await settle();
+        assert.deepEqual([around.inert, cutting.value], [true, 'abSECde']);
+        held = null;
+        release();
+        await cut;
+        assert.deepEqual([around.inert, cutting.value], [false, 'abde']);
         const copies = answers.copy_text;
         answers.copy_text = () => { throw { code: 'invalid', message: 'refus' }; };
         await native('cut', field);
@@ -314,16 +325,44 @@ const click = async (text) => {
         await settle();
         Object.assign(answers, { list: () => [] });
 
+        // Une action sur un champ désigné par sa place nomme la version affichée.
+        Object.assign(answers, { list: () => [{ ...card, kind: 'login' }], open: () => ({ ...card, kind: 'login', tag: 'v7', history: ['2025-01-01T00:00:00Z'],
+            fields: [{ name: 'username', kind: 'text', value: 'u' }, { name: 'password', kind: 'secret', secret: true, value: '' }, { name: 'url', kind: 'url', value: 'a.fr' }] }),
+            copy: () => ({ seconds: 30 }), reveal: () => 'x', open_url: () => null });
+        await show();
+        for (const label of ['Copier Identifiant', 'Afficher', 'Ouvrir le site', 'Copier']) {
+            sent = null;
+            await click(label);
+            assert.equal(sent?.tag, 'v7', `« ${label} » sans la version affichée`);
+        }
+        Object.assign(answers, { list: () => [] });
+
         // Deux réglages changés coup sur coup : le second ne remet pas l'ancienne valeur du premier.
         await boot();
         await click('Réglages');
         const kept = [];
-        answers.settings = () => { kept.push(sent.settings); return null; };
+        let stored = answers.state().settings;
+        const { state } = answers;
+        answers.state = () => ({ ...state(), settings: stored });
+        answers.settings = () => { kept.push(sent.settings); return (stored = { ...stored, ...sent.settings }); };
         const choose = (name, value) => root.querySelectorAll('select').find((n) => n.attributes['aria-label'] === name).listeners.change({ target: { value } });
         choose('lock_minutes', '1');
         choose('clipboard_seconds', '15');
         await settle();
-        assert.deepEqual([kept.at(-1).lock_minutes, kept.at(-1).clipboard_seconds], [1, 15]);
+        assert.deepEqual(kept, [{ lock_minutes: 1 }, { clipboard_seconds: 15 }], 'seul le réglage changé doit partir');
+        // Page quittée puis rouverte pendant l'enregistrement : elle attend, puis montre la valeur gardée.
+        held = 'settings';
+        choose('lock_minutes', '5');
+        await settle();
+        const confirm = release;
+        held = null;
+        await click('Générateur');
+        await click('Réglages');
+        confirm();
+        await settle();
+        const option = root.querySelectorAll('select').find((n) => n.attributes['aria-label'] === 'lock_minutes').children.find((o) => 'selected' in o.attributes);
+        assert.equal(option.value, 5, 'ancienne valeur affichée');
+        answers.state = state;
 
         // Générateur : rien à utiliser tant qu'aucun tirage n'est revenu, puis seulement le dernier demandé.
         const { generator } = await import(pathToFileURL(path.join(folder, 'item.js')));

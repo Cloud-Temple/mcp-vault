@@ -18,12 +18,12 @@ function coloured(text) {
 
 const HINTS = ["Très faible", "Faible", "Moyen"];
 
-function secretLine(id, field, index) {
+function secretLine(at, field, index) {
   const value = h("div.value.mono", "••••••••••••");
   let shown = false;
   const eye = iconButton("eye", "Afficher", () => busy(eye, async () => {
     if (!shown) {
-      const text = await attempt(() => invoke("reveal", { id, index }));
+      const text = await attempt(() => invoke("reveal", { ...at, index }));
       if (text == null) return;
       value.replaceChildren(...coloured(text));
       value.classList.add("selectable");
@@ -39,21 +39,21 @@ function secretLine(id, field, index) {
   const weak = field.strength != null && field.strength < 3;
   return h("div.line",
     h("div", h("span.label", labelOf(field), weak && h("span.hint", HINTS[field.strength])), value),
-    eye, iconButton("copy", "Copier " + labelOf(field), () => copy("copy", { id, index })));
+    eye, iconButton("copy", "Copier " + labelOf(field), () => copy("copy", { ...at, index })));
 }
 
-function totpLine(id, field, index) {
+function totpLine(at, field, index) {
   const value = h("div.value.mono", "…");
   const dial = ring(1);
   const line = h("div.line", h("div", h("span.label", labelOf(field)), value), dial,
-    iconButton("copy", "Copier le code", () => copy("totp", { id, index, copy: true })));
+    iconButton("copy", "Copier le code", () => copy("totp", { ...at, index, copy: true })));
   let until = 0, period = 30;
   const tick = async () => {
     if (!line.isConnected && until) return clearInterval(timer);
     const now = Date.now();
     if (now >= until) {
       try {
-        const { code, left } = await invoke("totp", { id, index });
+        const { code, left } = await invoke("totp", { ...at, index });
         until = now + left * 1000;
         period = Math.max(30, left);
         value.textContent = code.slice(0, code.length / 2) + " " + code.slice(code.length / 2);
@@ -71,11 +71,11 @@ function totpLine(id, field, index) {
   return line;
 }
 
-function plainLine(id, field, index) {
+function plainLine(at, field, index) {
   const isUrl = field.kind === "url";
   return h("div.line", h("div", h("span.label", labelOf(field)), h("div.value.selectable", field.value)),
-    isUrl && iconButton("open", "Ouvrir le site", () => attempt(() => invoke("open_url", { id, index }))),
-    iconButton("copy", "Copier " + labelOf(field), () => copy("copy", { id, index })));
+    isUrl && iconButton("open", "Ouvrir le site", () => attempt(() => invoke("open_url", { ...at, index }))),
+    iconButton("copy", "Copier " + labelOf(field), () => copy("copy", { ...at, index })));
 }
 
 let drawing = 0;
@@ -86,6 +86,7 @@ export async function renderItem(host, id) {
   const summary = S.items.find((i) => i.id === id);
   const item = await attempt(() => invoke("open", { id }));
   if (!item || late()) return;
+  const at = { id, tag: item.tag }; // la version affichée, exigée par toute action sur un champ désigné par sa place
   const page = h("div.page");
   if (item.kind === "unreadable") {
     page.append(h("div.note.bad", icon("clash"), h("div", h("b", "Cette fiche est illisible"),
@@ -109,15 +110,15 @@ export async function renderItem(host, id) {
   if (summary?.conflict) page.append(await conflict(id));
   if (late()) return;
   if (item.fields.length) {
-    page.append(h("div.card", item.fields.map((f, i) => (f.kind === "totp" ? totpLine : f.secret ? secretLine : plainLine)(id, f, i))));
+    page.append(h("div.card", item.fields.map((f, i) => (f.kind === "totp" ? totpLine : f.secret ? secretLine : plainLine)(at, f, i))));
   }
   if (item.notes.trim()) page.append(h("div.card", h("h2", item.kind === "note" ? "Contenu" : "Notes"), h("div.notes.selectable", item.notes)));
   if (item.history.length) {
     page.append(h("div.card", h("h2", "Anciens mots de passe"), item.history.map((until, i) => {
       const value = h("div.value.mono", "••••••••••••");
       return h("div.line", h("div", h("span.label", "Jusqu'au " + when(until)), value),
-        iconButton("eye", "Afficher", async (e) => { const text = await attempt(() => invoke("reveal", { id, history: i })); if (text != null) { value.replaceChildren(...coloured(text)); e.target.closest("button").remove(); } }),
-        iconButton("copy", "Copier", () => copy("copy", { id, history: i })));
+        iconButton("eye", "Afficher", async (e) => { const text = await attempt(() => invoke("reveal", { ...at, history: i })); if (text != null) { value.replaceChildren(...coloured(text)); e.target.closest("button").remove(); } }),
+        iconButton("copy", "Copier", () => copy("copy", { ...at, history: i })));
     })));
   }
   if (item.updated_at) page.append(h("p.meta", "Modifiée le " + when(item.updated_at) + (summary?.pending ? ", pas encore envoyée" : "")));
@@ -153,7 +154,7 @@ function copyToService(id, item) {
     h("label.check", agree, h("span", "J'ai compris que cette copie sera lisible par le serveur"))),
   [["Annuler"], ["Copier", async () => {
     if (!agree.checked) { toast("Cochez la case pour continuer", true); return false; }
-    return (await attempt(() => invoke("service_copy_item", { id, vault: vault.value, path: path.value.trim() }), "Copie faite")) !== undefined;
+    return (await attempt(() => invoke("service_copy_item", { id, tag: item.tag, vault: vault.value, path: path.value.trim() }), "Copie faite")) !== undefined;
   }, "main"]]);
 }
 

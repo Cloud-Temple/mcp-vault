@@ -38,7 +38,7 @@ function step(title, text, fields, label, action) {
   const submit = h("button.btn.main.wide", { type: "submit" }, label);
   const form = h("form", { onsubmit: async (e) => {
     e.preventDefault();
-    if (submit.disabled) return;
+    if (submit.disabled || form.inert) return;
     submit.disabled = true;
     error.textContent = "";
     try { await busy(form, action); } catch (problem) {
@@ -390,9 +390,13 @@ for (const name of ["copy", "cut"]) {
     if (!text) return;
     e.preventDefault();
     if (typed && field.type === "password") return; // masqué : le système non plus ne le copie pas
-    if (!(await copy("copy_text", { text })) || name !== "cut" || !typed || field.value !== before) return;
-    field.setRangeText("", start, end, "end");
-    field.dispatchEvent(new Event("input", { bubbles: true }));
+    if (name !== "cut" || !typed) return copy("copy_text", { text });
+    // Le formulaire attend avec la coupe : enregistré entre-temps, il partirait avec le texte coupé.
+    await busy(field.closest("form, .dialog") || field, async () => {
+      if (!(await copy("copy_text", { text })) || field.value !== before) return;
+      field.setRangeText("", start, end, "end");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
   });
 }
 

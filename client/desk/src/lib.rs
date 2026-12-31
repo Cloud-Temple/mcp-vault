@@ -294,12 +294,18 @@ impl Desk {
             "state" => return self.state(),
             "active" => Value::Null,
             "settings" => {
-                let settings: Settings = arg(args, "settings")?;
+                // Seuls les réglages nommés changent, sous le verrou : un écran qui montrait d'anciennes
+                // valeurs ne les remet pas, et le fichier garde l'ordre des demandes.
+                let mut held = hold(&self.settings);
+                let mut next = value(&*held);
+                let change: serde_json::Map<String, Value> = arg(args, "settings")?;
+                next.as_object_mut().expect("structure simple").extend(change);
+                let settings: Settings = arg(&json!({ "settings": next }), "settings")?;
                 settings.check()?;
                 let text = serde_json::to_vec_pretty(&settings).expect("réglages simples");
                 std::fs::write(self.folder.join("reglages.json"), text).map_err(|e| Error::Storage(e.to_string()))?;
-                *hold(&self.settings) = settings;
-                Value::Null
+                *held = settings;
+                next
             }
 
             "enroll" => return self.enroll(args),
@@ -332,6 +338,7 @@ impl Desk {
                 let (vault, id) = (self.vault()?, id()?);
                 let opened = vault.get(id)?;
                 let mut out = masked(&opened.item);
+                out["tag"] = json!(opened.tag);
                 out["trashed"] = json!(vault.list("")?.iter().any(|s| s.id == id && s.trashed));
                 out
             }
@@ -551,15 +558,26 @@ impl Desk {
 
     // ── Secrets ──────────────────────────────────────────────────────────────
 
-    /// Valeur désignée par `id` et `index`, ou `history` pour un ancien mot de passe.
+    /// La fiche telle que la personne la voit. Une synchronisation a pu la changer depuis : à la même
+    /// place, un mot de passe aurait remplacé l'identifiant qu'elle croit copier.
+    fn shown(&self, args: &Value) -> Result<Item> {
+        let opened = self.vault()?.get(arg(args, "id")?)?;
+        if opened.tag != arg::<Uuid>(args, "tag")? {
+            return Err(Error::invalid("Cette fiche vient de changer : vérifiez-la, puis recommencez"));
+        }
+        Ok(opened.item)
+    }
+
+    /// Valeur désignée par son `name`, ou par sa place (`index`, `history`) dans la version affichée (`tag`).
     fn secret_of(&self, args: &Value) -> Result<Zeroizing<String>> {
-        let item = self.vault()?.get(arg(args, "id")?)?.item;
         let missing = || Error::invalid("Champ inconnu");
+        if let Some(name) = args["name"].as_str() {
+            let item = self.vault()?.get(arg(args, "id")?)?.item;
+            return item.field(name).map(|v| Zeroizing::new(v.to_owned())).ok_or_else(missing);
+        }
+        let item = self.shown(args)?;
         if let Some(index) = args["history"].as_u64() {
             return Ok(item.history.get(index as usize).ok_or_else(missing)?.value.clone());
-        }
-        if let Some(name) = args["name"].as_str() {
-            return item.field(name).map(|v| Zeroizing::new(v.to_owned())).ok_or_else(missing);
         }
         Ok(item.fields.get(arg::<usize>(args, "index")?).ok_or_else(missing)?.value.clone())
     }
@@ -568,7 +586,7 @@ impl Desk {
     /// pas faire lancer autre chose qu'une page web (`file:`, `javascript:`, autre application).
     pub fn url_of(&self, args: &Value) -> std::result::Result<String, Value> {
         let check = || {
-            let item = self.vault()?.get(arg(args, "id")?)?.item;
+            let item = self.shown(args)?;
             let field = item.fields.get(arg::<usize>(args, "index")?).filter(|f| f.kind == "url");
             let text = field.ok_or_else(|| Error::invalid("Ce champ n'est pas une adresse"))?.value.trim().to_owned();
             let text = if text.contains("://") { text } else { format!("https://{text}") };
@@ -742,7 +760,7 @@ impl Desk {
             }
             "service_copy_item" => {
                 let (target, path) = place()?;
-                service.copy(&target, &path, &vault.get(arg(args, "id")?)?.item)?;
+                service.copy(&target, &path, &self.shown(args)?)?;
                 Value::Null
             }
             _ => return Err(Error::invalid("Commande inconnue")),

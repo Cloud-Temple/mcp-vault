@@ -106,17 +106,18 @@ async function showSecret(vault, path) {
   })), [["Fermer"]]);
 }
 
+// L'un après l'autre, même si la page est quittée puis rouverte entre deux changements.
+let saving = Promise.resolve();
+
 // ── Réglages ─────────────────────────────────────────────────────────────────
 
 export async function settings() {
+  await saving;
   const { account, settings: current, status, version } = S.app;
-  // L'un après l'autre : deux changements rapprochés partiraient sinon des mêmes réglages, et le second annulerait le premier.
-  let saving = Promise.resolve();
   const save = (change) => (saving = saving.then(async () => {
-    const next = { ...S.app.settings, ...change };
-    if ((await attempt(() => invoke("settings", { settings: next }))) === undefined) return S.view === "settings" && go("settings");
-    S.app.settings = next;
-    applyTheme();
+    const next = await attempt(() => invoke("settings", { settings: change }));
+    if (next) { S.app.settings = next; applyTheme(); }
+    else if (S.view === "settings") go("settings"); // sans attendre : la page attend elle-même cette file
   }));
   const choice = (name, options) => h("select.input", { "aria-label": name, onchange: (e) => save({ [name]: typeof current[name] === "number" ? Number(e.target.value) : e.target.value }) },
     options.map(([value, text]) => h("option", { value, selected: current[name] === value }, text)));

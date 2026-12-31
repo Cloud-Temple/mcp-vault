@@ -83,6 +83,10 @@ fn str_of<'a>(value: &'a Value, name: &str) -> &'a str {
     value[name].as_str().unwrap_or_default()
 }
 
+fn too_much() -> Error {
+    Error::invalid(format!("Trop de contenu pour un seul import ({MAX_ITEMS} fiches au plus) : l'exporter en plusieurs fois"))
+}
+
 /// Une fiche sans titre prend le nom du site, pour rester trouvable.
 fn finish(out: &mut Imported, mut item: Item) -> Result<()> {
     if item.fields.len() > MAX_PARTS || item.tags.len() > MAX_PARTS {
@@ -92,7 +96,7 @@ fn finish(out: &mut Imported, mut item: Item) -> Result<()> {
     out.weight += item.history.iter().map(|h| h.value.len()).sum::<usize>();
     out.weight += item.fields.iter().map(|f| f.label.len() + f.value.len()).sum::<usize>();
     if out.weight > MAX_WEIGHT || out.items.len() + out.skipped.len() >= MAX_ITEMS {
-        return Err(Error::invalid(format!("Trop de contenu pour un seul import ({MAX_ITEMS} fiches au plus) : l'exporter en plusieurs fois")));
+        return Err(too_much());
     }
     if item.title.trim().is_empty() {
         item.title = item.host().unwrap_or_else(|| "Sans titre".into());
@@ -174,14 +178,17 @@ fn bitwarden(text: &str) -> Result<Imported> {
         list(&root, "folders").chain(list(&root, "collections")).filter_map(|f| Some((f["id"].as_str()?, f["name"].as_str()?))).collect();
     let mut out = Imported::default();
     for entry in entries {
+        // Un nom écrit une fois peut être cité mille fois par fiche : pesé avant d'être recopié.
+        let cited = std::iter::once(&entry["folderId"]).chain(list(entry, "collectionIds"));
+        let tags: Vec<&str> = cited.filter_map(|id| folders.get(id.as_str()?).copied()).take(MAX_PARTS + 1).collect();
+        if out.weight + tags.iter().map(|t| t.len()).sum::<usize>() > MAX_WEIGHT {
+            return Err(too_much());
+        }
         let mut item = Item {
             title: str_of(entry, "name").into(),
             favorite: entry["favorite"] == true,
             notes: Zeroizing::new(str_of(entry, "notes").into()),
-            tags: std::iter::once(&entry["folderId"])
-                .chain(list(entry, "collectionIds").take(MAX_PARTS + 1))
-                .filter_map(|id| folders.get(id.as_str()?).map(|name| (*name).to_owned()))
-                .collect(),
+            tags: tags.into_iter().map(str::to_owned).collect(),
             ..Default::default()
         };
         item.kind = match entry["type"].as_u64() {
@@ -360,6 +367,20 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn noms_de_dossiers_peses_avant_d_etre_recopies() {
+        let file = |size: usize, cited: usize| {
+            serde_json::json!({"encrypted": false, "collections": [{"id": "c", "name": "n".repeat(size)}],
+                   "items": [{"type": 2, "name": "Note", "notes": "x", "collectionIds": vec!["c"; cited]}]}).to_string()
+        };
+        // Au-delà des deux bornes : c'est le poids, vérifié avant toute copie, qui doit refuser.
+        let refused = read(file(200_000, MAX_PARTS + 1).as_bytes()).unwrap_err().to_string();
+        assert!(refused.contains("Trop de contenu"), "{refused}");
+        let refused = read(file(10, MAX_PARTS + 1).as_bytes()).unwrap_err().to_string();
+        assert!(refused.contains("étiquettes"), "{refused}");
+        assert_eq!(read(file(10, MAX_PARTS).as_bytes()).unwrap().items[0].tags.len(), MAX_PARTS);
+    }
 
     #[test]
     fn csv_de_chrome_et_de_bitwarden() {

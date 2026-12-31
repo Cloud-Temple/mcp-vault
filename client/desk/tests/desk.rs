@@ -146,6 +146,11 @@ fn login(title: &str) -> Value {
         {"name": "", "label": "Question", "kind": "inconnu", "value": "Rép0nse-Cachée"}]})
 }
 
+/// Champ désigné par sa place dans la version actuellement affichée.
+fn at(post: &Post, id: &str, name: &str, place: usize) -> Value {
+    json!({"id": id, "tag": post.ok("open", json!({ "id": id }))["tag"], name: place})
+}
+
 fn add(post: &Post, title: &str) -> String {
     post.ok("add", json!({ "item": login(title) }))["id"].as_str().unwrap().into()
 }
@@ -163,7 +168,7 @@ fn rien_de_secret_ne_part_vers_l_interface_ni_en_clair_sur_le_disque() {
     for secret in [SECRET, "Rép0nse-Cachée", MASTER] {
         assert!(!shown.contains(secret), "« {secret} » visible sans l'avoir demandé");
     }
-    assert_eq!(post.ok("reveal", json!({"id": id, "index": 1})), SECRET);
+    assert_eq!(post.ok("reveal", at(&post, &id, "index", 1)), SECRET);
     let disk = post.disk();
     assert!(disk.len() > 10_000);
     for clear in [SECRET, "dominique", "Banque", "mabanque-essai", MASTER] {
@@ -571,7 +576,7 @@ fn copie_en_cours_a_la_fermeture_ne_laisse_rien() {
     // Demandée avant la fermeture, exécutée après.
     assert_eq!(post.code("copy", json!({"id": id, "name": "password"})), "locked");
     assert_eq!(post.code("copy_text", json!({"text": SECRET})), "locked");
-    let opened = post.desk.open_url(&json!({"id": id, "index": 2}), |url| panic!("ouvre {url}"));
+    let opened = post.desk.open_url(&at(&post, &id, "index", 2), |url| panic!("ouvre {url}"));
     assert_eq!(opened.unwrap_err()["code"], "locked");
     assert_eq!(post.board.now(), "");
 }
@@ -632,8 +637,11 @@ fn reglages_gardes_et_bornes() {
         bad[name] = value;
         assert_eq!(post.code("settings", json!({ "settings": bad })), "invalid", "{name}");
     }
+    // Un seul réglage nommé : les autres gardent leur valeur.
+    let after = post.ok("settings", json!({"settings": {"clipboard_seconds": 15}}));
+    assert_eq!(after, json!({"lock_minutes": 5, "clipboard_seconds": 15, "theme": "dark"}));
     post.restart();
-    assert_eq!(post.ok("state", json!({}))["settings"], good);
+    assert_eq!(post.ok("state", json!({}))["settings"], after);
     // Fichier abîmé à la main pour supprimer le verrouillage : les valeurs sûres reviennent.
     std::fs::write(post.folder.join("reglages.json"), r#"{"lock_minutes": 999999}"#).unwrap();
     post.restart();
@@ -641,18 +649,45 @@ fn reglages_gardes_et_bornes() {
 }
 
 #[test]
+fn une_place_ne_vaut_que_pour_la_version_affichee() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    let shown = |place| at(&post, &id, "index", place);
+    let (first, link) = (shown(0), shown(2));
+    assert_eq!(post.ok("reveal", first.clone()), "dominique");
+    // Ailleurs, ou ici depuis un autre écran, le premier champ est retiré : le mot de passe prend sa place.
+    let opened = post.ok("edit", json!({ "id": id }));
+    let mut item = opened["item"].clone();
+    item["fields"].as_array_mut().unwrap().remove(0);
+    post.ok("save", json!({"id": id, "opened": opened, "item": item}));
+    for command in ["reveal", "copy", "totp"] {
+        assert_eq!(post.code(command, first.clone()), "invalid", "{command}");
+        assert_eq!(post.code(command, json!({"id": id, "index": 0})), "invalid", "{command} sans version");
+    }
+    assert_eq!(post.board.now(), "");
+    assert!(post.desk.url_of(&link).is_err());
+    // Même garde avant de confier une fiche à un coffre de service, qui la rend lisible par le serveur.
+    let server = post.ok("state", json!({}))["account"]["server"].as_str().unwrap().to_owned();
+    post.keychain.set("coffres-de-service", &format!("{server} JETON")).unwrap();
+    let to_service = |tag: &Value| post.code("service_copy_item", json!({"id": id, "tag": tag, "vault": "web", "path": "a"}));
+    assert_eq!(to_service(&first["tag"]), "invalid");
+    assert_ne!(to_service(&shown(0)["tag"]), "invalid", "témoin : la version affichée part bien vers le serveur");
+    assert_eq!(post.ok("reveal", shown(0)), SECRET, "témoin : le mot de passe est bien à cette place");
+}
+
+#[test]
 fn adresses_ouvertes_seulement_si_elles_sont_web() {
     let post = enrolled();
     let id = add(&post, "Banque");
-    assert_eq!(post.desk.url_of(&json!({"id": id, "index": 2})).unwrap(), "https://mabanque-essai.net/compte");
+    assert_eq!(post.desk.url_of(&at(&post, &id, "index", 2)).unwrap(), "https://mabanque-essai.net/compte");
     for bad in ["file:///etc/passwd", "javascript:alert(1)", "ssh://hote", "https://banque.test@pirate.test/", "smb://hote/x", "vbscript://x"] {
         let mut item = login("Piège");
         item["fields"][2]["value"] = json!(bad);
         let id = post.ok("add", json!({ "item": item }))["id"].clone();
-        assert!(post.desk.url_of(&json!({"id": id, "index": 2})).is_err(), "{bad}");
+        assert!(post.desk.url_of(&at(&post, id.as_str().unwrap(), "index", 2)).is_err(), "{bad}");
     }
     // Un secret ne part jamais dans un navigateur, même si l'interface se trompe de champ.
-    assert!(post.desk.url_of(&json!({"id": id, "index": 1})).is_err());
+    assert!(post.desk.url_of(&at(&post, &id, "index", 1)).is_err());
 }
 
 #[test]
@@ -706,7 +741,7 @@ fn import_garde_chaque_ancien_mot_de_passe() {
     assert_eq!(read()["count"], 0, "relu après enregistrement, l'historique est toujours là");
     let shown: Vec<Value> = post.ok("list", json!({ "query": "" })).as_array().unwrap().iter().map(|i| i["id"].clone()).collect();
     let kept = shown.iter().find(|id| !post.ok("open", json!({ "id": id }))["history"].as_array().unwrap().is_empty()).expect("historique perdu");
-    assert_eq!(post.ok("reveal", json!({ "id": kept, "history": 0 })), "ancien");
+    assert_eq!(post.ok("reveal", at(&post, kept.as_str().unwrap(), "history", 0)), "ancien");
 }
 
 #[test]
