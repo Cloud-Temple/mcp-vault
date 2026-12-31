@@ -314,6 +314,7 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
     for section in details["sections"].as_array().into_iter().flatten() {
         // Recopié devant chaque champ : un titre démesuré multiplierait la mémoire demandée.
         let title: String = str_of(section, "title").chars().take(100).collect();
+        out.omitted += usize::from(title.len() < str_of(section, "title").len());
         for field in section["fields"].as_array().into_iter().flatten() {
             let Some((kind, value)) = field["value"].as_object().and_then(|v| v.iter().next()) else { continue };
             let label = str_of(field, "title");
@@ -367,6 +368,17 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn titre_de_section_coupe_annonce() {
+        let read = |length: usize| {
+            let entry = serde_json::json!({"overview": {"title": "Fiche"}, "details": {"sections": [{"title": "é".repeat(length), "fields": [{"title": "PIN", "value": {"string": "1"}}]}]}});
+            let mut out = Imported::default();
+            let item = one_password_item(&mut out, &entry);
+            (item.fields[0].label.chars().count(), out.omitted)
+        };
+        assert_eq!((read(100), read(101)), ((106, 0), (106, 1)));
+    }
 
     #[test]
     fn noms_de_dossiers_peses_avant_d_etre_recopies() {

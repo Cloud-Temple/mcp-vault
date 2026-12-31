@@ -44,7 +44,7 @@ service. Le client le propose, dit clairement que le serveur pourra lire cette c
 | Serveur compromis qui remplace une clé publique | Oui, si l'empreinte est vérifiée | Empreinte du séquestre transportée par l'invitation (§4) |
 | Serveur compromis qui rend une ancienne version | Détecté | Chaque version chiffrée nomme celles qu'elle remplace (§6). Une version disparue sans y figurer est proposée à la personne ; un changement d'époque est toujours affiché |
 | Serveur compromis qui cherche à saturer le poste | Oui | Copie locale, propositions, versions en conflit et textes bornés ; une synchronisation qui dépasse est refusée en entier |
-| Demande lente qui aboutit après un verrouillage ou une fermeture | Oui | Chaque commande appartient à une session, revérifiée juste avant tout effet hors du programme (presse-papiers, navigateur, jeton de service). Exception voulue : un coffre en cours de création est enregistré, puis laissé verrouillé, car ses clés n'existent nulle part ailleurs |
+| Demande lente qui aboutit après un verrouillage ou une fermeture | Oui | Chaque commande appartient à une session, revérifiée juste avant tout effet hors du programme (presse-papiers, navigateur, jeton de service, copie vers un coffre de service). Exception voulue : un coffre en cours de création est enregistré, puis laissé verrouillé, car ses clés n'existent nulle part ailleurs |
 | Poste compromis, coffre ouvert | **Non** | Aucun gestionnaire de mots de passe ne le peut |
 | Assez de porteurs du séquestre qui s'entendent | **Non** | C'est le principe du séquestre ; la trace couvre l'accès au chiffré |
 
@@ -220,6 +220,9 @@ confondue avec la 9 d'après.
   refusée et reste sur le poste, signalée.
 - La personne choisit ou fusionne. La résolution est une écriture ordinaire, qui nomme la révision courante
   **et** les branches qu'elle remplace. Si l'une a changé entre-temps, elle est refusée et rejouée.
+- Les mots de passe des versions écartées vont dans l'historique de la fiche. S'ils n'y tiennent pas (188 Kio par
+  fiche), la version écartée est proposée dans « À vérifier ». Une modification que le serveur refuse, par
+  exemple au-delà de 10 branches, n'empêche pas de choisir : elle est proposée de la même façon.
 - Un coffre neuf suit la même règle : ses clés sont enregistrées sur le poste **avant** d'être déposées. Si la
   réponse du serveur se perd et que l'application se ferme, le dépôt reprend à la synchronisation suivante. Si un
   autre poste a créé le coffre entre-temps, rien n'est remplacé et la personne en est avertie.

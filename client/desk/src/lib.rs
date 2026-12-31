@@ -777,7 +777,12 @@ impl Desk {
             }
             "service_copy_item" => {
                 let (target, path) = place()?;
-                service.copy(&target, &path, &self.shown(args)?)?;
+                let item = self.shown(args)?;
+                // Le trousseau a pu faire attendre : ne rien envoyer après un verrouillage.
+                if !self.still(session) {
+                    return Err(Error::Locked);
+                }
+                service.copy(&target, &path, &item)?;
                 Value::Null
             }
             _ => return Err(Error::invalid("Commande inconnue")),

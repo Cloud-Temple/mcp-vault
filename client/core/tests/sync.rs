@@ -537,6 +537,95 @@ fn trancher_un_conflit_ne_perd_aucun_mot_de_passe() {
     }
 }
 
+/// Les deux mots de passe ne tiennent pas dans une seule fiche : l'historique ne doit pas interdire le choix.
+#[test]
+fn trancher_entre_deux_versions_trop_grandes_pour_l_historique() {
+    let (long_a, long_b) = ("a".repeat(100_000), "b".repeat(100_000));
+    for keep in [&long_a, &long_b] {
+        let a = first(&world());
+        let id = a.add(login("Banque", "origine")).unwrap();
+        a.clean();
+        let b = other(&a);
+        a.edit(id, &long_a);
+        b.edit(id, &long_b);
+        a.clean();
+        b.clean();
+        let found = b.branches(id).unwrap();
+        let seen: Vec<Uuid> = found.iter().map(|v| v.tag).collect();
+        let chosen = found.into_iter().filter_map(|v| v.item).find(|i| password(i) == *keep).unwrap();
+        b.resolve(id, chosen, false, &seen).unwrap();
+        b.clean();
+        assert_eq!((versions(&b, id), b.status().unwrap().conflicts), (vec![keep.clone()], 0));
+        assert!(b.get(id).unwrap().item.history.iter().any(|h| h.value.as_str() == "origine"));
+        let aside = b.proposals().unwrap();
+        let lost = if *keep == long_a { &long_b } else { &long_a };
+        assert_eq!(aside.iter().map(|p| (password(p.item.as_ref().unwrap()), p.reason.as_str())).collect::<Vec<_>>(), [(lost.clone(), "too_large")]);
+        // Remise : à côté de la première, puisqu'une seule ne peut pas porter les deux.
+        assert_ne!(b.accept_proposal(aside[0].id).unwrap(), id);
+        b.clean();
+        a.clean();
+        let mut both = a.passwords();
+        both.sort();
+        assert_eq!(both, [long_a.clone(), long_b.clone()]);
+        // L'autre poste avait aussi sa version : le choix la nomme, il ne la propose pas de nouveau.
+        assert_eq!(a.proposals().unwrap().len(), 0);
+    }
+}
+
+/// Dix versions en conflit : le serveur refuse la onzième et demande de choisir. Le choix doit rester possible.
+#[test]
+fn modification_refusee_n_empeche_pas_de_trancher() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let start = a.get(id).unwrap();
+    a.edit(id, "courante");
+    a.clean();
+    for n in 0..11 {
+        a.save(id, &start, login("Banque", &format!("v{n:02}"))).unwrap();
+        a.sync().unwrap();
+    }
+    let status = a.status().unwrap();
+    assert_eq!((status.blocked, versions(&a, id).len()), (1, 11), "témoin : la onzième branche est refusée");
+    a.sync().unwrap();
+    let seen: Vec<Uuid> = a.branches(id).unwrap().iter().map(|v| v.tag).collect();
+    a.resolve(id, login("Banque", "choisie"), false, &seen).unwrap();
+    a.clean();
+    assert_eq!((versions(&a, id), a.status().unwrap().conflicts), (vec!["choisie".to_owned()], 0));
+    let aside = a.proposals().unwrap();
+    assert_eq!(aside.iter().map(|p| (password(p.item.as_ref().unwrap()), p.reason.as_str())).collect::<Vec<_>>(), [("v10".to_owned(), "refused")]);
+    a.accept_proposal(aside[0].id).unwrap();
+    a.clean();
+    assert_eq!(a.passwords(), ["v10"]);
+    // Une modification qui n'est pas encore partie, elle, doit toujours être envoyée d'abord.
+    a.edit(id, "neuve");
+    let seen = [a.branches(id).unwrap()[0].tag];
+    assert_eq!(a.resolve(id, login("Banque", "x"), false, &seen).unwrap_err().code(), "invalid");
+}
+
+/// Une fiche acceptée à la limite reste utilisable : corbeille, retour, choix dans un conflit.
+#[test]
+fn fiche_a_la_taille_maximale_reste_utilisable() {
+    let a = first(&world());
+    let size = |n: usize| Item { notes: "x".repeat(n).into(), ..login("Banque", "p") };
+    let (mut fits, mut over) = (0, 200 * 1024);
+    while over - fits > 1 {
+        let n = (fits + over) / 2;
+        if a.add(size(n)).is_ok() { fits = n } else { over = n }
+        a.list("").unwrap().iter().for_each(|s| drop(rusqlite::Connection::open(&a.path).unwrap().execute("DELETE FROM outbox WHERE item_id=?1", [s.id.to_string()])));
+    }
+    let a = a.restart();
+    let id = a.add(size(fits)).unwrap();
+    a.clean();
+    for _ in 0..40 {
+        a.set_trashed(id, true).unwrap();
+        a.clean();
+        a.set_trashed(id, false).unwrap();
+        a.clean();
+    }
+    assert_eq!(a.get(id).unwrap().item.replaces.len(), 32, "témoin : la liste a grandi jusqu'à sa limite");
+}
+
 #[test]
 fn resolution_pendant_qu_une_troisieme_version_arrive() {
     let a = first(&world());

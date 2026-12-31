@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use mcp_vault_core::crypto::{KdfParameters, encode, fingerprint, public_key, random};
@@ -19,10 +19,16 @@ const MASTER: &str = "girafe-violon-39-tempête";
 const SECRET: &str = "S3cret!Tr3s-Reconnaissable";
 
 #[derive(Default)]
-struct Memory(Mutex<HashMap<String, String>>);
+struct Memory(Mutex<HashMap<String, String>>, Mutex<Option<Arc<Barrier>>>);
 
 impl Keychain for Memory {
+    /// Le système peut demander un accord avant de rendre le jeton : la lecture attend deux signaux.
     fn get(&self, name: &str) -> Result<Option<Zeroizing<String>>> {
+        let asked = if name == "coffres-de-service" { self.1.lock().unwrap().take() } else { None };
+        if let Some(wait) = asked {
+            wait.wait();
+            wait.wait();
+        }
         Ok(self.0.lock().unwrap().get(name).cloned().map(Zeroizing::new))
     }
     fn set(&self, name: &str, value: &str) -> Result<()> {
@@ -504,6 +510,30 @@ fn connexion_de_service_pendant_la_fermeture_sans_effet() {
     wait.wait();
     assert_eq!(connecting.join().unwrap().unwrap_err()["code"], "locked");
     assert!(post.keychain.get("coffres-de-service").unwrap().is_none());
+}
+
+#[test]
+fn copie_vers_un_service_pas_envoyee_apres_verrouillage() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    let tag = post.ok("open", json!({ "id": id }))["tag"].clone();
+    post.keychain.set("coffres-de-service", &format!("{} JETON", server())).unwrap();
+    for locked in [false, true] {
+        let wait = Arc::new(Barrier::new(2));
+        *post.keychain.1.lock().unwrap() = Some(wait.clone());
+        let code = std::thread::scope(|scope| {
+            let copying = scope.spawn(|| post.code("service_copy_item", json!({"id": id, "tag": tag, "vault": "web", "path": "a"})));
+            wait.wait(); // le trousseau est interrogé
+            if locked {
+                post.ok("lock", json!({}));
+                post.ok("unlock", json!({ "master": MASTER }));
+            }
+            wait.wait(); // il répond
+            copying.join().unwrap()
+        });
+        // Ce jeton est faux : toute autre réponse que « locked » vient du serveur, qui a donc reçu la fiche.
+        assert_eq!(code == "locked", locked, "{code}");
+    }
 }
 
 #[test]

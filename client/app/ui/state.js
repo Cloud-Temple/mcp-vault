@@ -22,15 +22,19 @@ export const sameSession = () => { const mine = session; return () => mine === s
 let onLocked = () => {};
 export const whenLocked = (fn) => (onLocked = fn);
 
+const stale = { code: "stale", message: "Le coffre a été verrouillé" };
+
 export async function invoke(command, args = {}) {
   const mine = session;
   try {
     const answer = await raw(command, args);
-    if (mine !== session && command !== "unlock") throw { code: "stale", message: "Le coffre a été verrouillé" };
+    if (mine !== session && command !== "unlock") throw stale;
     return answer;
   } catch (error) {
+    // Refus d'une demande faite avant un verrouillage : il ne dit rien du coffre rouvert depuis.
+    if (mine !== session && command !== "unlock") throw stale;
     const known = error && error.message ? error : { code: "internal", message: String(error) };
-    if (known.code === "locked") onLocked();
+    if (known.code === "locked" && mine === session) onLocked();
     throw known;
   }
 }
@@ -42,7 +46,7 @@ export async function attempt(action, success) {
     if (success) toast(success);
     return result ?? null;
   } catch (error) {
-    toast(error.message || String(error), true);
+    if (error !== stale) toast(error.message || String(error), true);
     return undefined;
   }
 }

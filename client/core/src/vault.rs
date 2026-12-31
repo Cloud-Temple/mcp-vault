@@ -283,6 +283,27 @@ fn uuid(text: &str) -> Result<Uuid> {
     Uuid::parse_str(text).map_err(|_| Error::Storage("identifiant local illisible".into()))
 }
 
+/// 188 Kio de contenu, plus la liste `replaces` que le client allonge de lui-même (1,3 Kio au plus),
+/// tiennent dans les 256 Kio admis par le serveur, complément compris. Cette liste est comptée à
+/// part : une fiche admise peut toujours être mise à la corbeille ou choisie dans un conflit.
+fn check(item: &Item) -> Result<()> {
+    if item.title.trim().is_empty() {
+        return Err(Error::invalid("Un titre est nécessaire"));
+    }
+    if text(item).len() - text(&item.replaces).len() > 188 * 1024 {
+        return Err(Error::invalid("Fiche trop volumineuse (188 Kio au plus)"));
+    }
+    Ok(())
+}
+
+fn enqueue(db: &Connection, id: Uuid, mutation: &str, draft: &str, trashed: bool, base: Option<Revision>, resolves: &[Uuid]) -> Result<()> {
+    db.execute(
+        "INSERT INTO outbox(item_id,mutation_id,draft,trashed,base,resolves) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![id.to_string(), mutation, draft, trashed, base.map(|b| text(&b)), text(&resolves)],
+    )?;
+    Ok(())
+}
+
 fn rows(db: &Connection) -> Result<Vec<Row>> {
     let mut query = db.prepare_cached("SELECT body FROM items")?;
     let texts = query.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -626,50 +647,67 @@ impl Vault {
 
     pub fn add(&self, item: Item) -> Result<Uuid> {
         let id = Uuid::new_v4();
-        self.write(id, item, false, None, Vec::new())?;
+        self.write(id, item, false, None)?;
         Ok(id)
     }
 
     /// `opened` : la fiche telle qu'elle a été lue avant modification.
     pub fn save(&self, id: Uuid, opened: &Opened, item: Item) -> Result<()> {
         let trashed = self.lock_inner().opened()?.items.get(&id).is_some_and(|s| s.trashed);
-        self.write(id, item, trashed, Some(opened), Vec::new())
+        self.write(id, item, trashed, Some(opened))
     }
 
     pub fn set_trashed(&self, id: Uuid, trashed: bool) -> Result<()> {
         let opened = self.get(id)?;
-        self.write(id, opened.item.clone(), trashed, Some(&opened), Vec::new())
+        self.write(id, opened.item.clone(), trashed, Some(&opened))
     }
 
     /// Retient `item` et écarte les autres versions que la personne a VUES (`seen`). Leurs mots de
-    /// passe restent dans l'historique : un mauvais choix se rattrape.
+    /// passe restent dans l'historique : un mauvais choix se rattrape. Ce qui n'y tient pas, et une
+    /// modification d'ici que le serveur refuse, deviennent des propositions, dans la même transaction.
     pub fn resolve(&self, id: Uuid, mut item: Item, trashed: bool, seen: &[Uuid]) -> Result<()> {
-        let (opened, resolves) = {
-            let inner = self.lock_inner();
-            let (open, vault) = (inner.opened()?, inner.account()?.vault_id);
-            let row = row(&inner.db, id)?.ok_or_else(|| Error::invalid("Fiche inconnue"))?;
-            if !outbox(&inner.db, Some(id))?.is_empty() {
-                return Err(Error::invalid("Une modification de cette fiche est en cours d'envoi : réessayer après la synchronisation"));
-            }
-            let current = row.current.as_ref().ok_or_else(|| Error::invalid("Fiche inconnue"))?;
-            if !seen.contains(&current.mutation_id) {
-                return Err(Error::invalid("Cette fiche vient de changer : relire les versions"));
-            }
-            let dropped: Vec<_> = row.branches.iter().filter(|b| seen.contains(&b.mutation_id)).collect();
-            for branch in dropped.iter().filter_map(|b| b.open(&open.key, vault, id)) {
-                item.absorb(&branch, &now());
-                item.replace(branch.replaces);
-            }
-            let resolves = dropped.iter().map(|b| b.mutation_id).collect();
-            (Opened { item: Item::default(), tag: current.mutation_id, base: Some((row.epoch, row.revision)) }, resolves)
-        };
-        self.write(id, item, trashed, Some(&opened), resolves)
+        let mut inner = self.lock_inner();
+        let (open, vault, now) = (inner.opened()?, inner.account()?.vault_id, now());
+        let row = row(&inner.db, id)?.ok_or_else(|| Error::invalid("Fiche inconnue"))?;
+        let waiting = outbox(&inner.db, Some(id))?;
+        // Refusée, elle ne partira pas avant ce choix : l'attendre l'interdirait pour toujours.
+        if waiting.iter().any(|w| w.error.is_none()) {
+            return Err(Error::invalid("Une modification de cette fiche est en cours d'envoi : réessayer après la synchronisation"));
+        }
+        let current = row.current.as_ref().ok_or_else(|| Error::invalid("Fiche inconnue"))?;
+        if !seen.contains(&current.mutation_id) {
+            return Err(Error::invalid("Cette fiche vient de changer : relire les versions"));
+        }
+        item.updated_at = now.clone();
+        check(&item)?;
+        let mut aside = Vec::new();
+        for refused in &waiting {
+            let draft = open.open_draft(id, &refused.draft).ok_or_else(|| Error::Storage("modification locale illisible".into()))?;
+            aside.push((refused.mutation_id, draft, "refused"));
+        }
+        let dropped: Vec<&Version> = row.branches.iter().filter(|b| seen.contains(&b.mutation_id)).collect();
+        let mut replaced = Vec::new();
+        for version in dropped.iter().copied().chain([current]) {
+            let Some(known) = version.open(&open.key, vault, id) else { continue };
+            replaced.extend(known.replaces.iter().copied());
+            let mut whole = item.clone();
+            whole.absorb(&known, &now);
+            if check(&whole).is_ok() { item = whole } else { aside.push((version.mutation_id, known, "too_large")) }
+        }
+        let resolves: Vec<Uuid> = dropped.iter().map(|b| b.mutation_id).collect();
+        item.replace(replaced.into_iter().chain([current.mutation_id]).chain(resolves.iter().copied()));
+        let draft = open.seal_draft(id, &item)?;
+        let tx = inner.db.unchecked_transaction()?;
+        for (mutation, item, reason) in &aside {
+            open.propose(&tx, id, *mutation, item, reason)?;
+        }
+        tx.execute("DELETE FROM outbox WHERE item_id=?1", [id.to_string()])?;
+        enqueue(&tx, id, &Uuid::new_v4().to_string(), &draft, trashed, Some((row.epoch, row.revision)), &resolves)?;
+        tx.commit()?;
+        inner.refresh([id])
     }
 
-    fn write(&self, id: Uuid, mut item: Item, trashed: bool, from: Option<&Opened>, resolves: Vec<Uuid>) -> Result<()> {
-        if item.title.trim().is_empty() {
-            return Err(Error::invalid("Un titre est nécessaire"));
-        }
+    fn write(&self, id: Uuid, mut item: Item, trashed: bool, from: Option<&Opened>) -> Result<()> {
         let mut inner = self.lock_inner();
         let vault = inner.account()?.vault_id;
         let open = inner.opened()?;
@@ -680,11 +718,7 @@ impl Vault {
         if let Some(parent) = if unchanged { before.as_ref() } else { from } {
             item.replace(parent.item.replaces.iter().copied().chain([parent.tag]).collect::<Vec<_>>());
         }
-        item.replace(resolves.iter().copied());
-        // 190 Kio de contenu tiennent dans les 256 Kio admis par le serveur, complément compris.
-        if text(&item).len() > 190 * 1024 {
-            return Err(Error::invalid("Fiche trop volumineuse (190 Kio au plus)"));
-        }
+        check(&item)?;
         let last = outbox(&inner.db, Some(id))?.pop();
         let draft = open.seal_draft(id, &item)?;
         let mutation = Uuid::new_v4().to_string();
@@ -698,24 +732,28 @@ impl Vault {
             }
             _ => {
                 let base = if unchanged { before.and_then(|b| b.base) } else { from.and_then(|f| f.base) };
-                inner.db.execute(
-                    "INSERT INTO outbox(item_id,mutation_id,draft,trashed,base,resolves) VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![id.to_string(), mutation, draft, trashed, base.map(|b| text(&b)), text(&resolves)],
-                )?;
+                enqueue(&inner.db, id, &mutation, &draft, trashed, base, &[])?;
             }
         }
         inner.refresh([id])
     }
 
-    /// Remet une version que le serveur ne présentait plus : sur la fiche si elle existe
-    /// encore, sinon comme nouvelle fiche.
+    /// Remet une version mise de côté : sur la fiche si elle existe encore et peut garder dans son
+    /// historique le mot de passe remplacé, sinon comme nouvelle fiche.
     pub fn accept_proposal(&self, proposal: i64) -> Result<Uuid> {
         let found = self.proposals()?.into_iter().find(|p| p.id == proposal).ok_or_else(|| Error::invalid("Proposition inconnue"))?;
         let item = found.item.ok_or_else(|| Error::Storage("proposition illisible".into()))?;
         let id = match self.get(found.item_id) {
             Ok(opened) => {
-                self.write(found.item_id, item, false, Some(&opened), Vec::new())?;
-                found.item_id
+                let mut whole = item.clone();
+                whole.succeed(Some(&opened.item), &now());
+                if check(&whole).is_ok() {
+                    self.write(found.item_id, item, false, Some(&opened))?;
+                    found.item_id
+                } else {
+                    // Les deux mots de passe ne tiennent pas dans une seule fiche.
+                    self.add(item)?
+                }
             }
             Err(Error::Invalid(_)) => self.add(item)?,
             Err(other) => return Err(other),

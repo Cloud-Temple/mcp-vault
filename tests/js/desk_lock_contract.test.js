@@ -89,9 +89,9 @@ define('setInterval', (fn) => { tick = fn; return 0; });
 define('Event', class {});
 define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
 define('window', { __TAURI__: { core: { invoke: async (_, { command, args }) => {
-    if (['import_run', 'copy_text', 'save', 'settings', 'copy', 'reveal', 'open_url'].includes(command)) sent = args;
+    if (['import_run', 'copy_text', 'save', 'settings', 'copy', 'reveal', 'open_url', 'service_read'].includes(command)) sent = args;
     asked.push(command);
-    const answer = answers[command]();
+    const answer = await answers[command]();
     if (command === held) await new Promise((done) => { release = done; });
     return answer;
 } } } });
@@ -194,6 +194,60 @@ const click = async (text) => {
             if (reader) { reader.result = 'data:,AAAA'; await reader.onload(); }
             await settle();
             assert.equal(asked.includes('import_read'), !moment, moment ? `fichier du coffre d'avant importé (${moment})` : 'témoin : le fichier aurait dû être lu');
+        }
+
+        // Refus d'une demande d'avant le verrouillage : la saisie commencée depuis reste.
+        {
+            const { S } = await import(pathToFileURL(path.join(folder, 'state.js')));
+            const { service_read: before } = answers;
+            stage = 'unlocked';
+            await boot();
+            for (const step of ['Coffres de service', 'web']) await click(step);
+            let refuse;
+            answers.service_read = () => new Promise((_, no) => { refuse = () => no({ code: 'locked', message: 'verrouillé' }); });
+            await click('acces');
+            stage = 'locked';
+            await boot();
+            stage = 'unlocked';
+            await boot();
+            await click('Nouvelle fiche');
+            await click('Texte confidentiel');
+            S.dirty = true;
+            const open = root.querySelector('form');
+            refuse();
+            await settle();
+            assert.deepEqual([root.querySelector('form') === open, S.dirty], [true, true], 'saisie perdue par un refus ancien');
+            // Témoin : un refus de la session en cours, lui, relit l'état.
+            S.editing = S.dirty = false;
+            await boot();
+            for (const step of ['Coffres de service', 'web']) await click(step);
+            await click('acces');
+            stage = 'locked';
+            refuse();
+            await settle();
+            assert(!root.querySelector('nav'), 'témoin : l\'écran verrouillé aurait dû s\'afficher');
+            answers.service_read = before;
+
+            // Dossier lent à s'ouvrir : l'ancienne liste, encore à l'écran, vise toujours son dossier.
+            stage = 'unlocked';
+            await boot();
+            const { service_keys: keys } = answers;
+            answers.service_keys = () => ['prod/', 'acces'];
+            for (const step of ['Coffres de service', 'web']) await click(step);
+            held = 'service_keys';
+            await click('prod');
+            sent = null;
+            await click('acces');
+            assert.equal(sent.path, 'acces', 'secret d\'un autre dossier que celui affiché');
+            held = null;
+            release();
+            await settle();
+            await click('Fermer');
+            sent = null;
+            await click('acces');
+            assert.equal(sent.path, 'prod/acces', 'témoin : le dossier est ensuite ouvert');
+            await click('Fermer');
+            answers.service_keys = keys;
         }
 
         // Copie par le clavier ou le menu : toujours celle que le programme efface, jamais celle du système.

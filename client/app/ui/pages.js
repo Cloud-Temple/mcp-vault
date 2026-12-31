@@ -35,6 +35,8 @@ const REASONS = {
   server_restored: "Le serveur a été restauré et présente une version plus ancienne",
   missing: "Cette fiche n'est plus sur le serveur",
   deleted_elsewhere: "Supprimée définitivement ailleurs, alors que ce poste en avait une version",
+  refused: "Modification de ce poste refusée par le serveur, écartée quand vous avez choisi une autre version",
+  too_large: "Version écartée lors d'un choix, trop longue pour l'historique de la fiche",
   trash_cut: "Effacée du serveur avant la fin de ses 30 jours en corbeille",
   unreadable: "La version du serveur est illisible",
 };
@@ -42,7 +44,7 @@ const REASONS = {
 export async function review() {
   const list = (await attempt(() => invoke("proposals"))) || [];
   const act = (command, proposal, text) => async () => { await attempt(() => invoke(command, { proposal }), text); await refresh(true); };
-  return page("À vérifier", "Versions que ce poste avait et que le serveur ne présente plus. Rien n'est remis ni effacé sans vous.",
+  return page("À vérifier", "Versions que ce poste garde et que votre coffre ne contient plus. Rien n'est remis ni effacé sans vous.",
     list.length === 0 && h("div.card", h("div.empty", icon("shield"), h("h2", "Rien à vérifier"))),
     list.map((p) => h("div.card", h("div.pick", p.item ? tile(p.item) : icon("clash"),
       h("div", h("b", p.item?.title || "Fiche illisible"), h("span.soft.small", REASONS[p.reason] || p.reason), h("br"), h("span.soft.small", when(p.created_at))),
@@ -73,14 +75,14 @@ export async function service() {
       h("label.field", h("span", "Jeton remis par votre administrateur, gardé dans le trousseau de ce poste"), token), h("button.btn.main", { type: "submit" }, "Relier"))));
   }
   S.app.service = vaults;
-  const at = S.service;
+  const at = S.service; // remplacé, jamais modifié : la page affichée garde sa place quand une autre est demandée
   if (!at.vault) {
     return page("Coffres de service", intro,
       vaults.length ? h("div.card", vaults.map((v) => h("button.pick", { type: "button", onclick: () => { S.service = { vault: v.id, prefix: "" }; go("service"); } }, h("span.tile.t5", icon("server")), h("div", h("b", v.id), h("span.soft.small", v.description)), icon("next"))))
         : h("div.card", h("div.empty", icon("server"), h("h2", "Aucun coffre accessible"), h("p", "Ce jeton n'ouvre aucun coffre de service."))),
       button("Retirer le jeton de ce poste", async () => { await attempt(() => invoke("service_disconnect"), "Jeton retiré"); S.app.service = null; go("service"); }));
   }
-  const open = (prefix) => { S.service.prefix = prefix; go("service"); };
+  const open = (prefix) => { S.service = { vault: at.vault, prefix }; go("service"); };
   const parts = at.prefix.split("/").filter(Boolean);
   const keys = (await attempt(() => invoke("service_keys", { vault: at.vault, path: at.prefix }))) || [];
   return page(at.vault, null,
@@ -198,9 +200,9 @@ function importFile() {
       dialog(found.count ? `${found.count} fiches à importer` : "Rien de nouveau", kinds, h("div",
         found.duplicates > 0 && h("p", `${found.duplicates} déjà présentes, ignorées.`),
         found.attachments > 0 && h("div.note.warn", icon("info"), h("div", `${found.attachments} pièces jointes ne sont pas reprises. Gardez-les ailleurs avant d'effacer l'ancien coffre.`)),
-        found.omitted > 0 && h("div.note.warn", icon("info"), h("div", `${found.omitted} éléments ne sont pas repris : clés d'accès, types inconnus, très anciens mots de passe, ou étiquettes et favoris d'une fiche déjà présente. Gardez l'ancien coffre tant qu'ils vous servent.`)),
+        found.omitted > 0 && h("div.note.warn", icon("info"), h("div", `${found.omitted} éléments ne sont pas repris : clés d'accès, types inconnus, très anciens mots de passe, fin d'un titre de section très long, ou étiquettes et favoris d'une fiche déjà présente. Gardez l'ancien coffre tant qu'ils vous servent.`)),
         found.skipped.length > 0 && h("p", `Sans contenu, non reprises : ${found.skipped.slice(0, 8).join(", ")}${found.skipped.length > 8 ? "…" : ""}`),
-        h("p.soft.small", "Ne sont jamais repris : les dates de création, les cases à cocher des formulaires et les options propres à l'ancien gestionnaire."),
+        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
         h("p.soft.small", "Après l'import, effacez le fichier : il contient vos mots de passe en clair.")),
       found.count ? [["Annuler"], ["Importer", async () => {
         const done = await attempt(() => invoke("import_run", { import: found.import }));

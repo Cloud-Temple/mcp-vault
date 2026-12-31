@@ -107,7 +107,7 @@ export async function renderItem(host, id) {
   if (summary?.error) {
     page.append(h("div.note.bad", icon("clash"), h("div", h("b", "Cette modification n'est pas envoyée. "), summary.error)));
   }
-  if (summary?.conflict) page.append(await conflict(id));
+  if (summary?.conflict) page.append(await conflict(id, !!summary.error));
   if (late()) return;
   if (item.fields.length) {
     page.append(h("div.card", item.fields.map((f, i) => (f.kind === "totp" ? totpLine : f.secret ? secretLine : plainLine)(at, f, i))));
@@ -126,14 +126,15 @@ export async function renderItem(host, id) {
   host.scrollTop = 0;
 }
 
-async function conflict(id) {
+async function conflict(id, blocked) {
   const versions = (await attempt(() => invoke("branches", { id }))) || [];
   const seen = versions.map((v) => v.tag);
   return h("div.note.warn", icon("clash"), h("div",
     h("b", `${versions.length} versions de cette fiche`),
     h("p", "Elle a été modifiée sur deux postes sans qu'ils se voient. Rien n'est perdu : choisissez celle à garder."),
+    blocked && h("p", "Votre dernière modification, refusée par le serveur, n'est pas dans cette liste. Elle ira dans « À vérifier »."),
     h("div.versions", versions.map((v, i) => h("div.version",
-      h("b", v.trashed ? "Mise à la corbeille" : i === 0 ? "Version affichée" : "Autre version"),
+      h("b", v.trashed ? "Mise à la corbeille" : i === 0 && !blocked ? "Version affichée" : "Autre version"),
       h("p.soft.small", (v.this_device ? "Ce poste" : "Autre poste") + (v.created_at ? ", " + when(v.created_at) : "")),
       v.item && h("p.small", v.item.title),
       v.differs.length > 0 && h("p.small", "Diffère : " + v.differs.map((n) => LABELS[n] || n).join(", ")),
