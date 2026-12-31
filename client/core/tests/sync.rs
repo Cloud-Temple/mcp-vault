@@ -674,6 +674,41 @@ fn reponse_empoisonnee_au_changement_de_mot_de_passe() {
     a.clean();
 }
 
+/// Les textes du serveur gardés hors des fiches ne remplissent pas le disque non plus.
+#[test]
+fn textes_demesures_du_serveur_non_gardes() {
+    let world = world();
+    let huge = "é".repeat(1_000_000);
+    let line = Line::default();
+    let text = huge.clone();
+    line.on(move |_, path, answer| {
+        answer.map(|mut answer| {
+            if path.contains("enroll") {
+                answer.body["org"]["name"] = json!(text);
+            }
+            answer
+        })
+    });
+    let mut enrollment = Enrollment::new(world.invitation.clone(), "poste 1").unwrap();
+    assert_eq!(enrollment.send(&*wire(&line)).unwrap_err().code(), "alert");
+
+    let a = first(&self::world());
+    for n in 0..20 {
+        a.add(login("Banque", &n.to_string())).unwrap();
+    }
+    a.line.on(move |method, path, answer| {
+        if method == "PUT" && path.contains("items") {
+            return Ok(Answer { status: 409, body: json!({"error_type": "quota_exceeded", "message": huge}) });
+        }
+        answer
+    });
+    a.sync().unwrap();
+    let db = rusqlite::Connection::open(&a.path).unwrap();
+    let (rows, longest): (i64, i64) = db.query_row("SELECT count(error), max(length(error)) FROM outbox", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((rows, longest), (20, 300), "le début du message reste lisible");
+    assert_eq!(a.passwords().len(), 20, "les modifications refusées restent");
+}
+
 /// Ce que le serveur rend à la prochaine lecture, enveloppe comprise.
 fn serve_bundle(post: &Post, bundle: Value, version: u32, epoch: Option<Uuid>) {
     post.line.on(move |method, path, answer| {

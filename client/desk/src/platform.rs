@@ -126,12 +126,23 @@ impl Clipboard for SystemClipboard {
     }
 }
 
-/// Dernière valeur copiée et son numéro d'ordre, tant qu'elle n'est pas effacée.
-pub(crate) type Copied = std::sync::Arc<std::sync::Mutex<(u64, Option<Zeroizing<String>>)>>;
+/// Suivi de la copie. Tout se lit et s'écrit sous un seul verrou, que la pose garde aussi.
+#[derive(Default)]
+pub(crate) struct Last {
+    order: u64,
+    /// Dernière valeur copiée, tant qu'elle n'est pas effacée.
+    text: Option<Zeroizing<String>>,
+    /// Le programme se ferme : plus personne n'effacerait une nouvelle copie.
+    closed: bool,
+}
 
-pub(crate) fn clear_now(board: &dyn Clipboard, copied: &Copied) {
+pub(crate) type Copied = std::sync::Arc<std::sync::Mutex<Last>>;
+
+/// À la fermeture. Une copie déjà demandée mais pas encore posée sera refusée.
+pub(crate) fn close(board: &dyn Clipboard, copied: &Copied) {
     let mut last = crate::hold(copied);
-    if let Some(text) = last.1.take() {
+    last.closed = true;
+    if let Some(text) = last.text.take() {
         board.clear_if(&text);
     }
 }
@@ -142,16 +153,20 @@ pub(crate) fn clear_now(board: &dyn Clipboard, copied: &Copied) {
 pub(crate) fn copy_for(board: std::sync::Arc<dyn Clipboard>, copied: &Copied, text: Zeroizing<String>, after: Duration) -> Result<()> {
     let mine = {
         let mut last = crate::hold(copied);
+        if last.closed {
+            return Err(Error::invalid("L'application se ferme : rien n'a été copié"));
+        }
         board.copy(&text)?;
-        *last = (last.0 + 1, Some(text));
-        last.0
+        last.order += 1;
+        last.text = Some(text);
+        last.order
     };
     let copied = copied.clone();
     std::thread::spawn(move || {
         std::thread::sleep(after);
         let mut last = crate::hold(&copied);
-        if last.0 == mine
-            && let Some(text) = last.1.take()
+        if last.order == mine
+            && let Some(text) = last.text.take()
         {
             board.clear_if(&text);
         }

@@ -7,6 +7,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use crate::enroll::brief;
 use crate::error::{Error, Result};
 use crate::model::Item;
 use crate::remote::Remote;
@@ -34,7 +35,10 @@ impl Service<'_> {
         if (200..300).contains(&answer.status) && answer.body["status"] != "error" {
             return Ok(answer.body);
         }
-        let message = answer.body["message"].as_str().unwrap_or("Refus du serveur").to_owned();
+        let message = match brief(&answer.body["message"]) {
+            text if text.is_empty() => "Refus du serveur".to_owned(),
+            text => text,
+        };
         Err(match answer.status {
             401 => Error::Refused { status: 401, reason: "service_token".into(), message: "Jeton de service refusé ou expiré".into() },
             500.. | 429 => Error::Offline(message),

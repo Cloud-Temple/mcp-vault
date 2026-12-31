@@ -379,10 +379,31 @@ fn copie_effacee_sauf_si_autre_chose_a_ete_copie() {
     std::thread::sleep(Duration::from_millis(5600));
     assert_eq!(post.board.now(), "texte de la personne");
     // Fermeture avant l'échéance : même règle, sans attendre.
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    post.board.copy("texte de la personne").unwrap();
     post.desk.leave();
     assert_eq!(post.board.now(), "texte de la personne");
-    post.ok("copy", json!({"id": id, "name": "password"}));
-    post.desk.leave();
+}
+
+/// La fenêtre se ferme pendant qu'une copie est demandée : avant, pendant ou après la pose, rien
+/// ne reste, puisque plus personne ne l'effacerait.
+#[test]
+fn copie_en_cours_a_la_fermeture_ne_laisse_rien() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    post.board.slow.store(true, Ordering::SeqCst);
+    std::thread::scope(|threads| {
+        threads.spawn(|| post.ok("copy", json!({"id": id, "name": "password"})));
+        while post.board.now() != SECRET {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // La valeur est posée, mais la copie n'a pas encore rendu la main.
+        post.desk.leave();
+    });
+    assert_eq!(post.board.now(), "");
+    // Demandée avant la fermeture, exécutée après.
+    assert_eq!(post.code("copy", json!({"id": id, "name": "password"})), "invalid");
+    assert_eq!(post.code("copy_text", json!({"text": SECRET})), "invalid");
     assert_eq!(post.board.now(), "");
 }
 

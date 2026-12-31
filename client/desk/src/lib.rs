@@ -201,7 +201,7 @@ impl Desk {
 
     /// À la fermeture : le fil qui devait effacer la copie s'arrête avec le programme.
     pub fn leave(&self) {
-        platform::clear_now(&*self.clipboard, &self.copied);
+        platform::close(&*self.clipboard, &self.copied);
     }
 
     /// Synchronise quand c'est l'heure, sur un autre fil que `tick`.

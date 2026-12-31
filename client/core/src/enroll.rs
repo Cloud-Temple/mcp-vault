@@ -111,8 +111,13 @@ impl Keys {
     }
 }
 
+/// Texte du serveur destiné à être affiché, et parfois gardé : jamais plus de 300 caractères.
+pub(crate) fn brief(value: &Value) -> String {
+    value.as_str().unwrap_or_default().chars().take(300).collect()
+}
+
 pub(crate) fn refusal(status: u16, body: &Value) -> Error {
-    let text = |name: &str| body[name].as_str().unwrap_or_default().to_owned();
+    let text = |name: &str| brief(&body[name]);
     let reason = text("error_type");
     if status == 401 && reason == "device_unknown" {
         return Error::Revoked;
@@ -182,6 +187,10 @@ impl Enrollment {
             "escrow_public": answer["org"]["escrow_public"], "escrow_threshold": answer["org"]["escrow_threshold"],
             "escrow_shares": answer["org"]["escrow_shares"], "device_id": self.device_id, "device_name": self.device_name}))
         .map_err(|_| Error::Alert("réponse d'enrôlement illisible".into()))?;
+        // Gardés sur le poste et affichés à chaque ouverture ; le serveur en admet 254 au plus.
+        if [&account.org_name, &account.display_name, &account.email].iter().any(|t| t.chars().count() > 1000) {
+            return Err(Error::Alert("nom démesuré dans la réponse d'enrôlement".into()));
+        }
         let actual = account.escrow_fingerprint()?;
         match &self.invitation.escrow {
             Some(expected) if clean(expected) != clean(&actual) => Err(Error::Alert(format!(
