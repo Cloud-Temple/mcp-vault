@@ -54,6 +54,8 @@ impl Keychain for Memory {
 struct Board {
     text: Mutex<String>,
     slow: Mutex<Option<Arc<Barrier>>>,
+    /// Effacements à refuser : une autre application occupe le presse-papiers.
+    busy: Mutex<u32>,
 }
 
 impl Board {
@@ -71,11 +73,17 @@ impl Clipboard for Board {
         }
         Ok(())
     }
-    fn clear_if(&self, text: &str) {
+    fn clear_if(&self, text: &str) -> Result<()> {
+        let mut busy = self.busy.lock().unwrap();
+        if *busy > 0 {
+            *busy -= 1;
+            return Err(mcp_vault_core::error::Error::invalid("occupé"));
+        }
         let mut now = self.text.lock().unwrap();
         if *now == text {
             now.clear();
         }
+        Ok(())
     }
 }
 
@@ -588,7 +596,12 @@ fn copie_effacee_sauf_si_autre_chose_a_ete_copie() {
     post.ok("settings", json!({"settings": {"lock_minutes": 10, "clipboard_seconds": 5, "theme": "dark"}}));
     assert_eq!(post.ok("copy", json!({"id": id, "name": "password"})), json!({ "seconds": 5 }));
     assert_eq!(post.board.now(), SECRET);
-    std::thread::sleep(Duration::from_millis(5600));
+    // Recopiée avant l'échéance : la valeur a de nouveau tout son délai.
+    std::thread::sleep(Duration::from_millis(3000));
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    std::thread::sleep(Duration::from_millis(2600));
+    assert_eq!(post.board.now(), SECRET, "effacée par l'échéance de la copie précédente");
+    std::thread::sleep(Duration::from_millis(3000));
     assert_eq!(post.board.now(), "");
     post.ok("copy", json!({"id": id, "name": "password"}));
     post.board.copy("texte de la personne").unwrap();
@@ -599,6 +612,42 @@ fn copie_effacee_sauf_si_autre_chose_a_ete_copie() {
     post.board.copy("texte de la personne").unwrap();
     post.desk.leave();
     assert_eq!(post.board.now(), "texte de la personne");
+}
+
+/// Presse-papiers occupé par une autre application quand vient l'heure : la valeur ne doit pas y rester.
+#[test]
+fn effacement_refuse_puis_redemande() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    let copy = || post.ok("copy", json!({"id": id, "name": "password"}));
+    let refusals = |count: u32| *post.board.busy.lock().unwrap() = count;
+    post.ok("settings", json!({"settings": {"lock_minutes": 10, "clipboard_seconds": 5, "theme": "dark"}}));
+    let until = |done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "jamais arrivé");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // À l'échéance : refusé deux fois, puis effacé.
+    refusals(2);
+    copy();
+    until(&|| *post.board.busy.lock().unwrap() == 0);
+    assert_eq!(post.board.now(), SECRET, "témoin : le refus a bien laissé la valeur");
+    until(&|| post.board.now().is_empty());
+    // Autre valeur posée pendant les refus : elle reste.
+    refusals(1);
+    copy();
+    until(&|| *post.board.busy.lock().unwrap() == 0);
+    post.board.copy("texte de la personne").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(post.board.now(), "texte de la personne");
+    // Refusé à l'échéance, puis à la fermeture : encore suivi, donc effacé avant de partir.
+    refusals(3);
+    copy();
+    until(&|| *post.board.busy.lock().unwrap() == 2);
+    post.desk.leave();
+    assert_eq!(post.board.now(), "");
 }
 
 /// La fenêtre se ferme pendant qu'une copie est demandée : avant, pendant ou après la pose, rien
@@ -953,20 +1002,25 @@ fn oubli_interrompu_repris_au_demarrage() {
 #[test]
 fn imports_qui_se_chevauchent_refuses() {
     let post = enrolled();
-    let lines: String = (0..4000).map(|n| format!("Site {n},https://s{n}.test,u,p{n},\n")).collect();
+    let lines: String = (0..50).map(|n| format!("Site {n},https://s{n}.test,u,p{n},\n")).collect();
     let file = json!({ "data": encode(format!("name,url,username,password,note\n{lines}").as_bytes()) });
     let found = post.ok("import_read", file.clone());
-    let count = || post.ok("list", json!({ "query": "" })).as_array().unwrap().len();
+    // Base retenue par ailleurs : l'import attend sa première écriture, aussi longtemps qu'il faut à l'essai.
+    let other = rusqlite::Connection::open(post.folder.join("coffre.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
     std::thread::scope(|threads| {
         let running = threads.spawn(|| post.ok("import_run", json!({ "import": found["import"] })));
-        while count() == 0 {
+        let refused = |data: &Value| post.desk.invoke("import_read", data).unwrap_err()["message"].as_str().unwrap().contains("déjà en cours");
+        while !refused(&json!({ "data": "%" })) {
+            assert!(!running.is_finished(), "témoin : l'import devait encore tourner");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(post.code("import_read", file.clone()), "invalid");
-        assert!(!running.is_finished(), "témoin : l'import devait encore tourner");
-        assert_eq!(running.join().unwrap(), json!({"added": 4000, "refused": []}));
+        assert!(refused(&file));
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(running.join().unwrap(), json!({"added": 50, "refused": []}));
     });
-    assert_eq!((count(), post.ok("import_read", file)["count"].clone()), (4000, json!(0)));
+    let count = post.ok("list", json!({ "query": "" })).as_array().unwrap().len();
+    assert_eq!((count, post.ok("import_read", file)["count"].clone()), (50, json!(0)));
 }
 
 #[test]

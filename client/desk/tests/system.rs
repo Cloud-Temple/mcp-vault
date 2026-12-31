@@ -29,7 +29,7 @@ fn presse_papiers_du_systeme() {
     let board = SystemClipboard::default();
     board.copy("Mot-de-passe-d'essai-é").unwrap();
     assert_eq!(read(), "Mot-de-passe-d'essai-é");
-    board.clear_if("autre chose");
+    board.clear_if("autre chose").unwrap();
     assert_eq!(read(), "Mot-de-passe-d'essai-é");
     // Un autre programme doit pouvoir coller, pas seulement celui-ci.
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -44,7 +44,7 @@ fn presse_papiers_du_systeme() {
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(read(), "copie 29");
-    board.clear_if("copie 29");
+    board.clear_if("copie 29").unwrap();
     assert_eq!(read(), "");
 }
 

@@ -421,6 +421,22 @@ const click = async (text) => {
                 await settle();
                 assert.deepEqual([root.querySelector('form.page') === kept, S.dirty], [true, true], 'saisie effacée par une ancienne ouverture');
                 S.editing = S.dirty = false;
+                // Même retard, mais l'autre compte est verrouillé et son mot de passe en cours de saisie.
+                stage = 'locked';
+                await boot();
+                held = 'unlock';
+                const older = $('.unlock').querySelector('form').listeners.submit({ preventDefault() {} });
+                await settle();
+                const slow = release;
+                held = null;
+                stage = 'locked';
+                await boot();
+                const typed = $('.unlock').querySelector('input');
+                typed.value = 'en cours de saisie';
+                slow();
+                await older;
+                await settle();
+                assert.equal($('.unlock')?.querySelector('input'), typed, 'mot de passe en cours de saisie effacé');
                 // Redessinée sans avoir changé d'écran, l'ouverture aboutit.
                 stage = 'locked';
                 await boot();

@@ -157,7 +157,7 @@ export async function settings() {
       row("Apparence", null, choice("theme", [["system", "Comme le système"], ["light", "Claire"], ["dark", "Sombre"]]))),
     h("div.card", h("h2", "Vos postes"), devices, h("div.card-foot", button("Ajouter un poste", addDevice, "", "plus"))),
     h("div.card", h("h2", "Sécurité"),
-      row("Mot de passe maître", "Vos autres postes demanderont le nouveau.", button("Changer", changePassword)),
+      row("Mot de passe maître", "Sur vos autres postes, l'ancien ouvre encore jusqu'à la première ouverture avec le nouveau.", button("Changer", changePassword)),
       row("Clé de compte", "Nécessaire, avec le mot de passe maître, pour ouvrir votre coffre sur un nouveau poste.", button("Afficher", showKey))),
     h("div.card", h("h2", "Récupération par l'entreprise"), h("div.body",
       h("p", `${account.org_name} peut ouvrir ce coffre sans vous : il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis, et vous en êtes averti ici.`),

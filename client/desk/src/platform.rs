@@ -72,8 +72,9 @@ impl KeyStore for AccountStore {
 
 pub trait Clipboard: Send + Sync {
     fn copy(&self, text: &str) -> Result<()>;
-    /// Efface seulement si le presse-papiers contient encore `text`.
-    fn clear_if(&self, text: &str);
+    /// Efface si le presse-papiers contient encore `text`. Réussit quand `text` n'y est plus ; échoue
+    /// quand on ne peut pas le savoir, par exemple si une autre application l'occupe.
+    fn clear_if(&self, text: &str) -> Result<()>;
 }
 
 #[derive(Default)]
@@ -117,11 +118,13 @@ impl Clipboard for SystemClipboard {
         Err(Error::invalid("Presse-papiers indisponible : copie non confirmée"))
     }
 
-    fn clear_if(&self, text: &str) {
-        if let Ok(mut board) = arboard::Clipboard::new()
-            && board.get_text().is_ok_and(|now| Zeroizing::new(now).as_str() == text)
-        {
-            let _ = board.clear();
+    fn clear_if(&self, text: &str) -> Result<()> {
+        let mut board = arboard::Clipboard::new().map_err(no_clipboard)?;
+        match board.get_text().map(Zeroizing::new) {
+            Ok(now) if now.as_str() == text => board.clear().map_err(no_clipboard),
+            // Vide, ou autre chose qu'un texte.
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => Ok(()),
+            Err(busy) => Err(no_clipboard(busy)),
         }
     }
 }
@@ -139,8 +142,13 @@ pub(crate) type Copied = std::sync::Arc<std::sync::Mutex<Last>>;
 /// À la fermeture, une fois les demandes en cours périmées.
 pub(crate) fn clear_now(board: &dyn Clipboard, copied: &Copied) {
     let mut last = crate::hold(copied);
-    if let Some(text) = last.text.take() {
-        board.clear_if(&text);
+    for _ in 0..20 {
+        let Some(text) = &last.text else { return };
+        if board.clear_if(text).is_ok() {
+            last.text = None;
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -162,11 +170,16 @@ pub(crate) fn copy_for(board: std::sync::Arc<dyn Clipboard>, copied: &Copied, te
     let copied = copied.clone();
     std::thread::spawn(move || {
         std::thread::sleep(after);
-        let mut last = crate::hold(&copied);
-        if last.order == mine
-            && let Some(text) = last.text.take()
-        {
-            board.clear_if(&text);
+        // Refusé, l'effacement est redemandé jusqu'à ce qu'il ait lieu : la valeur resterait collable.
+        loop {
+            let mut last = crate::hold(&copied);
+            let Some(text) = last.text.as_ref().filter(|_| last.order == mine) else { return };
+            if board.clear_if(text).is_ok() {
+                last.text = None;
+                return;
+            }
+            drop(last);
+            std::thread::sleep(Duration::from_secs(1));
         }
     });
     Ok(())

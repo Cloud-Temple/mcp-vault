@@ -382,18 +382,16 @@ impl Open {
         Ok(())
     }
 
-    /// Garde en proposition une version sur le point de disparaître d'ici. Seule une fiche dont le temps en
-    /// corbeille est écoulé part en silence, d'après la date que la personne a chiffrée avec elle : ni un
-    /// marqueur ni une date du serveur ne suffisent, il pourrait les donner dès la mise à la corbeille.
+    /// Garde en proposition une version sur le point de disparaître d'ici, quel que soit son âge.
     fn rescue(&self, db: &Connection, id: Uuid, mutation: Uuid, (item, trashed): (&Item, bool), cutoff: OffsetDateTime, reason: &str) -> Result<()> {
-        if !trashed {
-            return self.propose(db, id, mutation, item, reason);
-        }
-        if OffsetDateTime::parse(&item.updated_at, &Rfc3339).is_ok_and(|since| since <= cutoff) {
-            return Ok(());
-        }
-        let reason = if ["server_restored", "unreadable"].contains(&reason) { reason } else { "trash_cut" };
-        self.propose(db, id, mutation, item, reason)
+        let early = trashed && !Self::expired(item, cutoff) && !["server_restored", "unreadable"].contains(&reason);
+        self.propose(db, id, mutation, item, if early { "trash_cut" } else { reason })
+    }
+
+    /// D'après la date que la personne a chiffrée avec la fiche : ni un marqueur ni une date du serveur ne
+    /// suffisent, il pourrait les donner dès la mise à la corbeille.
+    fn expired(item: &Item, cutoff: OffsetDateTime) -> bool {
+        OffsetDateTime::parse(&item.updated_at, &Rfc3339).is_ok_and(|since| since <= cutoff)
     }
 
     /// Ce que la personne voit : sa dernière modification, sinon la version du serveur.
@@ -1037,9 +1035,7 @@ impl Vault {
                 if !named.contains(&waiting.mutation_id)
                     && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft)
                 {
-                    // Reçue à côté d'une autre (`done` absent) : ce conflit ne vieillit pas non plus en corbeille.
-                    let settled = waiting.done.is_some();
-                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, settled && waiting.trashed), cutoff, reason)?;
+                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, reason)?;
                 }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             } else if (waiting.base.is_some() || doubtful.contains(&waiting.item_id)) && row(&tx, waiting.item_id)?.is_none() {
@@ -1096,14 +1092,18 @@ impl Vault {
         (named, reason)
     }
 
-    /// Avant de remplacer `known` : garde en proposition chaque version que la suivante ne nomme pas.
+    /// Avant de remplacer `known` : garde en proposition chaque version que la suivante ne nomme pas. Seule
+    /// part en silence une fiche relue du serveur, sans conflit, dont le temps en corbeille est écoulé.
     fn keep_lost(tx: &Transaction, open: &Open, account: &Account, known: &Row, (named, reason): (BTreeSet<Uuid>, &str), cutoff: OffsetDateTime) -> Result<()> {
         // Un conflit jamais tranché ne vieillit pas en corbeille : le serveur ne le purge pas non plus.
         let settled = known.branches.is_empty();
         for version in known.versions().filter(|v| !named.contains(&v.mutation_id)) {
             if let Some(item) = version.open(&open.key, account.vault_id, known.item_id) {
                 // État authentifié : il entre dans le contexte du chiffrement.
-                open.rescue(tx, known.item_id, version.mutation_id, (&item, settled && version.state != "live"), cutoff, reason)?;
+                let trashed = version.state != "live";
+                if !(settled && trashed && Open::expired(&item, cutoff)) {
+                    open.rescue(tx, known.item_id, version.mutation_id, (&item, trashed), cutoff, reason)?;
+                }
             }
         }
         Ok(())

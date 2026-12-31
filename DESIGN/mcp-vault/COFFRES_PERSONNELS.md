@@ -245,7 +245,8 @@ qu'il a déjà.
 
 La corbeille suit la même règle. Un poste n'oublie une fiche purgée que si ses 30 jours sont écoulés d'après la
 date chiffrée avec elle, à un jour près pour l'écart des horloges. Purgée plus tôt, elle est proposée dans
-« À vérifier ».
+« À vérifier ». Ce délai ne vaut que pour une version relue du serveur et sans conflit : une modification encore
+dans la file d'envoi, ou une version d'un conflit non tranché, est toujours proposée.
 
 ### Suppression : trois supports, trois délais
 

@@ -2854,6 +2854,7 @@ dependencies = [
  "base64 0.23.1",
  "keyring",
  "mcp-vault-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "url",

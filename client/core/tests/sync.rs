@@ -895,39 +895,85 @@ fn conflit_en_corbeille_perdu_par_le_serveur() {
     assert_eq!(a.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect::<Vec<_>>(), ["de B"]);
 }
 
-/// Même règle quand la version, acceptée à côté d'une autre, est perdue avant d'avoir été relue ici.
+/// Même règle pour une version acceptée, puis perdue avant d'avoir été relue ici : rangée à côté d'une
+/// autre, ou devenue la version courante sans que le conflit soit tranché.
 #[test]
 fn conflit_en_corbeille_perdu_avant_relecture() {
-    let a = first(&world());
-    let id = a.add(login("Banque", "origine")).unwrap();
-    a.clean();
-    let mut b = other(&a);
-    b.vault = Vault::load(&b.path, wire(&b.line), Box::new(b.keychain.clone())).unwrap().with_trash_kept(time::Duration::ZERO);
-    b.unlock(MASTER).unwrap();
-    a.edit(id, "de A");
-    a.clean();
-    banc("snapshot", json!({}));
-    b.edit(id, "de B");
-    b.set_trashed(id, true).unwrap();
-    // L'envoi est accepté, puis la relecture qui le suit est coupée.
-    let sent = Arc::new(AtomicBool::new(false));
-    let seen = sent.clone();
-    b.line.on(move |method, path, answer| {
-        if method == "PUT" {
-            assert_eq!(answer.as_ref().unwrap().body["outcome"], "branched", "témoin : reçue à côté de celle de A");
-            seen.store(true, SeqCst);
-        } else if path.contains("sync") && seen.load(SeqCst) {
-            return Err(Error::Offline("coupé".into()));
+    for wanted in ["branched", "applied"] {
+        let a = first(&world());
+        let id = a.add(login("Banque", "origine")).unwrap();
+        a.clean();
+        let mut b = other(&a);
+        b.vault = Vault::load(&b.path, wire(&b.line), Box::new(b.keychain.clone())).unwrap().with_trash_kept(time::Duration::ZERO);
+        b.unlock(MASTER).unwrap();
+        a.edit(id, "de A");
+        a.clean();
+        if wanted == "applied" {
+            b.edit(id, "autre");
+            b.clean();
+            assert_eq!(versions(&b, id), ["autre", "de A"], "témoin : conflit connu");
         }
-        answer
-    });
-    assert_eq!(b.sync().unwrap_err().code(), "offline");
-    b.line.off();
-    assert!(sent.load(SeqCst));
-    banc("restore", json!({}));
-    b.clean();
-    assert_eq!(versions(&b, id), ["de A"]);
-    assert_eq!(b.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect::<Vec<_>>(), ["de B"]);
+        let before = versions(&a, id).len();
+        banc("snapshot", json!({}));
+        b.edit(id, "de B");
+        b.set_trashed(id, true).unwrap();
+        // L'envoi est accepté, puis la relecture qui le suit est coupée.
+        let sent = Arc::new(AtomicBool::new(false));
+        let seen = sent.clone();
+        b.line.on(move |method, path, answer| {
+            if method == "PUT" {
+                assert_eq!(answer.as_ref().unwrap().body["outcome"], wanted, "témoin");
+                seen.store(true, SeqCst);
+            } else if path.contains("sync") && seen.load(SeqCst) {
+                return Err(Error::Offline("coupé".into()));
+            }
+            answer
+        });
+        assert_eq!(b.sync().unwrap_err().code(), "offline");
+        b.line.off();
+        assert!(sent.load(SeqCst));
+        banc("restore", json!({}));
+        b.clean();
+        assert_eq!(before, 1);
+        let kept: Vec<String> = b.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect();
+        assert_eq!(kept, ["de B"], "{wanted}");
+    }
+}
+
+/// Modifiée puis mise en corbeille hors ligne, retrouvée longtemps après : ce poste en a le seul exemplaire.
+#[test]
+fn brouillon_ancien_en_corbeille_jamais_perdu() {
+    for told in ["lecture", "envoi"] {
+        let a = first(&world());
+        let id = a.add(login("Banque", "un")).unwrap();
+        a.clean();
+        let mut b = other(&a);
+        b.vault = Vault::load(&b.path, wire(&b.line), Box::new(b.keychain.clone())).unwrap().with_trash_kept(time::Duration::ZERO);
+        b.unlock(MASTER).unwrap();
+        b.edit(id, "seulement ici");
+        b.set_trashed(id, true).unwrap();
+        a.set_trashed(id, true).unwrap();
+        a.clean();
+        let purge = || {
+            sql("UPDATE vault_personal.items SET trashed_at=trashed_at-interval '31 days' WHERE state='trash'");
+            banc("maintain", json!({}));
+        };
+        if told == "envoi" {
+            b.line.on(move |method, path, answer| {
+                if method == "GET" && path.contains("sync") {
+                    purge();
+                }
+                answer
+            });
+        } else {
+            purge();
+        }
+        b.sync().unwrap();
+        b.line.off();
+        b.clean();
+        let kept: Vec<(String, String)> = b.proposals().unwrap().iter().map(|p| (password(p.item.as_ref().unwrap()), p.reason.clone())).collect();
+        assert!(kept.contains(&("seulement ici".to_owned(), "deleted_elsewhere".to_owned())), "{told} : {kept:?}");
+    }
 }
 
 /// Créée, reçue, mais l'accusé se perd ; effacée ailleurs, puis oubliée du serveur avec son numéro d'envoi.

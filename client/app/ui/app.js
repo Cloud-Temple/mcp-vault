@@ -133,8 +133,8 @@ function unlock() {
     error.textContent = "";
     try {
       await invoke("unlock", { master: master.value });
-      // Réponse tardive : l'écran a pu passer à un autre compte, où une saisie a commencé.
-      if (!form.isConnected && !$(".unlock")) return;
+      // Réponse tardive : l'écran a pu être redessiné, ou passer à un autre compte où une saisie a commencé.
+      if (!form.isConnected && !($(".unlock") && (await invoke("state")).stage === "unlocked")) return;
       await boot();
       sync();
     } catch (problem) {

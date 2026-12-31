@@ -41,11 +41,12 @@ impl Clipboard for Board {
         *self.0.lock().unwrap() = text.into();
         Ok(())
     }
-    fn clear_if(&self, text: &str) {
+    fn clear_if(&self, text: &str) -> Result<()> {
         let mut now = self.0.lock().unwrap();
         if *now == text {
             now.clear();
         }
+        Ok(())
     }
 }
 
