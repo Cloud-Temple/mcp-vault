@@ -134,6 +134,7 @@ fn table(text: &str) -> Result<Imported> {
     if password.is_none() && notes.is_none() {
         return Err(Error::invalid("CSV non reconnu : aucune colonne de mot de passe ou de note"));
     }
+    let kind = column(&["type"]);
     let known = [title, url, username, password, notes, totp, tags];
     let mut out = Imported::default();
     for (line, record) in reader.records().enumerate() {
@@ -163,7 +164,12 @@ fn table(text: &str) -> Result<Imported> {
         item.tags = cell(tags).split(|c| !single && [',', ';'].contains(&c)).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).take(MAX_PARTS + 1).collect();
         item.favorite = favorite.is_some_and(|i| matches!(record.get(i), Some("1" | "true")));
         mark_archived(&mut item, matches!(cell(archived), "1" | "true"));
-        item.kind = if item.fields.is_empty() { "note" } else { "login" }.into();
+        item.kind = match cell(kind) {
+            stated @ ("login" | "note") => stated,
+            _ if item.fields.is_empty() => "note",
+            _ => "login",
+        }
+        .into();
         finish(&mut out, item)?;
     }
     Ok(out)
@@ -437,6 +443,15 @@ mod tests {
         let item = &read(bitwarden.as_bytes()).unwrap().items[0];
         assert_eq!((item.favorite, item.tags.as_slice(), item.field("totp")), (true, ["Pro".to_owned()].as_slice(), Some("GEZDGNBV")));
         assert_eq!(item.fields.iter().filter(|f| f.name == "url").count(), 2);
+        // Le type annoncé l'emporte ; sans lui, il se déduit du contenu.
+        let kinds = |head: &str, first: &str| {
+            let text = format!("{head}name,notes,fields,login_username,login_password\n{first}Alarme,appeler le gardien,code: 12,,\n");
+            let item = &read(text.as_bytes()).unwrap().items[0];
+            (item.kind.clone(), item.fields.iter().any(|f| *f.value == *"code: 12"), item.notes.to_string())
+        };
+        for (head, first, kind) in [("type,", "note,", "note"), ("type,", "login,", "login"), ("type,", "autre,", "login"), ("", "", "login")] {
+            assert_eq!(kinds(head, first), (kind.to_owned(), true, "appeler le gardien".to_owned()), "{first}");
+        }
         let tags = |head: &str| read(format!("{head},name,username,password\n\"Clients, France; Direction\",Site,u,p\n").as_bytes()).unwrap().items[0].tags.clone();
         assert_eq!((tags("folder"), tags("tags").len()), (vec!["Clients, France; Direction".to_owned()], 3), "un dossier n'est pas une liste");
         let free = item.fields.iter().find(|f| f.label == "fields").unwrap();

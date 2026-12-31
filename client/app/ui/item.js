@@ -98,7 +98,7 @@ export async function renderItem(host, id) {
       ? button("Remettre", async () => { await attempt(() => invoke("trash", { id, trashed: false }), "Fiche remise"); await refresh(); }, "", "back")
       : [iconButton("star", "Favori", async () => { await attempt(() => invoke("favorite", { id, favorite: !item.favorite })); await refresh(); }, { "aria-pressed": String(item.favorite) }),
          S.app.service && iconButton("server", "Copier dans un coffre de service", () => copyToService(id, item)),
-         iconButton("trash", "Mettre à la corbeille", () => confirmDialog("Mettre à la corbeille ?", `« ${item.title} » y restera 30 jours, puis sera effacée définitivement.`, "Mettre à la corbeille", async () => {
+         iconButton("trash", "Mettre à la corbeille", () => confirmDialog("Mettre à la corbeille ?", `« ${item.title} » y restera 30 jours, puis sera effacée définitivement.${summary?.conflict ? " Tant que ses versions en conflit ne sont pas départagées, elle n'est pas effacée." : ""}`, "Mettre à la corbeille", async () => {
            await attempt(() => invoke("trash", { id, trashed: true }), "Fiche mise à la corbeille");
            await select(null);
          })),

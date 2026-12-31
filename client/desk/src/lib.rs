@@ -206,6 +206,7 @@ impl Desk {
     }
 
     fn load(&self) -> Result<()> {
+        Vault::settle_forget(&self.path(), &platform::AccountStore(self.keychain.clone()))?;
         if let Some(account) = Vault::account_at(&self.path())? {
             *hold(&self.vault) = Some(Arc::new(self.read_vault(&account)?));
         }

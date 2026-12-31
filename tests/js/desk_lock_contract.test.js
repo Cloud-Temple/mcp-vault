@@ -399,6 +399,91 @@ const click = async (text) => {
                 await select(null);
             }
 
+            // Ouverture dont la réponse tarde : le poste a été relié à un autre compte entre-temps.
+            {
+                stage = 'locked';
+                await boot();
+                $('.unlock').querySelector('input').value = 'x';
+                held = 'unlock';
+                const opening = $('.unlock').querySelector('form').listeners.submit({ preventDefault() {} });
+                await settle();
+                const late = release;
+                held = null;
+                stage = 'unlocked';
+                await boot();
+                await click('Nouvelle fiche');
+                await click('Texte confidentiel');
+                S.dirty = true;
+                const kept = root.querySelector('form.page');
+                assert(kept, 'témoin : saisie commencée');
+                late();
+                await opening;
+                await settle();
+                assert.deepEqual([root.querySelector('form.page') === kept, S.dirty], [true, true], 'saisie effacée par une ancienne ouverture');
+                S.editing = S.dirty = false;
+                // Redessinée sans avoir changé d'écran, l'ouverture aboutit.
+                stage = 'locked';
+                await boot();
+                held = 'unlock';
+                const again = $('.unlock').querySelector('form').listeners.submit({ preventDefault() {} });
+                await settle();
+                const answer = release;
+                held = null;
+                stage = 'locked'; // redessinée avant que l'ouverture ne soit faite
+                await boot();
+                assert($('.unlock'), 'témoin : écran d\'ouverture redessiné');
+                stage = 'unlocked';
+                answer();
+                await again;
+                await settle();
+                assert($('.nav') && !$('.unlock'), 'coffre ouvert, mais écran resté verrouillé');
+            }
+
+            // Jeton de service en cours d'envoi : ni seconde demande, ni saisie qui se perdrait.
+            {
+                const { service_vaults: usual } = answers;
+                answers.service_vaults = () => { throw { code: 'service_absent', message: 'x' }; };
+                answers.service_connect = () => [];
+                await go('service');
+                const form = root.querySelector('form.body');
+                const send = () => form.listeners.submit({ preventDefault() {}, currentTarget: form });
+                held = 'service_connect';
+                asked.length = 0;
+                const first = send();
+                await settle();
+                const late = release;
+                held = null;
+                assert.equal(form.inert, true, 'saisie possible pendant la connexion');
+                await send();
+                assert.equal(asked.filter((c) => c === 'service_connect').length, 1);
+                answers.service_vaults = usual;
+                late();
+                await first;
+                await settle();
+                assert($('#app').textContent.includes('web'), 'la connexion doit mener aux coffres');
+            }
+
+            // Corbeille : une fiche en conflit n'y expire pas, et la confirmation le dit.
+            {
+                const { select } = await import(pathToFileURL(path.join(folder, 'app.js')));
+                const { list: usual, open: shown, branches } = answers;
+                answers.open = () => ({ id: 'c', tag: 't', kind: 'note', title: 'c', notes: 'n', tags: [], fields: [], history: [] });
+                answers.branches = () => [];
+                for (const conflict of [true, false]) {
+                    answers.list = () => [{ id: 'c', title: 'c', subtitle: '', kind: 'note', tags: [], trashed: false, conflict }];
+                    await go('all');
+                    await boot();
+                    await select('c');
+                    await settle();
+                    await click('Mettre à la corbeille');
+                    assert.equal($('#layer').textContent.includes('ne sont pas départagées'), conflict);
+                    await click('Annuler');
+                }
+                Object.assign(answers, { list: usual, open: shown, branches });
+                if (!branches) delete answers.branches;
+                await select(null);
+            }
+
             // Double clic : le deuxième clic n'agit pas sur ce que le premier vient de faire apparaître.
             {
                 const passes = (node, detail) => ['mousedown', 'click'].every((name) => {

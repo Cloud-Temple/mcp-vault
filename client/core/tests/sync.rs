@@ -4,6 +4,7 @@
 //! serveur a écrit, ou falsifier ce que le serveur dit.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use mcp_vault_core::crypto::{ItemContext, KdfParameters, SealedItem, VaultKey, decode, encode, fingerprint, public_key, random};
@@ -892,6 +893,41 @@ fn conflit_en_corbeille_perdu_par_le_serveur() {
     a.clean();
     assert_eq!(versions(&a, id), ["de A"]);
     assert_eq!(a.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect::<Vec<_>>(), ["de B"]);
+}
+
+/// Même règle quand la version, acceptée à côté d'une autre, est perdue avant d'avoir été relue ici.
+#[test]
+fn conflit_en_corbeille_perdu_avant_relecture() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let mut b = other(&a);
+    b.vault = Vault::load(&b.path, wire(&b.line), Box::new(b.keychain.clone())).unwrap().with_trash_kept(time::Duration::ZERO);
+    b.unlock(MASTER).unwrap();
+    a.edit(id, "de A");
+    a.clean();
+    banc("snapshot", json!({}));
+    b.edit(id, "de B");
+    b.set_trashed(id, true).unwrap();
+    // L'envoi est accepté, puis la relecture qui le suit est coupée.
+    let sent = Arc::new(AtomicBool::new(false));
+    let seen = sent.clone();
+    b.line.on(move |method, path, answer| {
+        if method == "PUT" {
+            assert_eq!(answer.as_ref().unwrap().body["outcome"], "branched", "témoin : reçue à côté de celle de A");
+            seen.store(true, SeqCst);
+        } else if path.contains("sync") && seen.load(SeqCst) {
+            return Err(Error::Offline("coupé".into()));
+        }
+        answer
+    });
+    assert_eq!(b.sync().unwrap_err().code(), "offline");
+    b.line.off();
+    assert!(sent.load(SeqCst));
+    banc("restore", json!({}));
+    b.clean();
+    assert_eq!(versions(&b, id), ["de A"]);
+    assert_eq!(b.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect::<Vec<_>>(), ["de B"]);
 }
 
 /// Créée, reçue, mais l'accusé se perd ; effacée ailleurs, puis oubliée du serveur avec son numéro d'envoi.

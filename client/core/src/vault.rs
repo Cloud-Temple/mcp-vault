@@ -7,7 +7,7 @@
 //!    proposition : elle n'est ni effacée en silence, ni réécrite d'office.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -252,6 +252,26 @@ CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, item_
 
 pub fn now() -> String {
     OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default()
+}
+
+/// Copie en cours d'oubli, à côté de la base.
+const FORGOTTEN: &str = ".oublie";
+
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Efface une copie oubliée. Ce qui résiste, sans clé dans le trousseau, est repris au prochain démarrage.
+fn discard(path: &Path) {
+    // La copie en dernier : c'est elle qui rappelle ce qu'il reste à effacer.
+    for suffix in ["-wal", "-shm", FORGOTTEN] {
+        match std::fs::remove_file(beside(path, suffix)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+            _ => {}
+        }
+    }
 }
 
 fn open_db(path: &Path) -> Result<Connection> {
@@ -570,24 +590,26 @@ impl Vault {
     }
 
     /// Efface la copie locale et le trousseau. Les modifications non envoyées sont perdues.
-    /// Si le fichier ne peut pas être effacé, ses clés sont remises : sans elles, plus rien ne l'ouvrirait.
+    /// Le fichier est d'abord mis de côté : s'il résiste, rien n'a changé. Si le trousseau refuse, ses clés
+    /// y sont toujours, et `settle_forget`, à appeler avant de relire le compte, remet le fichier.
     pub fn forget(self, path: &Path) -> Result<()> {
-        let kept = self.keystore.load()?;
-        self.keystore.clear()?;
         drop(self.inner);
-        for suffix in ["", "-wal", "-shm"] {
-            let mut file = path.as_os_str().to_owned();
-            file.push(suffix);
-            match std::fs::remove_file(&file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    if let (true, Some(secrets)) = (path.exists(), &kept) {
-                        self.keystore.save(secrets)?;
-                    }
-                    return Err(Error::Storage(e.to_string()));
-                }
-                _ => {}
-            }
+        std::fs::rename(path, beside(path, FORGOTTEN)).map_err(|e| Error::Storage(e.to_string()))?;
+        self.keystore.clear()?;
+        discard(path);
+        Ok(())
+    }
+
+    /// Termine un oubli interrompu ou refusé : le défait si le trousseau a encore les clés, l'achève sinon.
+    pub fn settle_forget(path: &Path, keystore: &dyn KeyStore) -> Result<()> {
+        let aside = beside(path, FORGOTTEN);
+        if !aside.exists() {
+            return Ok(());
         }
+        if !path.exists() && !matches!(keystore.load(), Ok(None)) {
+            return std::fs::rename(&aside, path).map_err(|e| Error::Storage(e.to_string()));
+        }
+        if path.exists() { drop(std::fs::remove_file(&aside)) } else { discard(path) }
         Ok(())
     }
 
@@ -1015,7 +1037,9 @@ impl Vault {
                 if !named.contains(&waiting.mutation_id)
                     && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft)
                 {
-                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, reason)?;
+                    // Reçue à côté d'une autre (`done` absent) : ce conflit ne vieillit pas non plus en corbeille.
+                    let settled = waiting.done.is_some();
+                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, settled && waiting.trashed), cutoff, reason)?;
                 }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             } else if (waiting.base.is_some() || doubtful.contains(&waiting.item_id)) && row(&tx, waiting.item_id)?.is_none() {

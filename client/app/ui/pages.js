@@ -78,7 +78,9 @@ export async function service() {
     if (error.code === "offline") return page("Coffres de service", intro, h("div.note.warn", icon("cloud"), h("div", error.message)));
     return page("Coffres de service", intro, h("div.card", h("form.body", { onsubmit: async (e) => {
       e.preventDefault();
-      const found = await attempt(() => invoke("service_connect", { token: token.value }), "Coffres de service reliés");
+      const form = e.currentTarget;
+      if (form.inert) return;
+      const found = await busy(form, () => attempt(() => invoke("service_connect", { token: token.value }), "Coffres de service reliés"));
       if (found) { S.app.service = found; if (S.view === "service") go("service"); }
     } }, h("p", h("b", error.code === "service_absent" ? "Relier ce poste" : error.message)),
       h("label.field", h("span", "Jeton remis par votre administrateur, gardé dans le trousseau de ce poste"), token), h("button.btn.main", { type: "submit" }, "Relier"))));

@@ -145,6 +145,11 @@ fn invitation() -> String {
     Invitation { server: server(), code: person["code"].as_str().unwrap().into(), escrow: Some(fingerprint(&public)) }.link()
 }
 
+/// Fichiers du coffre local encore présents.
+fn files(post: &Post) -> usize {
+    std::fs::read_dir(&post.folder).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("coffre.db")).count()
+}
+
 fn enrolled() -> Post {
     let post = Post::new();
     let found = post.ok("enroll", json!({"link": invitation(), "server": "", "device_name": "poste 1"}));
@@ -900,34 +905,48 @@ fn oubli_refuse_par_le_trousseau() {
     assert_eq!(post.stage(), "welcome");
 }
 
-/// Le trousseau accepte, mais le fichier résiste (tenu par une sauvegarde, par exemple). Sans ses clés,
-/// le compte resterait affiché sans que rien ne puisse l'ouvrir.
-#[cfg(unix)]
+/// Le fichier résiste (tenu par une sauvegarde, par exemple) : rien n'a changé, clés comprises.
 #[test]
 fn oubli_dont_le_fichier_resiste() {
-    let mut post = enrolled();
+    let post = enrolled();
     let id = add(&post, "Banque");
-    let (file, aside) = (post.folder.join("coffre.db"), post.folder.join("ailleurs"));
-    let wait = Arc::new(Barrier::new(2));
-    *post.keychain.2.lock().unwrap() = Some(("compte", wait.clone(), true));
-    std::thread::scope(|threads| {
-        let leaving = threads.spawn(|| post.desk.invoke("forget", &json!({ "confirm": "oublier ce poste" })));
-        wait.wait();
-        // Un dossier à la place du fichier : l'effacement échoue sur tout système, même pour l'administrateur.
-        std::fs::rename(&file, &aside).unwrap();
-        std::fs::create_dir(&file).unwrap();
-        wait.wait();
-        assert!(leaving.join().unwrap().is_err());
-    });
-    std::fs::remove_dir(&file).unwrap();
-    std::fs::rename(&aside, &file).unwrap();
-    post.restart();
+    let forget = json!({ "confirm": "oublier ce poste" });
+    // Un dossier à la place de la copie mise de côté : la mise de côté échoue sur tout système.
+    let aside = post.folder.join("coffre.db.oublie");
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::write(aside.join("x"), "").unwrap();
+    assert_eq!(post.code("forget", forget.clone()), "storage");
+    assert!(post.keychain.0.lock().unwrap().contains_key("compte"), "les clés n'ont pas quitté le trousseau");
+    assert_eq!(post.stage(), "locked");
     post.ok("unlock", json!({ "master": MASTER }));
     assert_eq!(post.ok("open", json!({ "id": id }))["title"], "Banque");
     // Et l'oubli peut être redemandé, même coffre verrouillé.
+    std::fs::remove_dir_all(&aside).unwrap();
     post.ok("lock", json!({}));
-    post.ok("forget", json!({ "confirm": "oublier ce poste" }));
-    assert_eq!(post.stage(), "welcome");
+    post.ok("forget", forget);
+    assert_eq!((post.stage().as_str(), files(&post)), ("welcome", 0), "aucune copie ne reste");
+}
+
+/// Arrêt au milieu de l'oubli : le trousseau dit s'il avait eu lieu.
+#[test]
+fn oubli_interrompu_repris_au_demarrage() {
+    let mut post = enrolled();
+    let id = add(&post, "Banque");
+    let (file, aside) = (post.folder.join("coffre.db"), post.folder.join("coffre.db.oublie"));
+    let stopped = |post: &mut Post, forgotten: bool| {
+        post.desk = Desk::new(post.folder.join("ailleurs"), post.keychain.clone(), post.board.clone()).unwrap(); // base fermée
+        std::fs::rename(&file, &aside).unwrap();
+        if forgotten {
+            post.keychain.0.lock().unwrap().remove("compte");
+        }
+        post.restart();
+    };
+    stopped(&mut post, false);
+    assert_eq!(post.stage(), "locked");
+    post.ok("unlock", json!({ "master": MASTER }));
+    assert_eq!(post.ok("open", json!({ "id": id }))["title"], "Banque");
+    stopped(&mut post, true);
+    assert_eq!((post.stage().as_str(), files(&post)), ("welcome", 0));
 }
 
 /// Le même fichier relu pendant son import : les fiches pas encore ajoutées paraîtraient nouvelles.
