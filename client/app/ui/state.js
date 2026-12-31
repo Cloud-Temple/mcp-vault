@@ -1,7 +1,7 @@
 // État partagé et accès au programme. L'interface ne connaît qu'une fonction : invoke.
 import { toast } from "./dom.js";
 
-export const S = { app: null, view: "all", tag: null, query: "", items: [], selected: null, editing: false, service: { vault: null, prefix: "" } };
+export const S = { app: null, view: "all", tag: null, query: "", items: [], selected: null, editing: false, service: { vault: null, prefix: "" }, saved: 0 };
 
 const tauri = window.__TAURI__?.core;
 async function raw(command, args) {

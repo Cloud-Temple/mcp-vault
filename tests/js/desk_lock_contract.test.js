@@ -716,6 +716,83 @@ const click = async (text) => {
                 await go('all');
             }
 
+            // Fenêtre demandée depuis une page quittée : rien ne s'ouvre par-dessus la suivante.
+            {
+                const link = { device_invite: () => ({ link: 'mcpvault://x' }) };
+                Object.assign(answers, link);
+                const secret = async () => { S.service = { vault: 'web', prefix: '' }; await go('service'); };
+                const cases = [
+                    ['service_read', secret, 'acces'],
+                    ['account_key', () => go('settings'), 'Afficher'],
+                    ['device_invite', () => go('settings'), 'Ajouter un poste'],
+                    ['account_key', () => go('settings'), 'Ajouter un poste'],
+                ];
+                for (const [command, start, press] of cases) {
+                    for (const leaves of [false, true]) {
+                        await start();
+                        held = command;
+                        await click(press);
+                        const late = release;
+                        held = null;
+                        if (leaves) await go('generator');
+                        late();
+                        await settle();
+                        assert.equal($('#layer').children.length > 0, !leaves, `${press} (${command}) : ${leaves ? 'fenêtre ouverte sur une autre page' : 'témoin'}`);
+                        $('#layer').replaceChildren();
+                    }
+                }
+                for (const leaves of [false, true]) {
+                    await go('settings');
+                    await click('Choisir un fichier');
+                    picked.files = [{ size: 10 }];
+                    picked.listeners.change();
+                    held = 'import_read';
+                    reader.result = 'data:,x';
+                    const reading = reader.onload();
+                    await settle();
+                    const late = release;
+                    held = null;
+                    if (leaves) await go('generator');
+                    $('#toast').textContent = '';
+                    late();
+                    await reading;
+                    assert.equal($('#layer').children.length > 0, !leaves, 'aperçu');
+                    assert.equal($('#toast').textContent.includes('Import non commencé'), leaves);
+                    $('#layer').replaceChildren();
+                }
+                delete answers.device_invite;
+                S.service = { vault: null, prefix: '' };
+            }
+
+            // Réglage enregistré pendant une lecture de l'état : cette lecture ne le défait pas.
+            {
+                const { state, settings: usual } = answers;
+                const { refresh } = await import(pathToFileURL(path.join(folder, 'app.js')));
+                let theme = 'light';
+                answers.state = () => { const now = state(); return { ...now, settings: { ...now.settings, theme } }; };
+                answers.settings = () => ({ theme: theme = 'dark', lock_minutes: 10, clipboard_seconds: 30 });
+                await refresh();
+                await go('settings');
+                held = 'state';
+                const reading = refresh();
+                await settle();
+                const late = release;
+                held = null;
+                root.querySelectorAll('select').at(-1).listeners.change({ target: { value: 'dark' } });
+                await settle();
+                assert.equal(S.app.settings.theme, 'dark', 'témoin : réglage appliqué');
+                late();
+                await reading;
+                assert.equal(S.app.settings.theme, 'dark', 'réglage défait par une lecture plus ancienne');
+                // Une lecture faite ensuite, elle, fait foi.
+                theme = 'light';
+                await refresh();
+                assert.equal(S.app.settings.theme, 'light');
+                Object.assign(answers, { state, settings: usual });
+                await refresh();
+                await go('all');
+            }
+
             // Import de 100 000 étiquettes : la navigation reste immédiate, et celle qui est ouverte y figure.
             {
                 const { list } = answers;

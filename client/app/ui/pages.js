@@ -1,7 +1,7 @@
 // Pages sans liste : santé, à vérifier, coffres de service, générateur, réglages.
 import { busy, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
 import { KINDS, LABELS, S, attempt, copy, invoke, sameSession, when } from "./state.js";
-import { again, applyTheme, boot, go, refresh, select } from "./app.js";
+import { again, applyTheme, boot, go, refresh, samePlace, select } from "./app.js";
 import { generator, tile } from "./item.js";
 
 const page = (title, lead, ...content) => h("div.page", h("h1.title", title), lead && h("p.lead", lead), ...content);
@@ -115,8 +115,9 @@ export async function service() {
 }
 
 async function showSecret(vault, path) {
+  const here = samePlace();
   const data = await attempt(() => invoke("service_read", { vault, path }));
-  if (!data) return;
+  if (!data || !here()) return;
   const plain = ["username", "url", "host", "port", "endpoint", "database", "title"];
   const names = { ...LABELS, content: "Contenu", host: "Hôte", port: "Port", database: "Base", secret: "Secret", endpoint: "Adresse", description: "Description" };
   dialog(path.split("/").pop(), `${vault} / ${path}`, h("div.card", Object.entries(data).filter(([k, v]) => !k.startsWith("_") && v !== "").map(([k, v]) => {
@@ -142,6 +143,7 @@ export async function settings() {
     (next) => {
       if (!next) return;
       S.app.settings = next;
+      S.saved += 1;
       applyTheme();
     },
     (error) => {
@@ -186,17 +188,19 @@ function revoke(device) {
 }
 
 async function addDevice() {
+  const here = samePlace();
   const invitation = await attempt(() => invoke("device_invite"));
-  const key = invitation && (await attempt(() => invoke("account_key")));
-  if (!key) return;
+  const key = invitation && here() && (await attempt(() => invoke("account_key")));
+  if (!key || !here()) return;
   dialog("Ajouter un poste", "Installez MCP Vault sur l'autre poste, puis donnez-lui ces deux valeurs et votre mot de passe maître.", h("div",
     h("p.soft.small", "1. Lien d'ajout, valable dix minutes et une seule fois"), h("div.key.mono.small", invitation.link), h("p", button("Copier le lien", () => copy("copy_text", { text: invitation.link }), "", "copy")),
     h("p.soft.small", "2. Clé de compte, à ne jamais envoyer par courriel ou messagerie"), h("div.key.mono", key)), [["Terminé", null, "main"]]);
 }
 
 async function showKey() {
+  const here = samePlace();
   const key = await attempt(() => invoke("account_key"));
-  if (key) keyDialog(key);
+  if (key && here()) keyDialog(key);
 }
 
 function keyDialog(key) {
@@ -216,6 +220,7 @@ function changePassword() {
 function importFile() {
   // Le choix du fichier et sa lecture peuvent durer : ils ne valent que pour ce coffre.
   const same = sameSession();
+  const here = samePlace();
   const input = h("input", { type: "file", accept: ".1pux,.json,.csv" });
   input.addEventListener("change", () => {
     const reader = new FileReader();
@@ -223,6 +228,7 @@ function importFile() {
       if (!same()) return;
       const found = await attempt(() => invoke("import_read", { data: reader.result.split(",")[1] || "" }));
       if (!found) return;
+      if (!here()) return toast("Import non commencé : les réglages ont été quittés. Choisissez le fichier de nouveau.", true);
       const kinds = Object.entries(found.kinds).map(([k, n]) => `${n} ${(n > 1 ? KINDS[k]?.many : KINDS[k]?.one)?.toLowerCase() || k}`).join(", ");
       dialog(found.count ? `${found.count} fiches à importer` : "Rien de nouveau", kinds, h("div",
         found.duplicates > 0 && h("p", `${found.duplicates} déjà présentes, ignorées.`),

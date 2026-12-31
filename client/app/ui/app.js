@@ -285,7 +285,12 @@ export const go = (view, tag = null) => leave(() => open(view, tag));
 export const again = (view) => S.view === view && go(view);
 export const select = (id) => leave(() => show(id));
 
+let moves = 0;
+/** Pour une action qui ouvrira une fenêtre : la personne est-elle restée sur la page d'où elle l'a demandée ? */
+export const samePlace = () => { const mine = moves; return () => mine === moves; };
+
 async function open(view, tag) {
+  if (view !== S.view || view === "service") moves += 1; // de dossier en dossier, la rubrique est la même
   endEditing();
   Object.assign(S, { view, tag, selected: null });
   await load();
@@ -354,7 +359,10 @@ async function lock() {
  *  l'apprend, et une fois pour chacune. */
 let explained = 0;
 async function readState() {
+  const saved = S.saved;
   const next = await invoke("state");
+  // Réglage enregistré pendant cette lecture : elle peut dater d'avant lui.
+  if (saved !== S.saved) next.settings = S.app.settings;
   if (next.clipboard_stuck && next.clipboard_stuck !== explained) {
     explained = next.clipboard_stuck;
     toast("Une autre application occupe le presse-papiers : une valeur copiée y est encore. Fermer de nouveau quitte sans l'effacer.", true);
