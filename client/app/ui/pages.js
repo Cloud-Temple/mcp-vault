@@ -1,7 +1,7 @@
 // Pages sans liste : santé, à vérifier, coffres de service, générateur, réglages.
 import { busy, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
 import { KINDS, LABELS, S, attempt, copy, invoke, sameSession, when } from "./state.js";
-import { applyTheme, boot, go, refresh, select } from "./app.js";
+import { again, applyTheme, boot, go, refresh, select } from "./app.js";
 import { generator, tile } from "./item.js";
 
 const page = (title, lead, ...content) => h("div.page", h("h1.title", title), lead && h("p.lead", lead), ...content);
@@ -74,14 +74,17 @@ export async function service() {
   try {
     vaults = await invoke("service_vaults");
   } catch (error) {
-    const token = h("input.input.mono", { type: "password", placeholder: "Jeton MCP Vault", autocomplete: "off", "aria-label": "Jeton MCP Vault" });
+    const token = h("input.input.mono.token", { type: "password", placeholder: "Jeton MCP Vault", autocomplete: "off", "aria-label": "Jeton MCP Vault" });
     if (error.code === "offline") return page("Coffres de service", intro, h("div.note.warn", icon("cloud"), h("div", error.message)));
     return page("Coffres de service", intro, h("div.card", h("form.body", { onsubmit: async (e) => {
       e.preventDefault();
       const form = e.currentTarget;
       if (form.inert) return;
       const found = await busy(form, () => attempt(() => invoke("service_connect", { token: token.value }), "Coffres de service reliés"));
-      if (found) { S.app.service = found; if (S.view === "service") go("service"); }
+      if (!found) return;
+      S.app.service = found;
+      token.value = ""; // enregistré ; un autre jeton, saisi depuis sur une page rouverte, est gardé
+      again("service");
     } }, h("p", h("b", error.code === "service_absent" ? "Relier ce poste" : error.message)),
       h("label.field", h("span", "Jeton remis par votre administrateur, gardé dans le trousseau de ce poste"), token), h("button.btn.main", { type: "submit" }, "Relier"))));
   }
@@ -91,7 +94,7 @@ export async function service() {
     return page("Coffres de service", intro,
       vaults.length ? h("div.card", vaults.map((v) => h("button.pick", { type: "button", onclick: () => { S.service = { vault: v.id, prefix: "" }; go("service"); } }, h("span.tile.t5", icon("server")), h("div", h("b", v.id), h("span.soft.small", v.description)), icon("next"))))
         : h("div.card", h("div.empty", icon("server"), h("h2", "Aucun coffre accessible"), h("p", "Ce jeton n'ouvre aucun coffre de service."))),
-      button("Retirer le jeton de ce poste", async () => { await attempt(() => invoke("service_disconnect"), "Jeton retiré"); S.app.service = null; go("service"); }));
+      button("Retirer le jeton de ce poste", async () => { await attempt(() => invoke("service_disconnect"), "Jeton retiré"); S.app.service = null; again("service"); }));
   }
   const open = (prefix) => { S.service = { vault: at.vault, prefix }; go("service"); };
   const parts = at.prefix.split("/").filter(Boolean);
@@ -139,7 +142,7 @@ export async function settings() {
     (error) => {
       if (error.code === "stale") return;
       toast(error.message, true);
-      if (S.view === "settings") go("settings"); // sans attendre : la page attend elle-même cette file
+      again("settings"); // sans attendre : la page attend elle-même cette file
     }));
   const choice = (name, options) => h("select.input", { "aria-label": name, onchange: (e) => save({ [name]: typeof current[name] === "number" ? Number(e.target.value) : e.target.value }) },
     options.map(([value, text]) => h("option", { value, selected: current[name] === value }, text)));
@@ -173,7 +176,7 @@ function revoke(device) {
   confirmDialog(`Retirer « ${device.name} » ?`, "Il ne recevra plus rien et la clé de votre coffre sera changée. Ce qu'il a déjà lu doit être considéré comme connu : si ce poste est perdu ou volé, changez les mots de passe importants.", "Retirer ce poste", async () => {
     const done = await attempt(() => invoke("device_revoke", { id: device.device_id }));
     if (done) toast("Poste retiré." + (done.rekeyed ? " Clé du coffre changée." : " Le changement de la clé du coffre n'est pas encore confirmé.") + (done.confirmed ? "" : " Copie de sécurité du retrait en attente sur le serveur."));
-    go("settings");
+    again("settings");
   }, "bad");
 }
 
@@ -227,7 +230,7 @@ function importFile() {
         const done = await attempt(() => invoke("import_run", { import: found.import }));
         if (!done) return;
         toast(`${done.added} fiches importées` + (done.refused.length ? `, ${done.refused.length} refusées` : ""), done.refused.length > 0);
-        await go("all");
+        await (S.view === "settings" ? go("all") : refresh());
         invoke("sync").then(() => refresh()).catch(() => {});
       }, "main"]] : [["Fermer"]]);
     };

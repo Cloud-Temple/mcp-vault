@@ -26,7 +26,9 @@ aussi sans réseau. Mise en service côté serveur : [docs/coffres-personnels.md
 | Coffres de service, avec un jeton MCP Vault et ses droits | Mise à jour automatique |
 
 Si une autre application bloque le presse-papiers à la fermeture, la fenêtre reste ouverte et le dit ; la fermer
-de nouveau quitte quand même. Un arrêt forcé de l'application ou du poste n'efface rien.
+de nouveau quitte quand même. Le système ne laisse pas ce choix quand il
+arrête lui-même l'application (« Quitter » depuis le Dock, fermeture de session) : elle tente d'effacer, sans
+pouvoir avertir d'un échec. Un arrêt forcé de l'application ou du poste n'efface rien.
 
 Copier une fiche dans un coffre de service la rend lisible par le serveur et par les agents autorisés.
 L'application le rappelle avant la copie.

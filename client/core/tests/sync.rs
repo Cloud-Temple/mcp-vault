@@ -1567,6 +1567,106 @@ fn restauration_ancienne_aucune_perte_silencieuse() {
     assert!(a.passwords().contains(&"c".into()) && a.passwords().contains(&"i".into()));
 }
 
+/// Sauvegarde prise entre l'enrôlement du poste et le dépôt de ses clés : le serveur le reconnaît, mais
+/// n'a plus ni clés ni fiches. Le poste rend tout, sans intervention, même après une clé renouvelée.
+#[test]
+fn restauration_d_avant_la_creation_du_coffre() {
+    for (renewed, cut) in [(false, None), (false, Some(true)), (true, Some(false))] {
+        let world = world();
+        let mut enrollment = Enrollment::new(world.invitation.clone(), "poste 1").unwrap();
+        enrollment.send(&*wire(&Line::default())).unwrap();
+        let a = install_only(Line::default(), enrollment.token(), enrollment.create(MASTER, cheap()).unwrap());
+        banc("snapshot", json!({}));
+        let edited = a.add(login("Banque", "un")).unwrap();
+        a.clean();
+        if renewed {
+            a.revoke_device(other(&a).account.device_id).unwrap();
+            a.clean();
+        }
+        let before = a.key_generation().unwrap();
+        assert_eq!(before, if renewed { 2 } else { 1 });
+        a.change_password(MASTER, "nouveau maître", cheap()).unwrap();
+        banc("restore", json!({}));
+        assert_eq!(sql("SELECT key_generation FROM vault_personal.principals"), json!([["0"]]), "témoin : clés perdues");
+        a.edit(edited, "deux, hors ligne");
+        // Réponse perdue, ou dépôt jamais arrivé, puis application fermée.
+        let a = match cut {
+            None => a,
+            Some(received) => {
+                if received {
+                    a.line.lose("PUT", "keys", 1);
+                    assert_eq!(a.sync().unwrap_err().code(), "offline");
+                } else {
+                    a.line.on(|method, path, answer| if method == "GET" && path.contains("sync") { Err(Error::Offline("coupé".into())) } else { answer });
+                    assert_eq!(a.sync().unwrap_err().code(), "offline");
+                    a.line.off();
+                }
+                a.restart_with("nouveau maître")
+            }
+        };
+        let status = a.clean();
+        assert!(status.notices.iter().any(|n| n.kind == "server_restored"));
+        assert_eq!(a.key_generation().unwrap(), before + 1, "clé changée, comme après toute restauration");
+        for proposal in a.proposals().unwrap() {
+            a.accept_proposal(proposal.id).unwrap();
+        }
+        a.clean();
+        assert!(a.passwords().contains(&"deux, hors ligne".into()), "{:?}", a.passwords());
+        let status = a.clean();
+        assert_eq!((status.proposals, a.key_generation().unwrap()), (0, before + 1), "rien ne recommence");
+        // Un autre poste s'ajoute et lit tout.
+        let line = Line::default();
+        let mut joining = Enrollment::new(Invitation::parse(&a.invite_device().unwrap().0).unwrap(), "poste 2").unwrap();
+        assert!(joining.send(&*wire(&line)).unwrap().1);
+        let path = std::env::temp_dir().join(format!("mcpv-essai-{}.db", Uuid::new_v4()));
+        let (account, keys, key) = joining.join("nouveau maître", &a.account_key().unwrap()).unwrap();
+        let keychain = Keychain::default();
+        Vault::install(&path, &account, &keys, &key, joining.token(), &keychain).unwrap();
+        let b = Vault::load(&path, wire(&line), Box::new(keychain)).unwrap();
+        b.unlock("nouveau maître").unwrap();
+        b.sync().unwrap();
+        assert_eq!(b.list("").unwrap().len(), a.list("").unwrap().len());
+    }
+}
+
+/// Clés absentes sans restauration annoncée : rien n'est redéposé, la personne est prévenue.
+#[test]
+fn cles_absentes_sans_restauration_annoncee() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let sent = Arc::new(Mutex::new(0));
+    let seen = sent.clone();
+    a.line.on(move |method, path, answer| {
+        *seen.lock().unwrap() += u32::from(method == "PUT" && path.contains("keys"));
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                (page.body["key_generation"], page.body["bundle_version"]) = (json!(0), json!(0));
+            }
+            page
+        })
+    });
+    assert_eq!(a.sync().unwrap_err().code(), "alert");
+    // Annoncée en boucle, elle ne fait pas tourner le poste sans fin.
+    a.line.on({
+        let inner = sent.clone();
+        move |method, path, answer| {
+            *inner.lock().unwrap() += u32::from(method == "PUT" && path.contains("keys"));
+            answer.map(|mut page| {
+                if method == "GET" && path.contains("sync") {
+                    (page.body["key_generation"], page.body["bundle_version"], page.body["epoch"]) = (json!(0), json!(0), json!(Uuid::new_v4()));
+                }
+                page
+            })
+        }
+    });
+    assert_eq!((a.sync().unwrap_err().code(), *sent.lock().unwrap()), ("alert", 1));
+    a.line.off();
+    let a = a.restart();
+    a.clean();
+    assert_eq!(a.passwords(), ["un"]);
+}
+
 #[test]
 fn restauration_d_avant_un_conflit_la_branche_perdue_est_proposee() {
     let a = first(&world());

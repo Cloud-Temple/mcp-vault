@@ -884,7 +884,18 @@ impl Vault {
         put(&inner.db, "keys", &Keys { bundle_version: kept.bundle_version, ..keys })
     }
 
+    /// Lit les changements. Serveur restauré d'avant la création du coffre : il en a perdu les clés, ce
+    /// poste les lui rend, puis compare toutes ses fiches comme après n'importe quelle restauration.
     fn pull(&self, token: &str) -> Result<()> {
+        if self.read_changes(token)? {
+            return Ok(());
+        }
+        self.publish_keys(token)?;
+        if self.read_changes(token)? { Ok(()) } else { Err(Error::Alert("le serveur ne garde pas les clés du coffre".into())) }
+    }
+
+    /// Faux si le serveur n'a plus les clés : elles sont alors à déposer de nouveau.
+    fn read_changes(&self, token: &str) -> Result<bool> {
         let (mut epoch, mut since): (Option<Uuid>, u64) = get(&self.lock_inner().db, "cursor")?.unwrap_or((None, 0));
         let mut full = since == 0;
         let mut found: BTreeMap<Uuid, Row> = BTreeMap::new();
@@ -933,7 +944,7 @@ impl Vault {
         self.apply(full, found, &last, (epoch, since))
     }
 
-    fn apply(&self, full: bool, found: BTreeMap<Uuid, Row>, page: &Value, cursor: (Option<Uuid>, u64)) -> Result<()> {
+    fn apply(&self, full: bool, found: BTreeMap<Uuid, Row>, page: &Value, cursor: (Option<Uuid>, u64)) -> Result<bool> {
         let mut inner = self.lock_inner();
         let account = inner.account()?;
         let known_keys = inner.keys()?;
@@ -944,7 +955,16 @@ impl Vault {
         let cutoff = OffsetDateTime::now_utc() - self.trash_kept;
 
         // Clés : vérifiées avant d'écrire quoi que ce soit.
-        let mut keys = Keys::read(page)?.ok_or_else(|| Error::Alert("le serveur ne connaît plus ce coffre".into()))?;
+        let Some(mut keys) = Keys::read(page)? else {
+            if known_epoch == cursor.0 {
+                return Err(Error::Alert("le serveur ne connaît plus ce coffre, sans annoncer de restauration".into()));
+            }
+            let tx = db.transaction()?;
+            put(&tx, "keys_returned", &known_keys.key_generation)?;
+            put(&tx, "keys", &Keys { bundle_version: 0, ..known_keys })?;
+            tx.commit()?;
+            return Ok(false);
+        };
         if !restored && keys.key_generation < known_keys.key_generation {
             return Err(Error::Alert("le serveur présente d'anciennes clés sans annoncer de restauration".into()));
         }
@@ -1076,13 +1096,16 @@ impl Vault {
         }
         put(&tx, "bundle_to_restore", &older)?;
         put(&tx, "keys", &keys)?;
-        put(&tx, "rekey_wanted", &page["rekey_wanted"].as_bool().unwrap_or(false))?;
+        // Des clés rendues sont à changer, comme toutes après une restauration : un poste retiré a pu les connaître.
+        let returned = get::<u32>(&tx, "keys_returned")?.is_some_and(|generation| keys.key_generation <= generation);
+        put(&tx, "rekey_wanted", &(returned || page["rekey_wanted"].as_bool().unwrap_or(false)))?;
         put(&tx, "cursor", &cursor)?;
         put(&tx, "notices", &notices)?;
         put(&tx, "notified", &notified)?;
         tx.commit()?;
         open.key = new_key;
-        inner.refresh(touched)
+        inner.refresh(touched)?;
+        Ok(true)
     }
 
     /// Versions que la fiche du serveur contient ou dit remplacer, de façon lisible ; toute autre est

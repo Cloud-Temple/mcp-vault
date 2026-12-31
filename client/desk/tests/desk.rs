@@ -661,22 +661,40 @@ fn fermeture_retenue_si_la_copie_ne_s_efface_pas() {
     post.ok("copy", json!({"id": id, "name": "password"}));
     refusals(3);
     assert!(post.desk.may_close(), "occupé un instant seulement");
-    assert_eq!((post.board.now().as_str(), stuck()), ("", json!(false)));
+    assert_eq!((post.board.now().as_str(), stuck()), ("", json!(0)));
     post.ok("copy", json!({"id": id, "name": "password"}));
     refusals(u32::MAX);
     assert!(!post.desk.may_close());
-    assert_eq!((post.board.now().as_str(), stuck()), (SECRET, json!(true)));
+    assert_eq!((post.board.now().as_str(), stuck()), (SECRET, json!(1)));
     assert!(post.desk.may_close(), "la personne insiste");
     post.ok("copy", json!({"id": id, "name": "username"}));
     assert!(!post.desk.may_close(), "une autre valeur demande un nouvel avertissement");
+    assert_eq!(stuck(), json!(2), "chaque fermeture retenue se distingue de la précédente");
     // Restée ouverte et presse-papiers libéré : l'avertissement cesse, et vaudra de nouveau.
     refusals(0);
     assert!(post.desk.may_close());
-    assert_eq!((post.board.now().as_str(), stuck()), ("", json!(false)));
+    assert_eq!((post.board.now().as_str(), stuck()), ("", json!(0)));
     post.ok("copy", json!({"id": id, "name": "password"}));
     refusals(u32::MAX);
     assert!(!post.desk.may_close());
     refusals(0);
+}
+
+/// La copie survit au verrouillage et à l'oubli du poste : l'avertissement aussi.
+#[test]
+fn fermeture_retenue_dite_aussi_sans_coffre() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    *post.board.busy.lock().unwrap() = u32::MAX;
+    assert!(!post.desk.may_close());
+    post.ok("lock", json!({}));
+    let locked = post.ok("state", json!({}));
+    post.ok("forget", json!({"confirm": "oublier ce poste"}));
+    let forgotten = post.ok("state", json!({}));
+    assert_eq!([&locked["stage"], &forgotten["stage"]], ["locked", "welcome"]);
+    assert_eq!([&locked["clipboard_stuck"], &forgotten["clipboard_stuck"]], [1, 1]);
+    *post.board.busy.lock().unwrap() = 0;
 }
 
 /// La fenêtre se ferme pendant qu'une copie est demandée : avant, pendant ou après la pose, rien

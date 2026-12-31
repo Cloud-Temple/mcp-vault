@@ -8,7 +8,7 @@ mod platform;
 
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +84,8 @@ pub struct Desk {
     closing: AtomicBool,
     /// Fermeture retenue parce que le presse-papiers n'a pas pu être effacé.
     held_open: AtomicBool,
+    /// Nombre de fermetures retenues : l'interface explique chacune.
+    held_count: AtomicU32,
     /// Change à chaque connexion ou retrait du jeton de service : seule la dernière demande compte.
     service_turn: Mutex<u64>,
     /// Pendant l'oubli, que le trousseau peut faire attendre : l'état montré, celui d'un poste verrouillé.
@@ -168,6 +170,7 @@ impl Desk {
             session: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             held_open: AtomicBool::new(false),
+            held_count: AtomicU32::new(0),
             service_turn: Mutex::new(0),
             leaving: Mutex::new(None),
             importing: Mutex::new(()),
@@ -235,7 +238,11 @@ impl Desk {
     /// personne en est avertie. Redemander, c'est accepter de la laisser.
     pub fn may_close(&self) -> bool {
         let cleared = platform::clear_now(&*self.clipboard, &self.copied);
-        self.held_open.swap(!cleared, Ordering::SeqCst) || cleared
+        let close = self.held_open.swap(!cleared, Ordering::SeqCst) || cleared;
+        if !close {
+            self.held_count.fetch_add(1, Ordering::SeqCst);
+        }
+        close
     }
 
     /// À la fermeture : le fil qui devait effacer la copie s'arrête avec le programme. Les demandes
@@ -484,6 +491,14 @@ impl Desk {
     }
 
     fn state(&self) -> Result<Value> {
+        let mut out = self.stage()?;
+        // Sur tout écran, accueil compris : la copie survit au verrouillage et à l'oubli du poste.
+        let stuck = self.held_open.load(Ordering::SeqCst) && platform::pending(&self.copied);
+        out["clipboard_stuck"] = json!(if stuck { self.held_count.load(Ordering::SeqCst) } else { 0 });
+        Ok(out)
+    }
+
+    fn stage(&self) -> Result<Value> {
         let vault = hold(&self.vault).clone();
         let mut out = json!({"version": env!("CARGO_PKG_VERSION"), "settings": *hold(&self.settings), "stage": "welcome"});
         let Some(vault) = vault else { return Ok(hold(&self.leaving).clone().unwrap_or(out)) };
@@ -492,7 +507,6 @@ impl Desk {
         out["account"] = present(&account)?;
         out["status"] = value(vault.status()?);
         out["stamp"] = json!(vault.stamp());
-        out["clipboard_stuck"] = json!(self.held_open.load(Ordering::SeqCst) && platform::pending(&self.copied));
         out["problem"] = hold(&self.problem).clone().unwrap_or_default();
         Ok(out)
     }

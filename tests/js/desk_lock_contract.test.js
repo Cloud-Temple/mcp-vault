@@ -496,6 +496,7 @@ const click = async (text) => {
                 await go('service');
                 const form = root.querySelector('form.body');
                 const send = () => form.listeners.submit({ preventDefault() {}, currentTarget: form });
+                $('.token').value = 'mon-jeton';
                 held = 'service_connect';
                 asked.length = 0;
                 const first = send();
@@ -551,18 +552,67 @@ const click = async (text) => {
                 await click('Annuler');
             }
 
-            // Fermeture retenue : la raison est dite, une fois.
+            // Fermeture retenue : la raison est dite une fois, quel que soit celui qui relit l'état le premier.
             {
                 const { state } = answers;
-                answers.state = () => ({ ...state(), clipboard_stuck: true });
-                $('#toast').textContent = '';
-                await tick();
-                assert($('#toast').textContent.includes('presse-papiers'), 'fenêtre restée ouverte sans explication');
-                $('#toast').textContent = '';
-                await tick();
-                assert.equal($('#toast').textContent, '');
+                const { refresh } = await import(pathToFileURL(path.join(folder, 'app.js')));
+                let count = 0;
+                answers.state = () => ({ ...state(), clipboard_stuck: count });
+                for (const reader of [tick, refresh, boot]) {
+                    count += 1;
+                    $('#toast').textContent = '';
+                    await reader();
+                    assert($('#toast').textContent.includes('presse-papiers'), `fenêtre restée ouverte sans explication (${count})`);
+                    $('#toast').textContent = '';
+                    for (const next of [tick, refresh, boot]) await next();
+                    assert.equal($('#toast').textContent, '', 'répété sans nouvelle fermeture');
+                }
                 answers.state = state;
                 await tick();
+            }
+
+            // Ancienne connexion ou synchronisation : le jeton saisi depuis reste.
+            {
+                const { service_vaults: usual } = answers;
+                const { refresh } = await import(pathToFileURL(path.join(folder, 'app.js')));
+                answers.service_vaults = () => { throw { code: 'service_absent', message: 'x' }; };
+                answers.service_connect = () => [];
+                await go('service');
+                const old = root.querySelector('form.body');
+                held = 'service_connect';
+                const first = old.listeners.submit({ preventDefault() {}, currentTarget: old });
+                await settle();
+                held = null;
+                await go('generator');
+                await go('service');
+                const typed = $('.token');
+                typed.value = 'SECONDE-SAISIE';
+                release();
+                await first;
+                await settle();
+                await refresh(true);
+                await settle();
+                assert(typed.isConnected && typed.value === 'SECONDE-SAISIE', 'jeton en cours de saisie effacé');
+                typed.value = '';
+                answers.service_vaults = usual;
+            }
+
+            // Import de 100 000 étiquettes : la navigation reste immédiate, et celle qui est ouverte y figure.
+            {
+                const { list } = answers;
+                const many = Array.from({ length: 5000 }, (_, i) => ({ id: 'm' + i, kind: 'note', title: 'N' + i, subtitle: '', favorite: false, trashed: false, tags: ['Travail', ...Array.from({ length: 20 }, (_, j) => `e${i}-${j}`)] }));
+                answers.list = () => many;
+                const begun = process.hrtime.bigint();
+                await go('tag', 'e4999-19');
+                await settle();
+                const took = Number(process.hrtime.bigint() - begun) / 1e6;
+                const menu = $('.nav').textContent;
+                const entries = $('.nav').querySelectorAll('button').filter((b) => /^\s*(e\d+-\d+|Travail)/.test(b.textContent.trim()));
+                assert.equal(entries.length, 101);
+                assert(/Travail\s+5000/.test(menu) && menu.includes('e4999-19') && menu.includes('100001'), 'étiquettes utiles absentes');
+                assert(took < 2000, `navigation construite en ${took} ms`);
+                answers.list = list;
+                await go('all');
             }
 
             // Mot de passe maître perdu, ou oubli interrompu : l'écran d'ouverture permet d'oublier le poste.

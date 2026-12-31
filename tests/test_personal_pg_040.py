@@ -709,6 +709,42 @@ async def test_coffre_plein_peut_etre_allege(banc, device, monkeypatch):
     assert (await device.put(one, write(revision(same.json), content=b64(70)))).status == 200
 
 
+async def test_coffre_plein_corbeille_et_retour_toujours_possibles(banc, device, monkeypatch):
+    """Ces gestes alourdissent la fiche d'un palier de 256 octets : 344 une fois écrits en base64."""
+    ids, bases = [str(uuid.uuid4()) for _ in range(3)], {}
+    small, big = b64(540), b64(540 + 256)
+    for one in ids:
+        bases[one] = revision((await device.put(one, write(content=small))).json)
+    monkeypatch.setattr(store, "MAX_VAULT_BYTES", 3 * len(small) + 20)
+    monkeypatch.setattr(store, "STATE_CHANGE_RESERVE", 2 * (len(big) - len(small)))
+    # Modifier n'y a pas droit, et ne peut donc pas l'épuiser.
+    assert (await device.put(ids[0], write(bases[ids[0]], content=big))).json["error_type"] == "vault_full"
+    trashed = revision((await device.put(ids[0], write(bases[ids[0]], content=big, state="trash"))).json)
+    assert (await device.put(ids[0], write(trashed, content=b64(540 + 512), state="trash"))).json["error_type"] == "vault_full"
+    back = await device.put(ids[0], write(trashed, content=b64(540 + 512)))
+    assert (back.status, back.json["outcome"]) == (200, "applied")
+    # Bornée : au-delà, refus. Et jamais pour une version écrite à côté de l'actuelle, même avec de la place.
+    assert (await device.put(ids[1], write(bases[ids[1]], content=big, state="trash"))).json["error_type"] == "vault_full"
+    monkeypatch.setattr(store, "STATE_CHANGE_RESERVE", 100 * len(big))
+    assert (await device.put(ids[0], write(trashed, content=small, state="trash"))).json["error_type"] == "vault_full"
+
+
+async def test_cles_rendues_apres_une_restauration_d_avant_la_creation(banc, person):
+    """Le poste reconnu redépose une clé déjà renouvelée ; ses écritures suivent cette génération."""
+    device = Device(banc.app)
+    assert (await device.enroll(store.invite(ALICE, person)["code"])).status == 200
+    body = {"expected_version": 0, "bundle": bundle(), "key_record": record(4)}
+    kept = await device("PUT", API + "keys", body)
+    assert (kept.status, kept.json["key_generation"], kept.json["bundle_version"]) == (200, 4, 1)
+    assert (await device("PUT", API + "keys", body)).json == kept.json
+    item = str(uuid.uuid4())
+    assert (await device.put(item, write(generation=1))).json["error_type"] == "keys_changed"
+    assert (await device.put(item, write(generation=4))).status == 200
+    # Changer de mot de passe ne touche pas à la génération.
+    changed = await device("PUT", API + "keys", {"expected_version": 1, "bundle": bundle()})
+    assert (changed.status, changed.json["key_generation"], changed.json["key_record"]) == (200, 4, body["key_record"])
+
+
 async def test_nombre_de_versions_borne_sans_bloquer_les_modifications(banc, device, monkeypatch):
     item = str(uuid.uuid4())
     base = revision((await device.put(item, write())).json)

@@ -19,6 +19,9 @@ MAX_ITEMS = 20_000
 MAX_BRANCHES = 10
 MAX_VERSIONS = 60_000  # Une clé enveloppée par version : le changement de clé doit tenir dans 8 Mio.
 MAX_VAULT_BYTES = 64 * 1024 * 1024
+# Mettre à la corbeille ou en sortir alourdit un peu la fiche (elle nomme la version qu'elle remplace, puis est
+# complétée au palier suivant : 344 octets, pour 20 000 fiches au plus). Place réservée à ces seuls gestes.
+STATE_CHANGE_RESERVE = 8 * 1024 * 1024
 MAX_DEVICES = 20
 SYNC_PAGE = 200
 SYNC_PAGE_BYTES = 4 * 1024 * 1024
@@ -467,15 +470,14 @@ def put_bundle(token_hash, expected_version, bundle, key_record):
             if person["bundle"] == bundle and (key_record is None or person["key_record"] == key_record):
                 return _keys(person)
             raise Refused(409, "keys_changed", "Les clés ont changé sur un autre poste", **_keys(person))
+        # Une clé déjà renouvelée est admise : base restaurée d'avant la création, un poste rend ses clés.
         first = person["key_generation"] == 0
         if first != (key_record is not None):
             raise Refused(400, "invalid_input", "Clé de coffre attendue à la création, et seulement là")
-        if first and key_record["generation"] != 1:
-            raise Refused(400, "invalid_input", "La première génération est 1")
         conn.execute("UPDATE vault_personal.principals SET bundle=%s,bundle_version=bundle_version+1,"
-                     "key_record=COALESCE(%s,key_record),key_generation=GREATEST(key_generation,%s) "
+                     "key_record=COALESCE(%s,key_record),key_generation=COALESCE(%s,key_generation) "
                      "WHERE instance_id=%s AND principal_id=%s",
-                     (_json(bundle), _json(key_record) if first else None, 1, _instance(), person["principal_id"]))
+                     (_json(bundle), _json(key_record) if first else None, key_record["generation"] if first else None, _instance(), person["principal_id"]))
         event(conn, "vault_created" if first else "bundle_changed", "device_" + device["device_id"],
               org_id=person["org_id"], principal_id=person["principal_id"])
         return _keys(_principal(conn, person["principal_id"]))
@@ -572,7 +574,8 @@ def write_item(token_hash, item_id, request):
         replaced = [item["current_version"], *resolves] if on_current else []
         freed = conn.execute("SELECT COALESCE(sum(octet_length(content)),0) AS n FROM vault_personal.versions "
                              "WHERE instance_id=%s AND vault_id=%s AND mutation_id=ANY(%s::uuid[])", (*vault, replaced)).fetchone()["n"]
-        if len(request["content"]) > freed and size["bytes"] - freed + len(request["content"]) > MAX_VAULT_BYTES:
+        reserve = STATE_CHANGE_RESERVE if on_current and request["state"] != item["state"] else 0
+        if len(request["content"]) > freed and size["bytes"] - freed + len(request["content"]) > MAX_VAULT_BYTES + reserve:
             raise Refused(409, "vault_full", "Le coffre a atteint sa taille maximale")
         if not replaced and size["versions"] >= MAX_VERSIONS:
             raise Refused(409, "vault_full", "Trop de versions en conflit dans ce coffre : en résoudre d'abord")

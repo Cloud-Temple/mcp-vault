@@ -95,7 +95,7 @@ function create(found) {
       if (master.value !== again.value) throw { message: "Les deux saisies diffèrent" };
       const { account_key } = await invoke("enroll_create", { master: master.value });
       // Coffre ouvert : la surveillance du verrouillage retirera aussi l'écran de la clé.
-      S.app = await invoke("state");
+      S.app = await readState();
       if (S.app.stage !== "unlocked") return boot();  // Verrouillé entre-temps, par exemple par une mise en veille.
       kit(account_key);
     }));
@@ -157,17 +157,24 @@ const VIEWS = [["all", "Toutes les fiches", "all"], ["star", "Favoris", "star"],
 const shown = () => S.items.filter((i) =>
   S.view === "trash" ? i.trashed : !i.trashed && (S.view === "all" || (S.view === "star" ? i.favorite : S.view === "tag" ? i.tags.includes(S.tag) : i.kind === S.view)));
 
+const TAGS = 100;
 function nav() {
   const { account, status, problem } = S.app;
   const all = S.catalog.filter((i) => !i.trashed);
   const count = (key) => (key === "all" ? all.length : key === "star" ? all.filter((i) => i.favorite).length : all.filter((i) => i.kind === key).length);
   const entry = (key, text, name, number, tag = null, alert = false) => h("button.nav-item", { type: "button", "aria-current": String(S.view === key && S.tag === tag), onclick: () => go(key, tag) }, icon(name), h("span", text), number ? h(alert ? "small.alert" : "small", String(number)) : null);
-  const tags = [...new Set(all.flatMap((i) => i.tags))].sort((a, b) => a.localeCompare(b, "fr"));
+  // Un import peut en apporter des dizaines de milliers : un seul passage, et les plus utilisées seulement.
+  const uses = new Map();
+  for (const item of all) for (const tag of new Set(item.tags)) uses.set(tag, (uses.get(tag) || 0) + 1);
+  const tags = [...uses].sort((a, b) => b[1] - a[1]).slice(0, TAGS);
+  if (S.view === "tag" && uses.has(S.tag) && !tags.some(([tag]) => tag === S.tag)) tags.push([S.tag, uses.get(S.tag)]);
+  tags.sort((a, b) => a[0].localeCompare(b[0], "fr"));
   const [dot, text] = problem ? (problem.code === "offline" ? ["off", status.pending ? `Hors ligne, ${status.pending} à envoyer` : "Hors ligne"] : ["bad", "Synchronisation arrêtée"]) : status.pending ? ["off", `${status.pending} à envoyer`] : ["", "À jour"];
   return h("nav.nav", { "aria-label": "Coffre" },
     h("div.who", { "data-tauri-drag-region": "deep" }, h("div.face", [...account.display_name][0]?.toUpperCase()), h("div", h("b", account.display_name), h("small", account.org_name))),
     h("div.nav-scroll", VIEWS.map(([key, text, name]) => entry(key, text, name, count(key))),
-      tags.length > 0 && [h("h3", "Étiquettes"), tags.map((t) => entry("tag", t, "tag", all.filter((i) => i.tags.includes(t)).length, t))],
+      tags.length > 0 && [h("h3", "Étiquettes"), tags.map(([tag, number]) => entry("tag", tag, "tag", number, tag)),
+        uses.size > tags.length && h("p.soft.small", `Les plus utilisées, sur ${uses.size}. La recherche trouve les autres.`)],
       h("h3", "Outils"), status.proposals > 0 && entry("review", "À vérifier", "clash", status.proposals, null, true),
       entry("health", "Santé", "shield"), entry("generator", "Générateur", "dice"), entry("service", "Coffres de service", "server"),
       entry("trash", "Corbeille", "trash", S.catalog.length - all.length)),
@@ -272,6 +279,9 @@ export async function leave(action) {
 }
 
 export const go = (view, tag = null) => leave(() => open(view, tag));
+/** Suite d'une action qui a attendu : redessine cette page si la personne y est encore, sans y effacer un
+ *  jeton qu'elle a commencé à saisir. */
+export const again = (view) => S.view === view && !$(".token")?.value && go(view);
 export const select = (id) => leave(() => show(id));
 
 async function open(view, tag) {
@@ -314,7 +324,7 @@ async function read(mine) {
 /** Relit tout. Une fiche en cours de modification n'est jamais redessinée. */
 export async function refresh(page = false) {
   const service = S.app?.service;
-  S.app = { ...(await invoke("state")), service };
+  S.app = { ...(await readState()), service };
   if (S.app.stage !== "unlocked") return boot();
   try { await load(); } catch (error) {
     S.app.stamp = null; // liste non relue : la surveillance recommencera
@@ -323,7 +333,7 @@ export async function refresh(page = false) {
   $(".nav")?.replaceWith(nav());
   $(".rows")?.draw();
   const at = document.activeElement;
-  const typing = at?.tagName === "INPUT" && at.value && at.closest(".detail");
+  const typing = $(".token")?.value || (at?.tagName === "INPUT" && at.value && at.closest(".detail"));
   if (page && PAGES[S.view] && !typing) return render();
   if (S.selected && !S.catalog.some((i) => i.id === S.selected)) S.selected = null;
   if (!PAGES[S.view]) await renderDetail();
@@ -339,10 +349,22 @@ async function lock() {
   await boot();
 }
 
+/** Seul chemin de lecture de l'état : une fermeture retenue est dite quel que soit l'écran ou l'appelant qui
+ *  l'apprend, et une fois pour chacune. */
+let explained = 0;
+async function readState() {
+  const next = await invoke("state");
+  if (next.clipboard_stuck && next.clipboard_stuck !== explained) {
+    explained = next.clipboard_stuck;
+    toast("Une autre application occupe le presse-papiers : une valeur copiée y est encore. Fermer de nouveau quitte sans l'effacer.", true);
+  }
+  return next;
+}
+
 /** Affiche l'écran que demande l'état du coffre. `still` dit, une fois cet état connu, si l'appelant est
  *  toujours fondé à changer d'écran ; rien n'est attendu entre sa réponse et le changement. */
 export async function boot(still = () => true) {
-  const next = await invoke("state");
+  const next = await readState();
   if (!still(next)) return false;
   S.app = { ...next, service: S.app?.service };
   if (next.stage === "unlocked" && S.editing) return; // coffre ouvert : jamais une saisie en cours n'est effacée
@@ -390,11 +412,7 @@ for (const name of ["mousedown", "click"]) {
 setInterval(async () => {
   if (!S.app) return;
   try {
-    const next = await invoke("state");
-    if (next.clipboard_stuck && !S.app.clipboard_stuck) {
-      toast("Une autre application occupe le presse-papiers : une valeur copiée y est encore. Fermer de nouveau quitte sans l'effacer.", true);
-    }
-    S.app.clipboard_stuck = next.clipboard_stuck;
+    const next = await readState();
     // Sur tout écran : un compte peut être oublié, ou ne pas l'être finalement, sans que celui-ci l'ait appris.
     // Une ouverture, elle, est toujours suivie par l'écran qui l'a demandée.
     if (next.stage !== S.app.stage && next.stage !== "unlocked") return boot();

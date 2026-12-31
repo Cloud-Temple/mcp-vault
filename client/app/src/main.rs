@@ -25,8 +25,55 @@ async fn desk(shared: tauri::State<'_, Shared>, command: String, args: Value) ->
     work.await.unwrap_or_else(|_| Err(json!({"code": "internal", "message": "Erreur interne : fermer puis rouvrir l'application"})))
 }
 
+/// « Quitter » du menu fourni par Tauri arrête le programme sans rien demander. Celui-ci passe par le même
+/// contrôle que la fermeture de la fenêtre. Le menu Édition porte aussi Copier et Coller au clavier.
+#[cfg(target_os = "macos")]
+fn menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as Item, Submenu};
+    let line = || Item::separator(app);
+    Menu::with_items(app, &[
+        &Submenu::with_items(app, "MCP Vault", true, &[
+            &Item::about(app, Some("À propos de MCP Vault"), None)?,
+            &line()?,
+            &Item::hide(app, Some("Masquer MCP Vault"))?,
+            &Item::hide_others(app, Some("Masquer les autres"))?,
+            &line()?,
+            &MenuItem::with_id(app, QUIT, "Quitter MCP Vault", true, Some("Cmd+Q"))?,
+        ])?,
+        &Submenu::with_items(app, "Édition", true, &[
+            &Item::undo(app, Some("Annuler"))?,
+            &Item::redo(app, Some("Rétablir"))?,
+            &line()?,
+            &Item::cut(app, Some("Couper"))?,
+            &Item::copy(app, Some("Copier"))?,
+            &Item::paste(app, Some("Coller"))?,
+            &Item::select_all(app, Some("Tout sélectionner"))?,
+        ])?,
+        &Submenu::with_items(app, "Fenêtre", true, &[
+            &Item::minimize(app, Some("Réduire"))?,
+            &Item::fullscreen(app, Some("Plein écran"))?,
+            &Item::close_window(app, Some("Fermer"))?,
+        ])?,
+    ])
+}
+
+#[cfg(target_os = "macos")]
+const QUIT: &str = "quitter";
+
+/// Vrai aussi quand l'application n'a pas pu démarrer : il n'y a alors rien à effacer.
+fn may_close(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Shared>().is_none_or(|shared| shared.0.as_ref().map_or(true, |desk| desk.may_close()))
+}
+
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu).on_menu_event(|app, event| {
+        if event.id() == QUIT && may_close(app) {
+            app.exit(0);
+        }
+    });
+    builder
         // Deux exemplaires écriraient la même base et enverraient deux fois.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
@@ -62,11 +109,13 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("démarrage de la fenêtre")
         .run(|app, event| {
-            let shared = app.try_state::<Shared>();
-            let Some(Shared(Ok(desk))) = shared.as_deref() else { return };
             match event {
-                tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } if !desk.may_close() => api.prevent_close(),
-                tauri::RunEvent::Exit => desk.leave(),
+                tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } if !may_close(app) => api.prevent_close(),
+                tauri::RunEvent::Exit => {
+                    if let Some(Shared(Ok(desk))) = app.try_state::<Shared>().as_deref() {
+                        desk.leave();
+                    }
+                }
                 _ => {}
             }
         });

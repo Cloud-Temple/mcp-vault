@@ -231,7 +231,10 @@ confondue avec la 9 d'après.
   signalée comme conflit. Après la purge, elle ne revient que par une confirmation.
 - Une fiche en corbeille dont une branche porte une modification non tranchée n'est jamais purgée.
 - Un coffre porte 60 000 versions au plus, branches comprises : le changement de clé doit toutes les couvrir en
-  une requête de 8 Mio. Un coffre plein accepte toujours une écriture qui remplace ou allège.
+  une requête de 8 Mio. Ce plafond n'arrête jamais une écriture qui remplace une version.
+- Un coffre porte 64 Mio au plus. Plein, il accepte toujours une écriture qui n'alourdit pas la fiche. Mettre à
+  la corbeille ou en sortir l'alourdit d'un palier (344 octets) : 8 Mio sont réservés à ces seuls gestes, assez
+  pour 20 000 fiches.
 - Les `mutation_id` appliqués sont conservés 180 jours, comme les marqueurs de suppression.
 
 La révision est attribuée par le serveur, alors que le §4 la lie au chiffrement. Le client chiffre donc avec
@@ -265,6 +268,9 @@ dans la file d'envoi, ou une version d'un conflit non tranché, est toujours pro
 - Un appareil enregistré pendant les minutes perdues est inconnu du serveur : il garde sa copie locale, lisible.
   Pour le relier il faut l'oublier, ce qui l'efface : la personne recopie d'abord ce qui n'est que là.
 - Toute demande de récupération ouverte est annulée à la réouverture : son annulation a pu être perdue.
+- Une base restaurée d'avant la création du coffre reconnaît le poste mais n'a plus ses clés. Si une nouvelle
+  époque est annoncée, le poste les dépose de nouveau, compare tout, puis change la clé du coffre. Sans annonce,
+  il s'arrête et prévient la personne.
 - Un serveur compromis pourrait abuser de l'époque pour masquer un retour en arrière : son changement est
   toujours affiché, et le client n'oublie jamais de lui-même une version qu'aucune autre ne dit remplacer.
 
