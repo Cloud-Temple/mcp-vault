@@ -1,6 +1,7 @@
 //! Contenu d'une fiche, tel qu'il est chiffré.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub const KINDS: [&str; 4] = ["login", "note", "card", "key"];
@@ -24,6 +25,10 @@ pub struct Item {
     pub history: Vec<Former>,
     #[serde(default)]
     pub updated_at: String,
+    /// Versions que celle-ci remplace, la plus récente à la fin. Chiffrée avec le reste : c'est la
+    /// preuve, que le serveur ne peut pas fabriquer, qu'une version disparue l'a été volontairement.
+    #[serde(default)]
+    pub replaces: Vec<Uuid>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -49,6 +54,10 @@ pub struct Former {
 }
 
 const HISTORY: usize = 20;
+
+/// Au-delà, un poste resté absent pendant plus de 32 écritures sur une même fiche verra sa version
+/// proposée alors qu'elle est bien remplacée : une question de trop, jamais une perte.
+const REPLACED: usize = 32;
 
 impl Field {
     pub fn new(name: &str, kind: &str, value: impl Into<String>) -> Self {
@@ -90,6 +99,15 @@ impl Item {
                 self.history.push(former);
             }
         }
+    }
+
+    /// Ajoute des versions remplacées, sans doublon et dans la limite prévue.
+    pub fn replace(&mut self, ids: impl IntoIterator<Item = Uuid>) {
+        for id in ids {
+            self.replaces.retain(|known| *known != id);
+            self.replaces.push(id);
+        }
+        self.replaces.drain(..self.replaces.len().saturating_sub(REPLACED));
     }
 
     /// Ligne secondaire de la liste ; jamais un secret, un numéro de carte est réduit.

@@ -612,6 +612,7 @@ impl Vault {
             let dropped: Vec<_> = row.branches.iter().filter(|b| seen.contains(&b.mutation_id)).collect();
             for branch in dropped.iter().filter_map(|b| b.open(&open.key, vault, id)) {
                 item.absorb(&branch, &now());
+                item.replace(branch.replaces);
             }
             let resolves = dropped.iter().map(|b| b.mutation_id).collect();
             (Opened { item: Item::default(), tag: current.mutation_id, base: Some((row.epoch, row.revision)) }, resolves)
@@ -628,11 +629,16 @@ impl Vault {
         let open = inner.opened()?;
         let before = open.effective(&inner.db, vault, id)?.map(|(o, _)| o);
         item.succeed(before.as_ref().map(|b| &b.item), &now());
+        let unchanged = before.as_ref().map(|b| b.tag) == from.map(|f| f.tag);
+        // Seulement ce que la personne avait sous les yeux, jamais une version arrivée entre-temps.
+        if let Some(parent) = if unchanged { before.as_ref() } else { from } {
+            item.replace(parent.item.replaces.iter().copied().chain([parent.tag]).collect::<Vec<_>>());
+        }
+        item.replace(resolves.iter().copied());
         // 190 Kio de contenu tiennent dans les 256 Kio admis par le serveur, complément compris.
         if text(&item).len() > 190 * 1024 {
             return Err(Error::invalid("Fiche trop volumineuse (190 Kio au plus)"));
         }
-        let unchanged = before.as_ref().map(|b| b.tag) == from.map(|f| f.tag);
         let last = outbox(&inner.db, Some(id))?.pop();
         let draft = open.seal_draft(id, &item)?;
         let mutation = Uuid::new_v4().to_string();
@@ -821,27 +827,27 @@ impl Vault {
                 touched.insert(known.item_id);
             }
         }
+        if keys.key_record != known_keys.key_record {
+            // L'ancienne clé va disparaître d'ici : rien ne doit plus en dépendre.
+            for row in rows(&tx)?.iter().filter(|r| !found.contains_key(&r.item_id)) {
+                let opens = |v: &Version, key| v.open(key, account.vault_id, row.item_id).is_some();
+                if row.versions().any(|v| opens(v, &open.key) && !opens(v, &new_key)) {
+                    return Err(Error::Alert("le serveur a changé la clé du coffre sans rendre toutes les fiches".into()));
+                }
+            }
+        }
         for waiting in outbox(&tx, None)? {
             // Accepté et maintenant relu : l'état du serveur prend le relais. Après une
             // restauration, l'accusé ne vaut plus si la version n'y est pas.
             let present = row(&tx, waiting.item_id)?;
-            let shown = present.as_ref().and_then(|r| r.versions().find(|v| v.mutation_id == waiting.mutation_id));
-            // Relue veut dire ouverte : le brouillon est peut-être le seul exemplaire lisible.
-            let readable = shown.map(|v| v.open(&new_key, account.vault_id, waiting.item_id).is_some());
             if let Some(seq) = waiting.done_seq {
                 if !restored && seq > cursor.1 {
                     touched.insert(waiting.item_id);
                     continue;
                 }
-                let reason = match readable {
-                    Some(true) => None,
-                    Some(false) => Some("unreadable"),
-                    None if restored => Some("server_restored"),
-                    // Remplacée par une écriture plus récente, la fiche a un numéro plus grand. Sinon le
-                    // serveur a accusé réception d'une version qu'il ne présente pas.
-                    None => present.as_ref().is_none_or(|r| r.change_seq <= seq).then_some("missing"),
-                };
-                if let Some(reason) = reason
+                // Le serveur a pu accuser réception d'une version qu'il ne rend pas, ou plus : le
+                // brouillon en est peut-être le seul exemplaire.
+                if let Some(reason) = Self::lost(present.as_ref(), waiting.mutation_id, &new_key, account.vault_id, restored)
                     && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed)
                 {
                     open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, reason)?;
@@ -874,43 +880,35 @@ impl Vault {
         inner.refresh(touched)
     }
 
-    /// Avant de remplacer `known` : si `next` n'en descend pas, garde une proposition.
-    fn keep_lost(tx: &Transaction, open: &Open, new_key: &VaultKey, account: &Account, known: &Row, next: Option<&Row>, restored: bool) -> Result<()> {
-        for branch in known.branches.iter().filter(|v| v.state == "live") {
-            let same = next.and_then(|n| n.versions().find(|v| v.mutation_id == branch.mutation_id));
-            let reason = match (next, same) {
-                (None, _) => "missing",
-                (Some(next), _) if next.state == "purged" => "deleted_elsewhere",
-                (_, Some(same)) if same.open(new_key, account.vault_id, known.item_id).is_some() => continue,
-                (_, Some(_)) => "unreadable",
-                // Hors restauration, une branche disparaît parce que quelqu'un a tranché.
-                (_, None) if !restored => continue,
-                (_, None) => "server_restored",
-            };
-            if let Some(item) = branch.open(&open.key, account.vault_id, known.item_id) {
-                open.propose(tx, known.item_id, branch.mutation_id, &item, reason)?;
+    /// Pourquoi la version `id` n'est plus lisible dans la fiche du serveur. None si elle l'est, ou
+    /// si une version lisible dit la remplacer. Les numéros de révision ne comptent pas : c'est le
+    /// serveur qui les donne.
+    fn lost(row: Option<&Row>, id: Uuid, key: &VaultKey, vault: Uuid, restored: bool) -> Option<&'static str> {
+        let mut reason = if restored { "server_restored" } else { "missing" };
+        let Some(row) = row else { return Some(reason) };
+        if row.state == "purged" {
+            return Some("deleted_elsewhere");
+        }
+        for version in row.versions() {
+            match version.open(key, vault, row.item_id) {
+                Some(item) if version.mutation_id == id || item.replaces.contains(&id) => return None,
+                Some(_) => {}
+                None => reason = "unreadable",
             }
         }
-        let Some(current) = known.current.as_ref().filter(|v| v.state == "live") else { return Ok(()) };
-        let Some(item) = current.open(&open.key, account.vault_id, known.item_id) else { return Ok(()) };
-        let reason = match next {
-            None => "missing",
-            Some(next) if next.state == "purged" => "deleted_elsewhere",
-            Some(next) => {
-                let opens = |v: &Version| v.open(new_key, account.vault_id, known.item_id).is_some();
-                let kept = next.versions().find(|v| v.mutation_id == current.mutation_id).map(opens);
-                let ahead = next.epoch == known.epoch && next.revision >= known.revision;
-                let child = next.versions().any(|v| (v.parent_epoch, v.parent_revision) == (Some(known.epoch), Some(known.revision)));
-                if !next.current.as_ref().is_some_and(opens) || kept == Some(false) {
-                    "unreadable"
-                } else if kept.is_some() || ahead || child || !restored {
-                    return Ok(());
-                } else {
-                    "server_restored"
-                }
+        Some(reason)
+    }
+
+    /// Avant de remplacer `known` : garde en proposition chaque version que `next` ferait perdre.
+    fn keep_lost(tx: &Transaction, open: &Open, new_key: &VaultKey, account: &Account, known: &Row, next: Option<&Row>, restored: bool) -> Result<()> {
+        for version in known.versions().filter(|v| v.state == "live") {
+            if let Some(reason) = Self::lost(next, version.mutation_id, new_key, account.vault_id, restored)
+                && let Some(item) = version.open(&open.key, account.vault_id, known.item_id)
+            {
+                open.propose(tx, known.item_id, version.mutation_id, &item, reason)?;
             }
-        };
-        open.propose(tx, known.item_id, current.mutation_id, &item, reason)
+        }
+        Ok(())
     }
 
     /// (quelque chose a été envoyé, il faut recommencer après une relecture)

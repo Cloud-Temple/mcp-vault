@@ -1024,6 +1024,216 @@ fn fiche_neuve_relue_illisible_le_brouillon_reste() {
     }
 }
 
+/// Dernière page vue par ce poste pour une fiche, à resservir plus tard.
+fn capture(post: &Post, id: Uuid) -> Value {
+    let seen = Arc::new(Mutex::new(Value::Null));
+    let keep = seen.clone();
+    post.line.on(move |method, path, answer| {
+        answer.inspect(|page| {
+            if method == "GET" && path.contains("sync") {
+                for item in page.body["items"].as_array().unwrap().iter().filter(|i| i["item_id"] == json!(id)) {
+                    *keep.lock().unwrap() = item.clone();
+                }
+            }
+        })
+    });
+    post.clean();
+    post.line.off();
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.is_object());
+    seen
+}
+
+/// Le serveur présente `row` à la place de la fiche, avec des numéros aussi grands qu'il veut.
+fn present(post: &Post, mut row: Value) -> Status {
+    post.line.on(move |method, path, answer| {
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                let next = page.body["cursor"].as_u64().unwrap() + 100;
+                (row["revision"], row["change_seq"], page.body["cursor"]) = (json!(next), json!(next), json!(next));
+                page.body["items"] = json!([row]);
+            }
+            page
+        })
+    });
+    let status = post.sync().unwrap();
+    post.line.off();
+    status
+}
+
+fn proposed(post: &Post) -> Vec<String> {
+    post.proposals().unwrap().iter().map(|p| password(p.item.as_ref().unwrap())).collect()
+}
+
+#[test]
+fn ancienne_version_authentique_aux_numeros_gonfles() {
+    for reread in [true, false] {
+        let a = first(&world());
+        let id = a.add(login("Banque", "v1")).unwrap();
+        let old = capture(&a, id);
+        a.edit(id, "v2");
+        if reread {
+            a.clean();
+        }
+        // Sinon la v2 part pendant cette synchronisation, et la v1 revient à la relecture.
+        present(&a, old);
+        assert_eq!(proposed(&a), ["v2"], "relue avant : {reread}");
+    }
+}
+
+#[test]
+fn autre_poste_trompe_sur_les_numeros() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    let old = capture(&a, id);
+    let b = other(&a);
+    a.edit(id, "v2 de A");
+    a.clean();
+    // B croit que la v1 est la plus récente ; il la modifie de bonne foi.
+    let sent = Arc::new(Mutex::new(Value::Null));
+    let keep = sent.clone();
+    b.line.on(move |method, path, answer| {
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                for item in page.body["items"].as_array_mut().unwrap() {
+                    if let Some(from_b) = item["branches"].get(0) {
+                        *keep.lock().unwrap() = from_b.clone();
+                    }
+                    item["revision"] = json!(10_000);
+                    item["current"] = old["current"].clone();
+                }
+            }
+            page
+        })
+    });
+    b.clean();
+    b.edit(id, "v3 de B");
+    b.clean();
+    let from_b = sent.lock().unwrap().clone();
+    assert_eq!(from_b["parent_revision"], 10_000, "témoin : B a signé le faux numéro");
+    let mut row = capture(&a, id);
+    row["current"] = from_b;
+    row["branches"] = json!([]);
+    present(&a, row);
+    assert_eq!(proposed(&a), ["v2 de A"]);
+}
+
+/// Enregistrer une fiche ouverte plus tôt ne dit rien des versions arrivées entre-temps.
+#[test]
+fn version_arrivee_pendant_la_modification_non_nommee() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    let opened = a.get(id).unwrap();
+    b.edit(id, "de B");
+    b.clean();
+    a.clean();
+    a.save(id, &opened, login("Banque", "de A")).unwrap();
+    let mut row = capture(&a, id);
+    assert_eq!(versions(&a, id), ["de A", "de B"]);
+    row["current"] = row["branches"][0].take();
+    row["branches"] = json!([]);
+    present(&a, row);
+    assert_eq!(proposed(&a), ["de B"]);
+}
+
+#[test]
+fn branche_escamotee_par_le_serveur() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    a.clean();
+    b.edit(id, "de B");
+    b.clean();
+    let mut row = capture(&a, id);
+    assert_eq!(versions(&a, id), ["de A", "de B"]);
+    row["branches"] = json!([]);
+    present(&a, row);
+    assert_eq!(proposed(&a), ["de B"]);
+}
+
+#[test]
+fn cle_changee_sans_rendre_toutes_les_fiches() {
+    let a = first(&world());
+    let ids = [a.add(login("A", "un")).unwrap(), a.add(login("B", "deux")).unwrap()];
+    a.clean();
+    let (b, c) = (other(&a), other(&a));
+    b.revoke_device(c.account.device_id).unwrap();
+    b.clean();
+    let hidden = ids[0];
+    a.line.on(move |method, path, answer| {
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                page.body["items"].as_array_mut().unwrap().retain(|i| i["item_id"] != json!(hidden));
+            }
+            page
+        })
+    });
+    assert_eq!(a.sync().unwrap_err().code(), "alert");
+    a.line.off();
+    let a = a.restart();
+    assert_eq!(a.passwords(), ["un", "deux"], "l'ancienne clé ouvre toujours la copie locale");
+    a.clean();
+    assert_eq!((a.passwords(), a.key_generation().unwrap()), (vec!["un".into(), "deux".into()], 2));
+}
+
+/// Un serveur honnête ne doit jamais provoquer de proposition, quel que soit l'ordre des gestes.
+#[test]
+fn serveur_honnete_jamais_de_fausse_alerte() {
+    let a = first(&world());
+    let ids: Vec<Uuid> = (0..3).map(|i| a.add(login(&format!("F{i}"), "origine")).unwrap()).collect();
+    a.clean();
+    let mut posts = vec![other(&a), other(&a), a];
+    let mut state: u64 = 20_261_231;
+    let mut pick = |n: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % n
+    };
+    let (mut conflicts, mut trashed, mut rekeyed) = (0, 0, 0);
+    for step in 0..240 {
+        let (n, id) = (pick(3), ids[pick(3)]);
+        let post = &posts[n];
+        match pick(10) {
+            0..=3 => post.edit(id, &format!("p{step}")),
+            4 => {
+                let gone = post.list("").unwrap().iter().any(|s| s.id == id && s.trashed);
+                trashed += usize::from(!gone);
+                post.set_trashed(id, !gone).unwrap();
+            }
+            5 => {
+                let found = post.branches(id).unwrap();
+                let seen: Vec<Uuid> = found.iter().map(|b| b.tag).collect();
+                let kept = &found[pick(found.len())];
+                // Refusé si une modification de la fiche attend son envoi : rien à trancher alors.
+                if found.len() > 1 && post.resolve(id, kept.item.clone().unwrap(), kept.trashed, &seen).is_ok() {
+                    conflicts += 1;
+                }
+            }
+            6 if step % 3 == 0 => {
+                let gone = other(post);
+                post.revoke_device(gone.account.device_id).unwrap();
+                rekeyed += 1;
+            }
+            _ => assert_eq!(post.clean().proposals, 0, "poste {n}, geste {step}"),
+        }
+        if step % 40 == 39 {
+            let post = posts.remove(0).restart();
+            posts.push(post);
+        }
+    }
+    assert!(conflicts > 3 && trashed > 5 && rekeyed > 2, "témoin : {conflicts} conflits, {trashed} corbeilles, {rekeyed} clés");
+    for _ in 0..2 {
+        posts.iter().for_each(|p| assert_eq!(p.clean().proposals, 0));
+    }
+    for id in ids {
+        assert_eq!(versions(&posts[0], id), versions(&posts[1], id));
+        assert_eq!(versions(&posts[0], id), versions(&posts[2], id));
+    }
+}
+
 #[test]
 fn version_connue_rendue_illisible_dans_un_conflit() {
     let a = first(&world());

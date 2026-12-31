@@ -42,7 +42,7 @@ service. Le client le propose, dit clairement que le serveur pourra lire cette c
 | Administrateur de la plateforme curieux | Oui | Idem |
 | Mot de passe maître faible, essayé hors ligne depuis le serveur | Oui | Clé de compte de 128 bits en plus, jamais envoyée |
 | Serveur compromis qui remplace une clé publique | Oui, si l'empreinte est vérifiée | Empreinte du séquestre transportée par l'invitation (§4) |
-| Serveur compromis qui rend une ancienne version | Détecté | Révisions mémorisées et comparées par le client, qui authentifie aussi le parent et l'identifiant de chaque version ; changement d'époque toujours affiché |
+| Serveur compromis qui rend une ancienne version | Détecté | Chaque version chiffrée nomme celles qu'elle remplace (§6). Une version disparue sans y figurer est proposée à la personne ; un changement d'époque est toujours affiché |
 | Poste compromis, coffre ouvert | **Non** | Aucun gestionnaire de mots de passe ne le peut |
 | Assez de porteurs du séquestre qui s'entendent | **Non** | C'est le principe du séquestre ; la trace couvre l'accès au chiffré |
 
@@ -224,6 +224,12 @@ confondue avec la 9 d'après.
 La révision est attribuée par le serveur, alors que le §4 la lie au chiffrement. Le client chiffre donc avec
 `parent_revision` et `mutation_id`, connus avant l'envoi. **À inclure dans la relecture du cryptologue.**
 
+Les numéros viennent du serveur : ils ordonnent les écritures, ils ne prouvent rien contre lui. Chaque version
+porte donc, dans son contenu chiffré, les identifiants des 32 dernières versions qu'elle remplace (`replaces`),
+branches tranchées comprises. Un poste n'abandonne une version qu'il connaît que si une version lisible la nomme.
+Un serveur compromis peut toujours **cacher** une nouveauté à un poste ; il ne peut pas lui faire oublier ce
+qu'il a déjà.
+
 ### Suppression : trois supports, trois délais
 
 | Support | Délai |
@@ -242,7 +248,7 @@ La révision est attribuée par le serveur, alors que le §4 la lie au chiffreme
   Pour le relier il faut l'oublier, ce qui l'efface : la personne recopie d'abord ce qui n'est que là.
 - Toute demande de récupération ouverte est annulée à la réouverture : son annulation a pu être perdue.
 - Un serveur compromis pourrait abuser de l'époque pour masquer un retour en arrière : son changement est
-  toujours affiché, et le client ne remplace jamais de lui-même une révision plus récente qu'il détient.
+  toujours affiché, et le client n'oublie jamais de lui-même une version qu'aucune autre ne dit remplacer.
 
 ## 7. Client
 
