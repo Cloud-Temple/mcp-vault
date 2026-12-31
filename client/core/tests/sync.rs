@@ -603,6 +603,98 @@ fn modification_refusee_n_empeche_pas_de_trancher() {
     assert_eq!(a.resolve(id, login("Banque", "x"), false, &seen).unwrap_err().code(), "invalid");
 }
 
+/// Modifiée de nouveau pendant l'envoi que le serveur va refuser : le second brouillon n'est jamais
+/// envoyé, donc jamais refusé lui-même. Sans réponse connue, en revanche, il faut attendre.
+#[test]
+fn modification_suivant_une_refusee_n_empeche_pas_de_trancher() {
+    let a = Arc::new(first(&world()));
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let start = a.get(id).unwrap();
+    a.edit(id, "courante");
+    a.clean();
+    for n in 0..10 {
+        a.save(id, &start, login("Banque", &format!("v{n}"))).unwrap();
+        a.clean();
+    }
+    let seen: Vec<Uuid> = a.branches(id).unwrap().iter().map(|v| v.tag).collect();
+    let choose = || a.resolve(id, login("Banque", "choisie"), false, &seen);
+    a.save(id, &start, login("Banque", "refusée")).unwrap();
+    a.line.on(|method, _, answer| if method == "PUT" { Err(Error::Offline("coupé".into())) } else { answer });
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    a.edit(id, "suivante");
+    assert_eq!(choose().unwrap_err().code(), "invalid", "issue inconnue : le serveur a pu l'appliquer");
+    a.line.off();
+    for _ in 0..2 {
+        a.sync().unwrap();
+        let status = a.status().unwrap();
+        assert_eq!((status.blocked, status.pending), (1, 2), "témoin : la seconde attend sans erreur");
+    }
+    choose().unwrap();
+    a.clean();
+    assert_eq!((versions(&a, id), a.status().unwrap().conflicts), (vec!["choisie".to_owned()], 0));
+    let aside = a.proposals().unwrap();
+    assert_eq!(aside.iter().map(|p| password(p.item.as_ref().unwrap())).collect::<Vec<_>>(), ["suivante"]);
+    let old: Vec<String> = aside[0].item.as_ref().unwrap().history.iter().map(|h| h.value.to_string()).collect();
+    assert!(old.contains(&"refusée".to_owned()), "contenue dans la suivante : {old:?}");
+}
+
+/// Vingt anciens mots de passe de chaque côté : ceux qui n'entrent pas ne disparaissent pas en silence.
+#[test]
+fn trancher_entre_deux_longs_historiques_ne_perd_rien() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    let words = |who: &str| (0..15).map(|n| format!("{who}{n:02}")).collect::<Vec<_>>();
+    for (post, who) in [(&a, "A"), (&b, "B")] {
+        words(who).iter().for_each(|w| post.edit(id, w));
+        post.clean();
+    }
+    a.clean();
+    let all = |post: &Post| {
+        let kept = post.list("").unwrap().into_iter().map(|s| post.get(s.id).unwrap().item);
+        let aside = post.proposals().unwrap().into_iter().filter_map(|p| p.item);
+        let mut out: Vec<String> = kept.chain(aside).flat_map(|i| i.history.iter().map(|h| h.value.to_string()).chain([password(&i)]).collect::<Vec<_>>()).collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let mut expected = [words("A"), words("B"), vec!["origine".to_owned()]].concat();
+    expected.sort();
+    let found = a.branches(id).unwrap();
+    let seen: Vec<Uuid> = found.iter().map(|v| v.tag).collect();
+    let chosen = found.into_iter().filter_map(|v| v.item).find(|i| password(i) == "B14").unwrap();
+    a.resolve(id, chosen, false, &seen).unwrap();
+    a.clean();
+    assert_eq!((versions(&a, id), all(&a)), (vec!["B14".to_owned()], expected.clone()));
+    // Remise : à côté, pour la même raison.
+    assert_ne!(a.accept_proposal(a.proposals().unwrap()[0].id).unwrap(), id);
+    a.clean();
+    assert_eq!((a.proposals().unwrap().len(), all(&a)), (0, expected));
+}
+
+/// Fiche souvent modifiée, historique plein : les mots de passe communs aux deux versions vieillissent
+/// comme d'habitude. Un conflit ordinaire ne doit pas laisser une question à chaque fois.
+#[test]
+fn trancher_avec_un_historique_plein_ne_demande_rien_de_plus() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    (0..25).for_each(|n| a.edit(id, &format!("p{n:02}")));
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    b.edit(id, "de B");
+    a.clean();
+    b.clean();
+    let seen: Vec<Uuid> = b.branches(id).unwrap().iter().map(|v| v.tag).collect();
+    b.resolve(id, b.get(id).unwrap().item, false, &seen).unwrap();
+    let item = b.get(id).unwrap().item;
+    let old: Vec<&str> = item.history.iter().map(|h| h.value.as_str()).collect();
+    assert_eq!((old.len(), old[0], old[1], old[19]), (20, if password(&item) == "de A" { "de B" } else { "de A" }, "p24", "p06"));
+    assert_eq!(b.proposals().unwrap().len(), 0);
+}
+
 /// Une fiche acceptée à la limite reste utilisable : corbeille, retour, choix dans un conflit.
 #[test]
 fn fiche_a_la_taille_maximale_reste_utilisable() {

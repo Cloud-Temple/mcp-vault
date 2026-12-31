@@ -180,6 +180,20 @@ async function edit(id) {
   if (opened && !S.editing && S.selected === id) form(structuredClone(opened.item), async (item) => { await invoke("save", { id, opened, item }); return id; });
 }
 
+/** Étiquettes saisies. Celles que la fiche avait déjà restent entières, même si leur nom contient une virgule. */
+function tagsOf(text, known) {
+  if (text === known.join(", ")) return known;
+  const cut = (t) => t.split(",").map((part) => part.trim()).filter(Boolean);
+  const long = known.map((t) => [t, cut(t)]).filter(([, parts]) => parts.length > 1).sort((a, b) => b[1].length - a[1].length);
+  const out = new Set();
+  for (let parts = cut(text); parts.length;) {
+    const [tag, { length }] = long.find(([, own]) => own.every((part, i) => part === parts[i])) || [parts[0], [0]];
+    out.add(tag);
+    parts = parts.slice(length);
+  }
+  return [...out];
+}
+
 function form(item, save) {
   S.editing = true;
   S.dirty = false;
@@ -219,7 +233,7 @@ function form(item, save) {
   const submit = async () => {
     if (page.inert) return;
     if (!title.value.trim()) { title.focus(); return toast("Donnez un titre à cette fiche", true); }
-    const next = { ...item, title: title.value.trim(), notes: notes.value, tags: [...new Set(tags.value.split(",").map((t) => t.trim()).filter(Boolean))],
+    const next = { ...item, title: title.value.trim(), notes: notes.value, tags: tagsOf(tags.value, item.tags),
       fields: rows.map(({ field, input, label }) => ({ ...field, value: input.value, label: field.name ? field.label : label.value.trim() })).filter((f) => f.value !== "") };
     const id = await busy(page, () => attempt(() => save(next), "Fiche enregistrée"));
     if (id === undefined) return;

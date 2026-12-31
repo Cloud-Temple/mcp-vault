@@ -128,6 +128,8 @@ fn table(text: &str) -> Result<Imported> {
     let notes = column(&["notes", "note", "extra", "notesplain"]);
     let totp = column(&["totp", "login_totp", "otpauth", "one-time password", "otp"]);
     let tags = column(&["tags", "folder", "grouping", "etiquettes"]);
+    // Un dossier porte un seul nom, virgule comprise ; les autres colonnes sont des listes.
+    let single = tags.is_some_and(|i| ["folder", "grouping"].contains(&headers[i].as_str()));
     let favorite = column(&["favorite", "fav"]);
     if password.is_none() && notes.is_none() {
         return Err(Error::invalid("CSV non reconnu : aucune colonne de mot de passe ou de note"));
@@ -158,7 +160,7 @@ fn table(text: &str) -> Result<Imported> {
             }
         }
         item.notes = Zeroizing::new(cell(notes).to_owned());
-        item.tags = cell(tags).split([',', ';']).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).take(MAX_PARTS + 1).collect();
+        item.tags = cell(tags).split(|c| !single && [',', ';'].contains(&c)).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).take(MAX_PARTS + 1).collect();
         item.favorite = favorite.is_some_and(|i| matches!(record.get(i), Some("1" | "true")));
         mark_archived(&mut item, matches!(cell(archived), "1" | "true"));
         item.kind = if item.fields.is_empty() { "note" } else { "login" }.into();
@@ -352,6 +354,9 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
                 ("string" | "email" | "phone" | "date" | "monthYear" | "address" | "menu" | "gender" | "creditCardType", _) => ("", "text"),
                 _ => ("", "secret"),
             };
+            if kind == "sshKey" {
+                add(&mut item, "public_key", "text", "", str_of(&value["metadata"], "publicKey"));
+            }
             let label = match (name, title.as_str(), label) {
                 ("", "", label) => label.to_owned(),
                 ("", title, "") => title.to_owned(),
@@ -368,6 +373,15 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn cle_ssh_de_1password_avec_sa_cle_publique() {
+        let entry = serde_json::json!({"categoryUuid": "114", "overview": {"title": "Serveur"}, "details": {"sections": [{"fields": [
+            {"title": "clé", "value": {"sshKey": {"privateKey": "PRIVEE", "metadata": {"publicKey": "ssh-ed25519 AAAA", "fingerprint": "SHA256:x"}}}}]}]}});
+        let item = one_password_item(&mut Imported::default(), &entry);
+        assert_eq!((item.field("private_key"), item.field("public_key"), item.fields.len()), (Some("PRIVEE"), Some("ssh-ed25519 AAAA"), 2));
+        assert!(!item.fields.iter().find(|f| f.name == "public_key").unwrap().is_secret());
+    }
 
     #[test]
     fn titre_de_section_coupe_annonce() {
@@ -411,6 +425,8 @@ mod tests {
         let item = &read(bitwarden.as_bytes()).unwrap().items[0];
         assert_eq!((item.favorite, item.tags.as_slice(), item.field("totp")), (true, ["Pro".to_owned()].as_slice(), Some("GEZDGNBV")));
         assert_eq!(item.fields.iter().filter(|f| f.name == "url").count(), 2);
+        let tags = |head: &str| read(format!("{head},name,username,password\n\"Clients, France; Direction\",Site,u,p\n").as_bytes()).unwrap().items[0].tags.clone();
+        assert_eq!((tags("folder"), tags("tags").len()), (vec!["Clients, France; Direction".to_owned()], 3), "un dossier n'est pas une liste");
         let free = item.fields.iter().find(|f| f.label == "fields").unwrap();
         assert!(free.is_secret(), "un champ inconnu est masqué");
         assert!(read(b"a,b\n1,2\n").is_err());

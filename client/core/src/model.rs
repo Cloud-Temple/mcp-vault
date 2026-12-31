@@ -83,8 +83,11 @@ impl Item {
         }
     }
 
-    /// Reprend les mots de passe d'une version que celle-ci remplace : l'actuel et les anciens.
-    pub fn absorb(&mut self, other: &Item, now: &str) {
+    /// Reprend les mots de passe d'une version que celle-ci remplace : l'actuel et les anciens, dans la
+    /// limite de `HISTORY`. Rend `false` si l'un d'eux, apparu depuis que les deux versions se sont
+    /// séparées, n'y a pas trouvé place. Les plus anciens, eux, vieillissent comme à chaque modification.
+    pub fn absorb(&mut self, other: &Item, now: &str) -> bool {
+        let common = self.history.iter().filter(|h| other.history.contains(h)).map(|h| h.until.clone()).max().unwrap_or_default();
         let mut all = other.history.clone();
         all.append(&mut self.history);
         // Du plus récent au plus ancien : les dates sont au même format, en temps universel.
@@ -94,11 +97,18 @@ impl Item {
                 all.insert(0, Former { value: old.value.clone(), until: now.into() });
             }
         }
+        let mut whole = true;
         for former in all {
-            if self.history.len() < HISTORY && !self.history.iter().any(|h| h.value == former.value) {
+            if self.history.iter().any(|h| h.value == former.value) {
+                continue;
+            }
+            if self.history.len() < HISTORY {
                 self.history.push(former);
+            } else {
+                whole &= former.until <= common || self.fields.iter().any(|f| f.name == "password" && f.value == former.value);
             }
         }
+        whole
     }
 
     /// Ajoute des versions remplacées, sans doublon et dans la limite prévue.

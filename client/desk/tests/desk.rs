@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -41,11 +40,11 @@ impl Keychain for Memory {
     }
 }
 
-/// `slow` : la prochaine copie rend la main tard, alors que la valeur est déjà posée.
+/// `slow` : la prochaine copie, valeur déjà posée, ne rend la main qu'au signal.
 #[derive(Default)]
 struct Board {
     text: Mutex<String>,
-    slow: AtomicBool,
+    slow: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl Board {
@@ -57,8 +56,9 @@ impl Board {
 impl Clipboard for Board {
     fn copy(&self, text: &str) -> Result<()> {
         *self.text.lock().unwrap() = text.into();
-        if self.slow.swap(false, Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(400));
+        let held = self.slow.lock().unwrap().take();
+        if let Some(wait) = held {
+            wait.wait();
         }
         Ok(())
     }
@@ -593,14 +593,17 @@ fn copie_effacee_sauf_si_autre_chose_a_ete_copie() {
 fn copie_en_cours_a_la_fermeture_ne_laisse_rien() {
     let post = enrolled();
     let id = add(&post, "Banque");
-    post.board.slow.store(true, Ordering::SeqCst);
+    let wait = Arc::new(Barrier::new(2));
+    *post.board.slow.lock().unwrap() = Some(wait.clone());
     std::thread::scope(|threads| {
         threads.spawn(|| post.ok("copy", json!({"id": id, "name": "password"})));
         while post.board.now() != SECRET {
             std::thread::sleep(Duration::from_millis(5));
         }
         // La valeur est posée, mais la copie n'a pas encore rendu la main.
-        post.desk.leave();
+        threads.spawn(|| post.desk.leave());
+        std::thread::sleep(Duration::from_millis(150));
+        wait.wait();
     });
     assert_eq!(post.board.now(), "");
     // Demandée avant la fermeture, exécutée après.
@@ -648,16 +651,19 @@ fn demande_recue_avant_la_veille_perimee() {
 #[test]
 fn copie_en_attente_au_verrouillage_refusee() {
     for after in ["", "unlock", "forget"] {
-        let post = enrolled();
-        let id = add(&post, "Banque");
-        post.board.slow.store(true, Ordering::SeqCst);
+        let post = &enrolled();
+        let id = &add(post, "Banque");
+        let wait = Arc::new(Barrier::new(2));
+        *post.board.slow.lock().unwrap() = Some(wait.clone());
         std::thread::scope(|threads| {
             threads.spawn(|| post.ok("copy_text", json!({"text": "première"})));
             while post.board.now() != "première" {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // Le secret est lu coffre ouvert, puis attend que la première copie finisse.
-            let second = threads.spawn(|| post.code("copy", json!({"id": id, "name": "password"})));
+            // Le secret est lu coffre ouvert, puis attend que la première copie finisse. Reçue avant le
+            // verrouillage : la réponse est la même si une machine lente n'a pas encore lu le secret.
+            let ticket = post.desk.ticket();
+            let second = threads.spawn(move || post.desk.invoke_as(ticket, "copy", &json!({"id": id, "name": "password"})));
             std::thread::sleep(Duration::from_millis(150));
             if after == "forget" {
                 post.ok("forget", json!({ "confirm": "oublier ce poste" }));
@@ -667,7 +673,8 @@ fn copie_en_attente_au_verrouillage_refusee() {
             if after == "unlock" {
                 post.ok("unlock", json!({ "master": MASTER }));
             }
-            assert_eq!(second.join().unwrap(), "locked");
+            wait.wait(); // la première copie finit
+            assert_eq!(second.join().unwrap().unwrap_err()["code"], "locked");
         });
         assert_eq!(post.board.now(), "première");
     }
@@ -677,13 +684,16 @@ fn copie_en_attente_au_verrouillage_refusee() {
 fn deux_copies_croisees_ne_laissent_rien() {
     let post = enrolled();
     let id = add(&post, "Banque");
-    post.board.slow.store(true, Ordering::SeqCst);
+    let wait = Arc::new(Barrier::new(2));
+    *post.board.slow.lock().unwrap() = Some(wait.clone());
     std::thread::scope(|threads| {
         threads.spawn(|| post.ok("copy_text", json!({"text": "première"})));
         while post.board.now() != "première" {
             std::thread::sleep(Duration::from_millis(5));
         }
-        post.ok("copy", json!({"id": id, "name": "password"}));
+        threads.spawn(|| post.ok("copy", json!({"id": id, "name": "password"})));
+        std::thread::sleep(Duration::from_millis(150));
+        wait.wait();
     });
     assert_eq!(post.board.now(), SECRET, "la dernière copie demandée l'emporte");
     post.desk.leave();

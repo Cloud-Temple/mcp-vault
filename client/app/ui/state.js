@@ -39,14 +39,16 @@ export async function invoke(command, args = {}) {
   }
 }
 
-/** Lance une action et montre l'erreur ; rend `undefined` en cas d'échec. */
+/** Lance une action et montre l'erreur ; rend `undefined` en cas d'échec. Une réponse d'avant un
+ *  verrouillage ne rend jamais la main : la suite de l'action visait un écran qui n'existe plus. */
 export async function attempt(action, success) {
   try {
     const result = await action();
     if (success) toast(success);
     return result ?? null;
   } catch (error) {
-    if (error !== stale) toast(error.message || String(error), true);
+    if (error === stale) return new Promise(() => {});
+    toast(error.message || String(error), true);
     return undefined;
   }
 }

@@ -36,7 +36,7 @@ const REASONS = {
   missing: "Cette fiche n'est plus sur le serveur",
   deleted_elsewhere: "Supprimée définitivement ailleurs, alors que ce poste en avait une version",
   refused: "Modification de ce poste refusée par le serveur, écartée quand vous avez choisi une autre version",
-  too_large: "Version écartée lors d'un choix, trop longue pour l'historique de la fiche",
+  too_large: "Version écartée lors d'un choix, dont les mots de passe ne tiennent pas tous dans l'historique de la fiche",
   trash_cut: "Effacée du serveur avant la fin de ses 30 jours en corbeille",
   unreadable: "La version du serveur est illisible",
 };
@@ -117,11 +117,14 @@ let saving = Promise.resolve();
 export async function settings() {
   await saving;
   const { account, settings: current, status, version } = S.app;
-  const save = (change) => (saving = saving.then(async () => {
-    const next = await attempt(() => invoke("settings", { settings: change }));
-    if (next) { S.app.settings = next; applyTheme(); }
-    else if (S.view === "settings") go("settings"); // sans attendre : la page attend elle-même cette file
-  }));
+  // Sans `attempt` : une réponse périmée arrêterait la file pour de bon.
+  const save = (change) => (saving = saving.then(() => invoke("settings", { settings: change })).then(
+    (next) => { S.app.settings = next; applyTheme(); },
+    (error) => {
+      if (error.code === "stale") return;
+      toast(error.message, true);
+      if (S.view === "settings") go("settings"); // sans attendre : la page attend elle-même cette file
+    }));
   const choice = (name, options) => h("select.input", { "aria-label": name, onchange: (e) => save({ [name]: typeof current[name] === "number" ? Number(e.target.value) : e.target.value }) },
     options.map(([value, text]) => h("option", { value, selected: current[name] === value }, text)));
   const row = (title, text, ...action) => h("div.set", h("div", h("b", title), text && h("p.soft.small", text)), ...action);
@@ -202,7 +205,7 @@ function importFile() {
         found.attachments > 0 && h("div.note.warn", icon("info"), h("div", `${found.attachments} pièces jointes ne sont pas reprises. Gardez-les ailleurs avant d'effacer l'ancien coffre.`)),
         found.omitted > 0 && h("div.note.warn", icon("info"), h("div", `${found.omitted} éléments ne sont pas repris : clés d'accès, types inconnus, très anciens mots de passe, fin d'un titre de section très long, ou étiquettes et favoris d'une fiche déjà présente. Gardez l'ancien coffre tant qu'ils vous servent.`)),
         found.skipped.length > 0 && h("p", `Sans contenu, non reprises : ${found.skipped.slice(0, 8).join(", ")}${found.skipped.length > 8 ? "…" : ""}`),
-        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
+        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, les icônes personnalisées, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
         h("p.soft.small", "Après l'import, effacez le fichier : il contient vos mots de passe en clair.")),
       found.count ? [["Annuler"], ["Importer", async () => {
         const done = await attempt(() => invoke("import_run", { import: found.import }));

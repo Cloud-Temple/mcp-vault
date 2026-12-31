@@ -283,14 +283,14 @@ fn uuid(text: &str) -> Result<Uuid> {
     Uuid::parse_str(text).map_err(|_| Error::Storage("identifiant local illisible".into()))
 }
 
-/// 188 Kio de contenu, plus la liste `replaces` que le client allonge de lui-même (1,3 Kio au plus),
-/// tiennent dans les 256 Kio admis par le serveur, complément compris. Cette liste est comptée à
-/// part : une fiche admise peut toujours être mise à la corbeille ou choisie dans un conflit.
+/// 188 Kio de contenu, plus ce que le client écrit de lui-même (la liste `replaces`, 1,3 Kio au plus,
+/// et la date, de longueur variable), tiennent dans les 256 Kio admis par le serveur, complément
+/// compris. Ces deux-là ne comptent pas : une fiche admise peut toujours aller à la corbeille ou être choisie.
 fn check(item: &Item) -> Result<()> {
     if item.title.trim().is_empty() {
         return Err(Error::invalid("Un titre est nécessaire"));
     }
-    if text(item).len() - text(&item.replaces).len() > 188 * 1024 {
+    if text(item).len() - text(&item.replaces).len() - item.updated_at.len() > 188 * 1024 {
         return Err(Error::invalid("Fiche trop volumineuse (188 Kio au plus)"));
     }
     Ok(())
@@ -670,8 +670,10 @@ impl Vault {
         let (open, vault, now) = (inner.opened()?, inner.account()?.vault_id, now());
         let row = row(&inner.db, id)?.ok_or_else(|| Error::invalid("Fiche inconnue"))?;
         let waiting = outbox(&inner.db, Some(id))?;
-        // Refusée, elle ne partira pas avant ce choix : l'attendre l'interdirait pour toujours.
-        if waiting.iter().any(|w| w.error.is_none()) {
+        // Refusée, une modification ne partira pas avant ce choix, ni celles qui la suivent : les attendre
+        // l'interdirait pour toujours. Envoyée sans réponse connue, elle a pu être appliquée.
+        let stuck = waiting.iter().any(|w| w.error.is_some());
+        if waiting.iter().any(|w| !stuck || w.accepted || w.request.is_some()) {
             return Err(Error::invalid("Une modification de cette fiche est en cours d'envoi : réessayer après la synchronisation"));
         }
         let current = row.current.as_ref().ok_or_else(|| Error::invalid("Fiche inconnue"))?;
@@ -680,9 +682,11 @@ impl Vault {
         }
         item.updated_at = now.clone();
         check(&item)?;
-        let mut aside = Vec::new();
+        let mut aside: Vec<(Uuid, Item, &str)> = Vec::new();
         for refused in &waiting {
             let draft = open.open_draft(id, &refused.draft).ok_or_else(|| Error::Storage("modification locale illisible".into()))?;
+            // Une modification faite par-dessus la précédente la contient déjà.
+            aside.retain(|(known, ..)| !draft.replaces.contains(known));
             aside.push((refused.mutation_id, draft, "refused"));
         }
         let dropped: Vec<&Version> = row.branches.iter().filter(|b| seen.contains(&b.mutation_id)).collect();
@@ -691,8 +695,7 @@ impl Vault {
             let Some(known) = version.open(&open.key, vault, id) else { continue };
             replaced.extend(known.replaces.iter().copied());
             let mut whole = item.clone();
-            whole.absorb(&known, &now);
-            if check(&whole).is_ok() { item = whole } else { aside.push((version.mutation_id, known, "too_large")) }
+            if whole.absorb(&known, &now) && check(&whole).is_ok() { item = whole } else { aside.push((version.mutation_id, known, "too_large")) }
         }
         let resolves: Vec<Uuid> = dropped.iter().map(|b| b.mutation_id).collect();
         item.replace(replaced.into_iter().chain([current.mutation_id]).chain(resolves.iter().copied()));
@@ -746,12 +749,11 @@ impl Vault {
         let id = match self.get(found.item_id) {
             Ok(opened) => {
                 let mut whole = item.clone();
-                whole.succeed(Some(&opened.item), &now());
-                if check(&whole).is_ok() {
+                if whole.absorb(&opened.item, &now()) && check(&whole).is_ok() {
                     self.write(found.item_id, item, false, Some(&opened))?;
                     found.item_id
                 } else {
-                    // Les deux mots de passe ne tiennent pas dans une seule fiche.
+                    // Une seule fiche ne peut pas garder tous leurs mots de passe.
                     self.add(item)?
                 }
             }
@@ -1301,5 +1303,18 @@ impl Vault {
         self.lock_inner().opened()?;
         let answer = call(&*self.remote, "DELETE", &format!("devices/{device}"), Some(&self.secrets()?.token), None)?;
         Ok(answer["confirmed"] == true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_date_ecrite_par_le_client_ne_compte_pas() {
+        let of = |n: usize, date: &str| Item { title: "t".into(), notes: "x".repeat(n).into(), updated_at: date.into(), ..Default::default() };
+        let most = (180 * 1024..190 * 1024).rev().find(|n| check(&of(*n, "2026-01-01T00:00:00.1Z")).is_ok()).unwrap();
+        assert!(check(&of(most, "2026-01-01T00:00:00.123456789Z")).is_ok());
+        assert!(check(&of(most + 1, "")).is_err(), "témoin : la limite est bien là");
     }
 }

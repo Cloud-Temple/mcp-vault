@@ -228,6 +228,68 @@ const click = async (text) => {
             assert(!root.querySelector('nav'), 'témoin : l\'écran verrouillé aurait dû s\'afficher');
             answers.service_read = before;
 
+            // Une étiquette dont le nom contient une virgule reste entière, fiche modifiée ou non.
+            Object.assign(answers, {
+                list: () => [{ id: 'f', title: 'Compte', subtitle: '', kind: 'note', tags: ['Finance, France', 'Pro'], trashed: false }],
+                open: () => ({ id: 'f', tag: 't', kind: 'note', title: 'Compte', notes: 'n', tags: ['Finance, France', 'Pro'], fields: [], history: [] }),
+                edit: () => ({ tag: 't', base: null, item: { kind: 'note', title: 'Compte', notes: 'n', tags: ['Finance, France', 'Pro'], fields: [], history: [] } }),
+                save: () => null,
+            });
+            for (const [typed, expected] of [
+                [null, ['Finance, France', 'Pro']],
+                ['Finance, France, Pro, Neuve', ['Finance, France', 'Pro', 'Neuve']],
+                ['Pro', ['Pro']],
+                ['Finance', ['Finance']],
+            ]) {
+                stage = 'unlocked';
+                await boot();
+                const { select } = await import(pathToFileURL(path.join(folder, 'app.js')));
+                await select('f');
+                await click('Modifier');
+                const field = root.querySelectorAll('input').find((i) => i.placeholder === 'Travail, Banque…' || i.attributes.placeholder === 'Travail, Banque…');
+                assert(field, 'témoin : le champ des étiquettes');
+                if (typed !== null) field.value = typed;
+                sent = null;
+                await root.querySelector('form.page').listeners.submit({ preventDefault() {} });
+                await settle();
+                assert.deepEqual(sent.item.tags, expected, `étiquettes saisies : ${typed}`);
+            }
+            answers.list = () => [];
+
+            // Aucune suite d'une réponse d'avant le verrouillage ne touche l'écran rouvert depuis.
+            for (const [command, start] of [
+                ['lock', async () => click('Verrouiller')],
+                ['service_disconnect', async () => { await click('Coffres de service'); await click('Retirer le jeton de ce poste'); }],
+                ['settings', async () => { await click('Réglages'); root.querySelectorAll('select')[0].listeners.change({ target: { value: 'dark' } }); }],
+            ]) {
+                stage = 'unlocked';
+                await boot();
+                asked.length = 0;
+                held = command;
+                await start();
+                await settle();
+                assert(asked.includes(command), `témoin : ${command} aurait dû être demandé`);
+                const late = release;
+                held = null;
+                stage = 'locked';
+                await tick();
+                await settle();
+                stage = 'unlocked';
+                await boot();
+                await click('Nouvelle fiche');
+                await click('Texte confidentiel');
+                S.dirty = true;
+                const kept = root.querySelector('form.page');
+                late();
+                await settle();
+                assert.deepEqual([root.querySelector('form.page') === kept, S.dirty, $('#layer').children.length], [true, true, 0], `saisie touchée par la suite de « ${command} »`);
+                S.editing = S.dirty = false;
+            }
+            stage = 'unlocked';
+            await boot();
+            await click('Réglages');
+            assert($('#app').textContent.includes('Oublier ce poste'), 'les réglages doivent encore s\'ouvrir après une réponse périmée');
+
             // Dossier lent à s'ouvrir : l'ancienne liste, encore à l'écran, vise toujours son dossier.
             stage = 'unlocked';
             await boot();
