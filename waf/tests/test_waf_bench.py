@@ -60,7 +60,7 @@ class Reponse:
         return self.status == 403 and self.headers.get("x-mcp-vault-block") == "waf"
 
 
-def envoyer(methode, chemin, corps=None, entetes=None, chunked=False, base=WAF):
+def envoyer(methode, chemin, corps=None, entetes=None, chunked=False, base=WAF, reponse_anticipee=False):
     """Émet la cible TELLE QUELLE (aucune normalisation côté client)."""
     c = http.client.HTTPConnection(base.hostname, base.port, timeout=30)
     c.putrequest(methode, chemin, skip_host=False, skip_accept_encoding=True)
@@ -83,7 +83,14 @@ def envoyer(methode, chemin, corps=None, entetes=None, chunked=False, base=WAF):
         if data:
             c.send(data)
     r = c.getresponse()
-    corps_r = r.read() if methode != "HEAD" else b""
+    try:
+        corps_r = r.read() if methode != "HEAD" else b""
+    except http.client.IncompleteRead as coupe:
+        # Refus rendu avant la fin d'un envoi trop long : la connexion se ferme sur l'envoi, parfois avant
+        # le corps du refus. Le statut, lui, est complet ; partout ailleurs une réponse coupée est une panne.
+        if not reponse_anticipee:
+            raise
+        corps_r = coupe.partial
     if r.status >= 500:
         raise PanneInfrastructure(f"{methode} {chemin} -> {r.status} {corps_r[:120]!r}")
     return Reponse(r.status, {k.lower(): v for k, v in r.getheaders()}, corps_r)
@@ -553,7 +560,7 @@ def test_application_reelle_flux_trop_long_jamais_traite():
 def test_application_reelle_flux_trop_long_sans_jeton():
     """Réponse anticipée : sans jeton, l'application refuse AVANT de lire le
     corps. Le client peut donc recevoir 401 au lieu de 413 ; jamais un 2xx."""
-    r = envoyer("POST", "/mcp", b"x" * (LIMITE * 3), chunked=True, base=APP)
+    r = envoyer("POST", "/mcp", b"x" * (LIMITE * 3), chunked=True, base=APP, reponse_anticipee=True)
     assert r.status in (401, 413), r.status
 
 

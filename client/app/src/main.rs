@@ -62,10 +62,12 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("démarrage de la fenêtre")
         .run(|app, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(Shared(Ok(desk))) = app.try_state::<Shared>().as_deref()
-            {
-                desk.leave();
+            let shared = app.try_state::<Shared>();
+            let Some(Shared(Ok(desk))) = shared.as_deref() else { return };
+            match event {
+                tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::CloseRequested { api, .. }, .. } if !desk.may_close() => api.prevent_close(),
+                tauri::RunEvent::Exit => desk.leave(),
+                _ => {}
             }
         });
 }

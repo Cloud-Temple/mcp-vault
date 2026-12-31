@@ -437,6 +437,39 @@ const click = async (text) => {
                 await older;
                 await settle();
                 assert.equal($('.unlock')?.querySelector('input'), typed, 'mot de passe en cours de saisie effacé');
+                // L'écran change encore pendant que l'ancienne réponse relit l'état : elle n'a plus son mot à dire.
+                stage = 'locked';
+                await boot();
+                held = 'unlock';
+                const oldest = $('.unlock').querySelector('form').listeners.submit({ preventDefault() {} });
+                await settle();
+                const answered = release;
+                held = null;
+                stage = 'locked';
+                await boot();
+                stage = 'unlocked';
+                held = 'state';
+                answered();
+                await settle();
+                const read = release;
+                assert.notEqual(read, answered, 'témoin : état en cours de lecture');
+                held = null;
+                await $('.unlock').querySelector('form').listeners.submit({ preventDefault() {} });
+                await settle();
+                await click('Nouvelle fiche');
+                await click('Texte confidentiel');
+                S.dirty = true;
+                const written = root.querySelector('form.page');
+                assert(written, 'témoin : saisie commencée');
+                read();
+                await oldest;
+                await settle();
+                assert.deepEqual([root.querySelector('form.page') === written, S.dirty], [true, true], 'saisie effacée après la relecture de l\'état');
+                // Règle générale, quel que soit l'appelant : coffre ouvert, redessiner n'efface pas une saisie.
+                await boot();
+                await settle();
+                assert.deepEqual([root.querySelector('form.page') === written, S.dirty, $('#layer').children.length], [true, true, 0]);
+                S.editing = S.dirty = false;
                 // Redessinée sans avoir changé d'écran, l'ouverture aboutit.
                 stage = 'locked';
                 await boot();
@@ -516,6 +549,20 @@ const click = async (text) => {
                 assert(!passes($('.veil'), 2), 'fenêtre refermée par le deuxième clic');
                 assert(passes(entry, 1), 'un clic voulu compte');
                 await click('Annuler');
+            }
+
+            // Fermeture retenue : la raison est dite, une fois.
+            {
+                const { state } = answers;
+                answers.state = () => ({ ...state(), clipboard_stuck: true });
+                $('#toast').textContent = '';
+                await tick();
+                assert($('#toast').textContent.includes('presse-papiers'), 'fenêtre restée ouverte sans explication');
+                $('#toast').textContent = '';
+                await tick();
+                assert.equal($('#toast').textContent, '');
+                answers.state = state;
+                await tick();
             }
 
             // Mot de passe maître perdu, ou oubli interrompu : l'écran d'ouverture permet d'oublier le poste.

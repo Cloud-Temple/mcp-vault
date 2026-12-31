@@ -82,6 +82,8 @@ pub struct Desk {
     session: AtomicU64,
     /// Le programme se ferme : plus personne n'effacerait une copie ni ne verrait un effet.
     closing: AtomicBool,
+    /// Fermeture retenue parce que le presse-papiers n'a pas pu être effacé.
+    held_open: AtomicBool,
     /// Change à chaque connexion ou retrait du jeton de service : seule la dernière demande compte.
     service_turn: Mutex<u64>,
     /// Pendant l'oubli, que le trousseau peut faire attendre : l'état montré, celui d'un poste verrouillé.
@@ -165,6 +167,7 @@ impl Desk {
             copied: platform::Copied::default(),
             session: AtomicU64::new(0),
             closing: AtomicBool::new(false),
+            held_open: AtomicBool::new(false),
             service_turn: Mutex::new(0),
             leaving: Mutex::new(None),
             importing: Mutex::new(()),
@@ -226,6 +229,13 @@ impl Desk {
     /// fait QUE cela : aucun appel réseau ici, un serveur lent garderait sinon le coffre ouvert.
     pub fn tick(&self) -> bool {
         self.tick_at(Instant::now(), SystemTime::now())
+    }
+
+    /// La fenêtre peut-elle se fermer ? Non, une fois, si une valeur copiée n'a pas pu être effacée : la
+    /// personne en est avertie. Redemander, c'est accepter de la laisser.
+    pub fn may_close(&self) -> bool {
+        let cleared = platform::clear_now(&*self.clipboard, &self.copied);
+        self.held_open.swap(!cleared, Ordering::SeqCst) || cleared
     }
 
     /// À la fermeture : le fil qui devait effacer la copie s'arrête avec le programme. Les demandes
@@ -482,6 +492,7 @@ impl Desk {
         out["account"] = present(&account)?;
         out["status"] = value(vault.status()?);
         out["stamp"] = json!(vault.stamp());
+        out["clipboard_stuck"] = json!(self.held_open.load(Ordering::SeqCst) && platform::pending(&self.copied));
         out["problem"] = hold(&self.problem).clone().unwrap_or_default();
         Ok(out)
     }
@@ -645,6 +656,7 @@ impl Desk {
     fn copy(&self, session: u64, text: Zeroizing<String>) -> Result<Value> {
         let seconds = hold(&self.settings).clipboard_seconds;
         platform::copy_for(self.clipboard.clone(), &self.copied, text, Duration::from_secs(seconds.into()), || self.still(session))?;
+        self.held_open.store(false, Ordering::SeqCst); // autre valeur : la personne n'a pas accepté de la laisser
         Ok(json!({ "seconds": seconds }))
     }
 

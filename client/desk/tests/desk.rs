@@ -650,6 +650,35 @@ fn effacement_refuse_puis_redemande() {
     assert_eq!(post.board.now(), "");
 }
 
+/// Presse-papiers bloqué pour de bon : jamais de fermeture silencieuse, ni de fenêtre impossible à fermer.
+#[test]
+fn fermeture_retenue_si_la_copie_ne_s_efface_pas() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    let stuck = || post.ok("state", json!({}))["clipboard_stuck"].clone();
+    let refusals = |count: u32| *post.board.busy.lock().unwrap() = count;
+    assert!(post.desk.may_close(), "rien à effacer");
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    refusals(3);
+    assert!(post.desk.may_close(), "occupé un instant seulement");
+    assert_eq!((post.board.now().as_str(), stuck()), ("", json!(false)));
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    refusals(u32::MAX);
+    assert!(!post.desk.may_close());
+    assert_eq!((post.board.now().as_str(), stuck()), (SECRET, json!(true)));
+    assert!(post.desk.may_close(), "la personne insiste");
+    post.ok("copy", json!({"id": id, "name": "username"}));
+    assert!(!post.desk.may_close(), "une autre valeur demande un nouvel avertissement");
+    // Restée ouverte et presse-papiers libéré : l'avertissement cesse, et vaudra de nouveau.
+    refusals(0);
+    assert!(post.desk.may_close());
+    assert_eq!((post.board.now().as_str(), stuck()), ("", json!(false)));
+    post.ok("copy", json!({"id": id, "name": "password"}));
+    refusals(u32::MAX);
+    assert!(!post.desk.may_close());
+    refusals(0);
+}
+
 /// La fenêtre se ferme pendant qu'une copie est demandée : avant, pendant ou après la pose, rien
 /// ne reste, puisque plus personne ne l'effacerait.
 #[test]

@@ -976,6 +976,56 @@ fn brouillon_ancien_en_corbeille_jamais_perdu() {
     }
 }
 
+/// Reçu, mais l'accusé se perd, puis le serveur oublie le numéro d'envoi : la file ne doit pas se bloquer.
+#[test]
+fn accuse_perdu_puis_numero_d_envoi_oublie() {
+    // Fiche neuve ou connue ; version restée courante, remplacée par un autre poste, ou rangée à côté.
+    for (known, other_first, other_after) in [(false, false, false), (true, false, false), (true, false, true), (true, true, false)] {
+        let case = format!("{known} {other_first} {other_after}");
+        let a = first(&world());
+        let id = a.add(login("Banque", "un")).unwrap();
+        if known {
+            a.clean();
+        }
+        let b = other(&a);
+        if known {
+            a.edit(id, "deux");
+        }
+        if other_first {
+            b.edit(id, "de B");
+            b.clean();
+            a.line.on(|method, _, answer| if method == "GET" { Err(Error::Offline("coupé".into())) } else { answer });
+            assert_eq!(a.sync().unwrap_err().code(), "offline");
+        }
+        a.line.on(|method, _, answer| if method == "PUT" { Err(Error::Offline("coupé".into())) } else { answer });
+        assert_eq!(a.sync().unwrap_err().code(), "offline");
+        a.line.off();
+        a.edit(id, "trois");
+        let elsewhere = a.add(login("Suivante", "s")).unwrap();
+        if other_after {
+            b.clean();
+            b.edit(id, "de B");
+            b.clean();
+        }
+        sql("UPDATE vault_personal.mutations SET created_at=created_at-interval '181 days'");
+        banc("maintain", json!({}));
+        assert_eq!(sql("SELECT count(*) FROM vault_personal.mutations"), json!([["0"]]), "témoin : numéros oubliés");
+        a.clean();
+        b.clean();
+        a.clean();
+        assert_eq!(password(&b.get(elsewhere).unwrap().item), "s", "{case} : la suite de la file est partie");
+        let mut found = versions(&a, id);
+        found.sort();
+        let wanted: &[&str] = match (other_first, other_after) {
+            (false, false) => &["trois"],
+            (false, true) => &["de B", "trois"],
+            (true, _) => &["de B", "deux", "trois"],
+        };
+        assert_eq!(found, wanted, "{case}");
+        assert_eq!(a.status().unwrap().proposals, 0, "{case}");
+    }
+}
+
 /// Créée, reçue, mais l'accusé se perd ; effacée ailleurs, puis oubliée du serveur avec son numéro d'envoi.
 #[test]
 fn creation_sans_accuse_puis_effacee_ailleurs() {

@@ -254,6 +254,12 @@ pub fn now() -> String {
     OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default()
 }
 
+/// Une modification faite pendant l'envoi `id` le continue, elle ne le concurrence pas.
+fn continue_from(tx: &Transaction, item_id: Uuid, id: i64, revision: &Revision) -> Result<()> {
+    tx.execute("UPDATE outbox SET base=?3 WHERE item_id=?1 AND id>?2 AND request IS NULL", params![item_id.to_string(), id, text(revision)])?;
+    Ok(())
+}
+
 /// Copie en cours d'oubli, à côté de la base.
 const FORGOTTEN: &str = ".oublie";
 
@@ -1027,18 +1033,24 @@ impl Vault {
             // Accepté : la lecture, toujours postérieure à l'envoi, doit le contenir. L'état du
             // serveur prend alors le relais. Aucun numéro ne fait patienter : le serveur le choisit,
             // et les envois s'accumuleraient ici.
+            // Relu ici, il est arrivé même si l'accusé s'est perdu. Le renvoyer finirait par échouer sans fin :
+            // le serveur oublie les numéros d'envoi après 180 jours, mais pas la version elle-même.
             let present = row(&tx, waiting.item_id)?;
-            if waiting.accepted {
+            let (named, reason) = Self::named(present.as_ref(), &new_key, account.vault_id, restored);
+            let arrived = named.contains(&waiting.mutation_id);
+            if waiting.accepted || arrived {
                 // Le serveur a pu accuser réception d'une version qu'il ne rend pas, ou plus : le
                 // brouillon en est peut-être le seul exemplaire.
-                let (named, reason) = Self::named(present.as_ref(), &new_key, account.vault_id, restored);
-                if !named.contains(&waiting.mutation_id)
+                if !arrived
                     && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft)
                 {
                     open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, reason)?;
                 }
+                if let Some(now) = present.filter(|r| r.current.as_ref().is_some_and(|v| v.mutation_id == waiting.mutation_id)) {
+                    continue_from(&tx, waiting.item_id, waiting.id, &(now.epoch, now.revision))?;
+                }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
-            } else if (waiting.base.is_some() || doubtful.contains(&waiting.item_id)) && row(&tx, waiting.item_id)?.is_none() {
+            } else if (waiting.base.is_some() || doubtful.contains(&waiting.item_id)) && present.is_none() {
                 // Modification d'une fiche qui n'existe plus : elle ne revient que sur demande.
                 if let Some(item) = open.open_draft(waiting.item_id, &waiting.draft) {
                     open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, "deleted_elsewhere")?;
@@ -1199,11 +1211,7 @@ impl Vault {
         let tx = inner.db.transaction()?;
         tx.execute("UPDATE outbox SET accepted=1,done=?2,error=NULL WHERE id=?1", params![id, applied.then(|| text(&revision))])?;
         if applied {
-            // Une modification faite pendant l'envoi continue celle-ci, elle ne la concurrence pas.
-            tx.execute(
-                "UPDATE outbox SET base=?3 WHERE item_id=?1 AND id>?2 AND request IS NULL",
-                params![item_id.to_string(), id, text(&revision)],
-            )?;
+            continue_from(&tx, item_id, id, &revision)?;
         }
         tx.commit()?;
         if inner.open.is_some() { inner.refresh([item_id]) } else { Ok(()) }

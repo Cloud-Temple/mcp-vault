@@ -134,8 +134,7 @@ function unlock() {
     try {
       await invoke("unlock", { master: master.value });
       // Réponse tardive : l'écran a pu être redessiné, ou passer à un autre compte où une saisie a commencé.
-      if (!form.isConnected && !($(".unlock") && (await invoke("state")).stage === "unlocked")) return;
-      await boot();
+      if ((await boot((next) => form.isConnected || (next.stage === "unlocked" && $(".unlock")))) === false) return;
       sync();
     } catch (problem) {
       error.textContent = problem.message;
@@ -340,9 +339,13 @@ async function lock() {
   await boot();
 }
 
-export async function boot() {
-  const service = S.app?.service;
-  S.app = { ...(await invoke("state")), service };
+/** Affiche l'écran que demande l'état du coffre. `still` dit, une fois cet état connu, si l'appelant est
+ *  toujours fondé à changer d'écran ; rien n'est attendu entre sa réponse et le changement. */
+export async function boot(still = () => true) {
+  const next = await invoke("state");
+  if (!still(next)) return false;
+  S.app = { ...next, service: S.app?.service };
+  if (next.stage === "unlocked" && S.editing) return; // coffre ouvert : jamais une saisie en cours n'est effacée
   applyTheme();
   S.editing = S.dirty = false;
   $("#layer").replaceChildren();
@@ -388,6 +391,10 @@ setInterval(async () => {
   if (!S.app) return;
   try {
     const next = await invoke("state");
+    if (next.clipboard_stuck && !S.app.clipboard_stuck) {
+      toast("Une autre application occupe le presse-papiers : une valeur copiée y est encore. Fermer de nouveau quitte sans l'effacer.", true);
+    }
+    S.app.clipboard_stuck = next.clipboard_stuck;
     // Sur tout écran : un compte peut être oublié, ou ne pas l'être finalement, sans que celui-ci l'ait appris.
     // Une ouverture, elle, est toujours suivie par l'écran qui l'a demandée.
     if (next.stage !== S.app.stage && next.stage !== "unlocked") return boot();

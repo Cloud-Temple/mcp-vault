@@ -139,17 +139,23 @@ pub(crate) struct Last {
 
 pub(crate) type Copied = std::sync::Arc<std::sync::Mutex<Last>>;
 
-/// À la fermeture, une fois les demandes en cours périmées.
-pub(crate) fn clear_now(board: &dyn Clipboard, copied: &Copied) {
+/// Efface la dernière copie sans attendre son échéance. Faux si le presse-papiers est resté occupé.
+pub(crate) fn clear_now(board: &dyn Clipboard, copied: &Copied) -> bool {
     let mut last = crate::hold(copied);
     for _ in 0..20 {
-        let Some(text) = &last.text else { return };
+        let Some(text) = &last.text else { break };
         if board.clear_if(text).is_ok() {
             last.text = None;
         } else {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    last.text.is_none()
+}
+
+/// Une valeur copiée est-elle encore à effacer ?
+pub(crate) fn pending(copied: &Copied) -> bool {
+    crate::hold(copied).text.is_some()
 }
 
 /// Copie, puis efface plus tard sur un autre fil, sauf si une autre valeur a été copiée
