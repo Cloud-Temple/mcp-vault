@@ -576,9 +576,42 @@ fn copie_en_cours_a_la_fermeture_ne_laisse_rien() {
     // Demandée avant la fermeture, exécutée après.
     assert_eq!(post.code("copy", json!({"id": id, "name": "password"})), "locked");
     assert_eq!(post.code("copy_text", json!({"text": SECRET})), "locked");
-    let opened = post.desk.open_url(&at(&post, &id, "index", 2), |url| panic!("ouvre {url}"));
+    let opened = post.desk.open_url(post.desk.ticket(), &at(&post, &id, "index", 2), |url| panic!("ouvre {url}"));
     assert_eq!(opened.unwrap_err()["code"], "locked");
     assert_eq!(post.board.now(), "");
+}
+
+/// Reçue avant une veille ou un verrouillage, exécutée après : l'exécuteur a pu la faire attendre.
+#[test]
+fn demande_recue_avant_la_veille_perimee() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    let link = at(&post, &id, "index", 2);
+    let (unlock, copy) = (json!({ "master": MASTER }), json!({"id": id, "name": "password"}));
+    let asleep = || post.desk.tick_at(Instant::now(), SystemTime::now() + Duration::from_secs(600));
+    let open = || post.ok("state", json!({}))["stage"] == "unlocked";
+    post.ok("lock", json!({}));
+    let early = post.desk.ticket();
+    asleep(); // coffre déjà verrouillé : rien ne change à l'écran
+    assert_eq!(post.desk.invoke_as(early, "unlock", &unlock).unwrap_err()["code"], "locked");
+    assert!(!open(), "coffre ouvert après la veille par une demande d'avant");
+    post.desk.tick_at(Instant::now(), SystemTime::now());
+    post.desk.invoke_as(post.desk.ticket(), "unlock", &unlock).unwrap();
+    assert!(open(), "témoin : la même demande, faite maintenant, ouvre le coffre");
+    // Verrouillé puis rouvert : ni copie, ni adresse demandées dans la session d'avant.
+    let early = post.desk.ticket();
+    post.ok("lock", json!({}));
+    post.ok("unlock", unlock);
+    for (command, args) in [("copy", &copy), ("reveal", &copy), ("trash", &json!({"id": id, "trashed": true}))] {
+        assert_eq!(post.desk.invoke_as(early, command, args).unwrap_err()["code"], "locked", "{command}");
+        assert!(command == "trash" || post.desk.invoke_as(post.desk.ticket(), command, args).is_ok(), "témoin : {command}");
+    }
+    post.ok("copy_text", json!({"text": "témoin"}));
+    assert_eq!(post.desk.open_url(early, &link, |url| panic!("ouvre {url}")).unwrap_err()["code"], "locked");
+    assert_eq!(post.board.now(), "témoin");
+    // Verrouiller vaut toujours.
+    post.desk.invoke_as(early, "lock", &json!({})).unwrap();
+    assert!(!open());
 }
 
 /// Une copie qui attend son tour pendant que le coffre se verrouille, ou que le poste est oublié, ne pose rien ensuite.

@@ -35,6 +35,7 @@ const REASONS = {
   server_restored: "Le serveur a été restauré et présente une version plus ancienne",
   missing: "Cette fiche n'est plus sur le serveur",
   deleted_elsewhere: "Supprimée définitivement ailleurs, alors que ce poste en avait une version",
+  trash_cut: "Effacée du serveur avant la fin de ses 30 jours en corbeille",
   unreadable: "La version du serveur est illisible",
 };
 

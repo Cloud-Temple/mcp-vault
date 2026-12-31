@@ -220,7 +220,12 @@ pub struct Vault {
     syncing: Mutex<()>,
     pull_limit: std::time::Duration,
     pull_weight: usize,
+    trash_kept: time::Duration,
 }
+
+/// Une fiche reste trente jours en corbeille sur le serveur. Un jour de moins ici : les horloges des
+/// deux postes concernés et du serveur peuvent différer.
+const TRASH_KEPT: time::Duration = time::Duration::days(29);
 
 /// Un coffre plein (64 Mio, 60 000 versions) et ses marqueurs, avec de la marge. Vaut pour un
 /// transfert, gardé en mémoire jusqu'à la dernière page, et pour toute la copie locale.
@@ -336,6 +341,20 @@ impl Open {
         Ok(())
     }
 
+    /// Garde en proposition une version sur le point de disparaître d'ici. Seule une fiche dont le temps en
+    /// corbeille est écoulé part en silence, d'après la date que la personne a chiffrée avec elle : ni un
+    /// marqueur ni une date du serveur ne suffisent, il pourrait les donner dès la mise à la corbeille.
+    fn rescue(&self, db: &Connection, id: Uuid, mutation: Uuid, (item, trashed): (&Item, bool), cutoff: OffsetDateTime, reason: &str) -> Result<()> {
+        if !trashed {
+            return self.propose(db, id, mutation, item, reason);
+        }
+        if OffsetDateTime::parse(&item.updated_at, &Rfc3339).is_ok_and(|since| since <= cutoff) {
+            return Ok(());
+        }
+        let reason = if ["server_restored", "unreadable"].contains(&reason) { reason } else { "trash_cut" };
+        self.propose(db, id, mutation, item, reason)
+    }
+
     /// Ce que la personne voit : sa dernière modification, sinon la version du serveur.
     fn effective(&self, db: &Connection, vault: Uuid, id: Uuid) -> Result<Option<(Opened, bool)>> {
         let row = row(db, id)?;
@@ -421,7 +440,7 @@ impl Vault {
 
     pub fn load(path: &Path, remote: Box<dyn Remote>, keystore: Box<dyn KeyStore>) -> Result<Self> {
         let db = open_db(path)?;
-        let vault = Self { inner: Mutex::new(Inner { db, open: None }), remote, keystore, syncing: Mutex::new(()), pull_limit: std::time::Duration::from_secs(15 * 60), pull_weight: PULL_WEIGHT };
+        let vault = Self { inner: Mutex::new(Inner { db, open: None }), remote, keystore, syncing: Mutex::new(()), pull_limit: std::time::Duration::from_secs(15 * 60), pull_weight: PULL_WEIGHT, trash_kept: TRASH_KEPT };
         vault.account()?;
         Ok(vault)
     }
@@ -713,6 +732,12 @@ impl Vault {
     // ── Synchronisation ──────────────────────────────────────────────────────
 
     #[doc(hidden)]
+    pub fn with_trash_kept(mut self, kept: time::Duration) -> Self {
+        self.trash_kept = kept;
+        self
+    }
+
+    #[doc(hidden)]
     pub fn with_pull_limits(mut self, limit: std::time::Duration, weight: usize) -> Self {
         (self.pull_limit, self.pull_weight) = (limit, weight);
         self
@@ -835,6 +860,7 @@ impl Vault {
         let open = open.as_mut().ok_or(Error::Locked)?;
         let known_epoch = get::<(Option<Uuid>, u64)>(db, "cursor")?.and_then(|(epoch, _)| epoch);
         let restored = known_epoch.is_some() && known_epoch != cursor.0;
+        let cutoff = OffsetDateTime::now_utc() - self.trash_kept;
 
         // Clés : vérifiées avant d'écrire quoi que ce soit.
         let mut keys = Keys::read(page)?.ok_or_else(|| Error::Alert("le serveur ne connaît plus ce coffre".into()))?;
@@ -890,7 +916,7 @@ impl Vault {
                 if !restored && next.epoch == known.epoch && next.revision < known.revision {
                     return Err(Error::Alert("le serveur présente une ancienne version d'une fiche".into()));
                 }
-                Self::keep_lost(&tx, open, &new_key, &account, known, Some(next), restored)?;
+                Self::keep_lost(&tx, open, &account, known, Self::named(Some(next), &new_key, account.vault_id, restored), cutoff)?;
             }
             if next.state == "purged" {
                 tx.execute("DELETE FROM items WHERE item_id=?1", [id.to_string()])?;
@@ -904,7 +930,7 @@ impl Vault {
         if full {
             // Liste complète : ce que ce poste a et que le serveur n'a plus.
             for known in rows(&tx)?.iter().filter(|r| !found.contains_key(&r.item_id)) {
-                Self::keep_lost(&tx, open, &new_key, &account, known, None, restored)?;
+                Self::keep_lost(&tx, open, &account, known, Self::named(None, &new_key, account.vault_id, restored), cutoff)?;
                 tx.execute("DELETE FROM items WHERE item_id=?1", [known.item_id.to_string()])?;
                 touched.insert(known.item_id);
             }
@@ -928,15 +954,15 @@ impl Vault {
                 // brouillon en est peut-être le seul exemplaire.
                 let (named, reason) = Self::named(present.as_ref(), &new_key, account.vault_id, restored);
                 if !named.contains(&waiting.mutation_id)
-                    && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed)
+                    && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft)
                 {
-                    open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, reason)?;
+                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, reason)?;
                 }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             } else if waiting.base.is_some() && row(&tx, waiting.item_id)?.is_none() {
                 // Modification d'une fiche qui n'existe plus : elle ne revient que sur demande.
-                if let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed) {
-                    open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, "deleted_elsewhere")?;
+                if let Some(item) = open.open_draft(waiting.item_id, &waiting.draft) {
+                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, "deleted_elsewhere")?;
                 }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             }
@@ -987,12 +1013,12 @@ impl Vault {
         (named, reason)
     }
 
-    /// Avant de remplacer `known` : garde en proposition chaque version que `next` ferait perdre.
-    fn keep_lost(tx: &Transaction, open: &Open, new_key: &VaultKey, account: &Account, known: &Row, next: Option<&Row>, restored: bool) -> Result<()> {
-        let (named, reason) = Self::named(next, new_key, account.vault_id, restored);
-        for version in known.versions().filter(|v| v.state == "live" && !named.contains(&v.mutation_id)) {
+    /// Avant de remplacer `known` : garde en proposition chaque version que la suivante ne nomme pas.
+    fn keep_lost(tx: &Transaction, open: &Open, account: &Account, known: &Row, (named, reason): (BTreeSet<Uuid>, &str), cutoff: OffsetDateTime) -> Result<()> {
+        for version in known.versions().filter(|v| !named.contains(&v.mutation_id)) {
             if let Some(item) = version.open(&open.key, account.vault_id, known.item_id) {
-                open.propose(tx, known.item_id, version.mutation_id, &item, reason)?;
+                // État authentifié : il entre dans le contexte du chiffrement.
+                open.rescue(tx, known.item_id, version.mutation_id, (&item, version.state != "live"), cutoff, reason)?;
             }
         }
         Ok(())
@@ -1033,8 +1059,9 @@ impl Vault {
                         "purged" => {
                             let open = inner.opened()?;
                             for waiting in outbox(&inner.db, Some(item_id))? {
-                                if let Some(item) = open.open_draft(item_id, &waiting.draft).filter(|_| !waiting.trashed) {
-                                    open.propose(&inner.db, item_id, waiting.mutation_id, &item, "deleted_elsewhere")?;
+                                if let Some(item) = open.open_draft(item_id, &waiting.draft) {
+                                    let cutoff = OffsetDateTime::now_utc() - self.trash_kept;
+                                    open.rescue(&inner.db, item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, "deleted_elsewhere")?;
                                 }
                                 inner.db.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
                             }

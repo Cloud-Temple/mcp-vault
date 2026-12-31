@@ -239,6 +239,10 @@ branches tranchées comprises. Un poste n'abandonne une version qu'il connaît q
 Un serveur compromis peut toujours **cacher** une nouveauté à un poste ; il ne peut pas lui faire oublier ce
 qu'il a déjà.
 
+La corbeille suit la même règle. Un poste n'oublie une fiche purgée que si ses 30 jours sont écoulés d'après la
+date chiffrée avec elle, à un jour près pour l'écart des horloges. Purgée plus tôt, elle est proposée dans
+« À vérifier ».
+
 ### Suppression : trois supports, trois délais
 
 | Support | Délai |

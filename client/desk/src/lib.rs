@@ -59,6 +59,10 @@ impl Settings {
     }
 }
 
+/// Session dans laquelle une demande a été reçue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ticket(u64);
+
 pub struct Desk {
     folder: PathBuf,
     keychain: Arc<dyn Keychain>,
@@ -274,21 +278,35 @@ impl Desk {
         };
     }
 
-    /// Point d'entrée unique de l'interface.
+    /// À prendre dès la réception d'une demande, avant de la confier à un autre fil : exécutée après une
+    /// veille ou un verrouillage, elle serait sinon prise pour une demande faite depuis.
+    pub fn ticket(&self) -> Ticket {
+        Ticket(self.session.load(Ordering::SeqCst))
+    }
+
+    /// Reçue et exécutée aussitôt.
     pub fn invoke(&self, command: &str, args: &Value) -> std::result::Result<Value, Value> {
+        self.invoke_as(self.ticket(), command, args)
+    }
+
+    /// Point d'entrée unique de l'interface.
+    pub fn invoke_as(&self, ticket: Ticket, command: &str, args: &Value) -> std::result::Result<Value, Value> {
+        // Lire l'état et verrouiller valent toujours.
+        if ticket != self.ticket() && !matches!(command, "state" | "lock") {
+            return Err(failure(&Error::Locked));
+        }
         // Lectures que l'interface fait d'elle-même : elles ne prouvent pas une présence.
         if !matches!(command, "state" | "list" | "open" | "totp" | "branches" | "service_vaults") {
             hold(&self.clock).active = Instant::now();
         }
-        self.run(command, args).map_err(|e| failure(&e))
+        self.run(ticket.0, command, args).map_err(|e| failure(&e))
     }
 
     fn still(&self, session: u64) -> bool {
         self.session.load(Ordering::SeqCst) == session && !self.closing.load(Ordering::SeqCst)
     }
 
-    fn run(&self, command: &str, args: &Value) -> Result<Value> {
-        let session = self.session.load(Ordering::SeqCst);
+    fn run(&self, session: u64, command: &str, args: &Value) -> Result<Value> {
         let id = || arg::<Uuid>(args, "id");
         Ok(match command {
             "state" => return self.state(),
@@ -601,10 +619,9 @@ impl Desk {
     }
 
     /// Ouvre cette adresse par `launch`, sauf si le coffre s'est verrouillé entre-temps.
-    pub fn open_url(&self, args: &Value, launch: impl FnOnce(&str) -> std::io::Result<()>) -> std::result::Result<Value, Value> {
-        let session = self.session.load(Ordering::SeqCst);
+    pub fn open_url(&self, ticket: Ticket, args: &Value, launch: impl FnOnce(&str) -> std::io::Result<()>) -> std::result::Result<Value, Value> {
         let url = self.url_of(args)?;
-        if !self.still(session) {
+        if !self.still(ticket.0) {
             return Err(failure(&Error::Locked));
         }
         launch(&url).map(|()| Value::Null).map_err(|e| failure(&Error::invalid(e.to_string())))

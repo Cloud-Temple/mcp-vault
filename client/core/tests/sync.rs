@@ -611,6 +611,85 @@ fn modification_contre_suppression() {
     assert_eq!(a.status().unwrap().conflicts, 1);
 }
 
+/// Le serveur annonce la purge dès la mise à la corbeille, ou cesse de présenter la fiche : trente jours
+/// étaient promis. La date qui compte est celle que la personne a chiffrée, pas celle du serveur.
+#[test]
+fn corbeille_ecourtee_par_le_serveur() {
+    let reasons = |post: &Post| post.proposals().unwrap().iter().map(|p| (password(p.item.as_ref().unwrap()), p.reason.clone())).collect::<Vec<_>>();
+    let purge = || {
+        sql("UPDATE vault_personal.items SET trashed_at=trashed_at-interval '31 days' WHERE state='trash'");
+        assert_eq!(banc("maintain", json!({}))["purged"], 1);
+    };
+    // Version relue du serveur.
+    let a = first(&world());
+    let id = a.add(login("Banque", "unique")).unwrap();
+    a.clean();
+    a.set_trashed(id, true).unwrap();
+    a.clean();
+    purge();
+    a.clean();
+    assert_eq!(reasons(&a), [("unique".to_owned(), "trash_cut".to_owned())]);
+    // Remise à la demande, comme une fiche neuve.
+    a.accept_proposal(a.proposals().unwrap()[0].id).unwrap();
+    a.clean();
+    assert_eq!(a.passwords(), ["unique"]);
+
+    // Brouillon en corbeille, seul à porter la dernière modification : purge apprise à l'envoi, ou avant.
+    for told in ["envoi", "lecture"] {
+        let a = first(&world());
+        let id = a.add(login("Banque", "un")).unwrap();
+        a.clean();
+        let b = other(&a);
+        a.set_trashed(id, true).unwrap();
+        a.clean();
+        b.edit(id, "deux");
+        b.set_trashed(id, true).unwrap();
+        if told == "envoi" {
+            // La lecture qui précède l'envoi ne dit rien encore ; la purge tombe entre les deux.
+            b.line.on(move |method, path, answer| {
+                if method == "GET" && path.contains("sync") {
+                    sql("UPDATE vault_personal.items SET trashed_at=trashed_at-interval '31 days' WHERE state='trash'");
+                    banc("maintain", json!({}));
+                }
+                answer
+            });
+        } else {
+            purge();
+        }
+        b.sync().unwrap();
+        b.line.off();
+        b.clean();
+        assert!(reasons(&b).contains(&("deux".to_owned(), "trash_cut".to_owned())), "{told} : {:?}", reasons(&b));
+    }
+
+    // Accusé de réception, puis plus rien.
+    let a = first(&world());
+    let id = a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    a.edit(id, "deux");
+    a.set_trashed(id, true).unwrap();
+    a.line.on(|_, path, answer| answer.map(|mut answer| {
+        if path.contains("sync") {
+            answer.body["items"].as_array_mut().unwrap().clear();
+        }
+        answer
+    }));
+    a.sync().unwrap();
+    assert!(reasons(&a).contains(&("deux".to_owned(), "trash_cut".to_owned())), "{:?}", reasons(&a));
+
+    // Temps écoulé : la fiche part sans rien demander.
+    let mut a = first(&world());
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_trash_kept(time::Duration::ZERO);
+    a.unlock(MASTER).unwrap();
+    let id = a.add(login("Banque", "vieux")).unwrap();
+    a.clean();
+    a.set_trashed(id, true).unwrap();
+    a.clean();
+    purge();
+    a.clean();
+    assert_eq!((a.list("").unwrap().len(), a.proposals().unwrap().len()), (0, 0));
+}
+
 #[test]
 fn modification_recue_apres_la_purge() {
     let a = first(&world());
