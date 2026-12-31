@@ -309,13 +309,13 @@ export async function boot() {
   applyTheme();
   S.editing = S.dirty = false;
   $("#layer").replaceChildren();
-  if (S.app.stage === "welcome") return welcome();
-  if (S.app.stage === "locked") {
+  if (S.app.stage !== "unlocked") {
+    // Verrouillé, ou poste oublié : rien de ce qui a été demandé avant ne doit plus s'afficher.
     forgetAnswers();
-    turn += 1; // une page en préparation ne recouvrira pas l'écran verrouillé
+    turn += 1; // une page en préparation ne recouvrira pas cet écran
     Object.assign(S, { view: "all", tag: null, query: "", items: [], catalog: [], selected: null, editing: false });
     S.app.service = null;
-    return unlock();
+    return S.app.stage === "locked" ? unlock() : welcome();
   }
   invoke("service_vaults").then((v) => (S.app.service = v)).catch(() => {});
   await go("all");

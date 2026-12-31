@@ -17,8 +17,7 @@ async fn desk(shared: tauri::State<'_, Shared>, command: String, args: Value) ->
     // Dérivation de clé et réseau : jamais sur le fil de la fenêtre.
     let work = tauri::async_runtime::spawn_blocking(move || {
         if command == "open_url" {
-            let url = desk.url_of(&args)?;
-            return open::that_detached(url).map(|()| Value::Null).map_err(|e| json!({"code": "invalid", "message": e.to_string()}));
+            return desk.open_url(&args, |url| open::that_detached(url));
         }
         desk.invoke(&command, &args)
     });

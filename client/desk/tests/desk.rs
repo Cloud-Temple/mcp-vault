@@ -377,10 +377,28 @@ fn connexion_de_service_tardive_sans_effet() {
         post.ok("unlock", json!({ "master": MASTER }));
     });
     assert_eq!((reopened.unwrap_err().as_str(), kept()), ("locked", None));
+    // Fichier lu, puis poste oublié : rien n'en reste en mémoire pour le compte suivant.
+    let csv = "name,url,username,password,note\nAutre,https://a.test,b,c,\n";
+    post.ok("import_read", json!({ "data": encode(csv.as_bytes()) }));
     // « Oublier ce poste » attend qu'aucune commande ne puisse plus réécrire le trousseau.
     let _ = during(&|| assert_eq!(post.code("forget", json!({ "confirm": "oublier ce poste" })), "invalid"));
     post.ok("forget", json!({ "confirm": "oublier ce poste" }));
     assert!(post.keychain.0.lock().unwrap().is_empty());
+    post.ok("enroll", json!({"link": invitation(), "server": "", "device_name": "p"}));
+    post.ok("enroll_create", json!({ "master": MASTER }));
+    assert_eq!(post.ok("import_run", json!({}))["added"], 0);
+}
+
+#[test]
+fn connexion_de_service_pendant_la_fermeture_sans_effet() {
+    let (wait, _, post) = relayed();
+    let slow = post.clone();
+    let connecting = std::thread::spawn(move || slow.desk.invoke("service_connect", &json!({ "token": "LENT" })));
+    wait.wait();
+    post.desk.leave();
+    wait.wait();
+    assert_eq!(connecting.join().unwrap().unwrap_err()["code"], "locked");
+    assert!(post.keychain.get("coffres-de-service").unwrap().is_none());
 }
 
 #[test]
@@ -451,15 +469,17 @@ fn copie_en_cours_a_la_fermeture_ne_laisse_rien() {
     });
     assert_eq!(post.board.now(), "");
     // Demandée avant la fermeture, exécutée après.
-    assert_eq!(post.code("copy", json!({"id": id, "name": "password"})), "invalid");
-    assert_eq!(post.code("copy_text", json!({"text": SECRET})), "invalid");
+    assert_eq!(post.code("copy", json!({"id": id, "name": "password"})), "locked");
+    assert_eq!(post.code("copy_text", json!({"text": SECRET})), "locked");
+    let opened = post.desk.open_url(&json!({"id": id, "index": 2}), |url| panic!("ouvre {url}"));
+    assert_eq!(opened.unwrap_err()["code"], "locked");
     assert_eq!(post.board.now(), "");
 }
 
-/// Une copie qui attend son tour pendant que le coffre se verrouille ne pose rien ensuite.
+/// Une copie qui attend son tour pendant que le coffre se verrouille, ou que le poste est oublié, ne pose rien ensuite.
 #[test]
 fn copie_en_attente_au_verrouillage_refusee() {
-    for reopened in [false, true] {
+    for after in ["", "unlock", "forget"] {
         let post = enrolled();
         let id = add(&post, "Banque");
         post.board.slow.store(true, Ordering::SeqCst);
@@ -471,8 +491,12 @@ fn copie_en_attente_au_verrouillage_refusee() {
             // Le secret est lu coffre ouvert, puis attend que la première copie finisse.
             let second = threads.spawn(|| post.code("copy", json!({"id": id, "name": "password"})));
             std::thread::sleep(Duration::from_millis(150));
-            post.ok("lock", json!({}));
-            if reopened {
+            if after == "forget" {
+                post.ok("forget", json!({ "confirm": "oublier ce poste" }));
+            } else {
+                post.ok("lock", json!({}));
+            }
+            if after == "unlock" {
                 post.ok("unlock", json!({ "master": MASTER }));
             }
             assert_eq!(second.join().unwrap(), "locked");

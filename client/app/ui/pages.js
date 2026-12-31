@@ -120,7 +120,7 @@ export async function settings() {
 
   return page("Réglages", null,
     h("div.card", h("h2", "Ce poste"),
-      row("Verrouiller après", "Sans activité. Le coffre se ferme aussi à la mise en veille.", choice("lock_minutes", [[1, "1 minute"], [5, "5 minutes"], [10, "10 minutes"], [30, "30 minutes"], [60, "1 heure"]])),
+      row("Verrouiller après", "Sans activité. Le coffre se ferme aussi au retour d'une veille de plus de 45 secondes.", choice("lock_minutes", [[1, "1 minute"], [5, "5 minutes"], [10, "10 minutes"], [30, "30 minutes"], [60, "1 heure"]])),
       row("Effacer une valeur copiée après", null, choice("clipboard_seconds", [[15, "15 secondes"], [30, "30 secondes"], [60, "1 minute"], [120, "2 minutes"]])),
       row("Apparence", null, choice("theme", [["system", "Comme le système"], ["light", "Claire"], ["dark", "Sombre"]]))),
     h("div.card", h("h2", "Vos postes"), devices, h("div.card-foot", button("Ajouter un poste", addDevice, "", "plus"))),

@@ -8,7 +8,7 @@ mod platform;
 
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -75,6 +75,8 @@ pub struct Desk {
     /// Augmente à chaque verrouillage. Une commande retient sa session au départ et la compare
     /// avant tout effet durable : un secret lu avant le verrouillage n'agit pas après.
     session: AtomicU64,
+    /// Le programme se ferme : plus personne n'effacerait une copie ni ne verrait un effet.
+    closing: AtomicBool,
     /// Change à chaque connexion ou retrait du jeton de service : seule la dernière demande compte.
     service_turn: Mutex<u64>,
 }
@@ -152,6 +154,7 @@ impl Desk {
             problem: Mutex::new(None),
             copied: platform::Copied::default(),
             session: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
             service_turn: Mutex::new(0),
         };
         desk.load()?;
@@ -208,9 +211,11 @@ impl Desk {
         self.tick_at(Instant::now(), SystemTime::now())
     }
 
-    /// À la fermeture : le fil qui devait effacer la copie s'arrête avec le programme.
+    /// À la fermeture : le fil qui devait effacer la copie s'arrête avec le programme. Les demandes
+    /// en cours sont périmées d'abord, pour qu'aucune n'agisse après ce passage.
     pub fn leave(&self) {
-        platform::close(&*self.clipboard, &self.copied);
+        self.closing.store(true, Ordering::SeqCst);
+        platform::clear_now(&*self.clipboard, &self.copied);
     }
 
     /// Synchronise quand c'est l'heure, sur un autre fil que `tick`.
@@ -269,7 +274,7 @@ impl Desk {
     }
 
     fn still(&self, session: u64) -> bool {
-        self.session.load(Ordering::SeqCst) == session
+        self.session.load(Ordering::SeqCst) == session && !self.closing.load(Ordering::SeqCst)
     }
 
     fn run(&self, command: &str, args: &Value) -> Result<Value> {
@@ -502,6 +507,9 @@ impl Desk {
                     return Err(error);
                 }
                 vault.forget(&self.path())?;
+                self.session.fetch_add(1, Ordering::SeqCst);
+                hold(&self.imported).clear();
+                *hold(&self.problem) = None;
                 Ok(Value::Null)
             }
             Err(busy) => {
@@ -542,6 +550,16 @@ impl Desk {
             Ok(url.to_string())
         };
         check().map_err(|e| failure(&e))
+    }
+
+    /// Ouvre cette adresse par `launch`, sauf si le coffre s'est verrouillé entre-temps.
+    pub fn open_url(&self, args: &Value, launch: impl FnOnce(&str) -> std::io::Result<()>) -> std::result::Result<Value, Value> {
+        let session = self.session.load(Ordering::SeqCst);
+        let url = self.url_of(args)?;
+        if !self.still(session) {
+            return Err(failure(&Error::Locked));
+        }
+        launch(&url).map(|()| Value::Null).map_err(|e| failure(&Error::invalid(e.to_string())))
     }
 
     fn copy(&self, session: u64, text: Zeroizing<String>) -> Result<Value> {

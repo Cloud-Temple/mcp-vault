@@ -110,7 +110,7 @@ struct Pending {
     base: Option<Revision>,
     resolves: Vec<Uuid>,
     request: Option<String>,
-    done_seq: Option<u64>,
+    accepted: bool,
     done: Option<Revision>,
     error: Option<String>,
 }
@@ -233,7 +233,7 @@ CREATE TABLE IF NOT EXISTS kv(name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT
 CREATE TABLE IF NOT EXISTS items(item_id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, mutation_id TEXT NOT NULL,
   draft TEXT NOT NULL, trashed INTEGER NOT NULL, base TEXT, resolves TEXT NOT NULL DEFAULT '[]', request TEXT,
-  done_seq INTEGER, done TEXT, error TEXT) STRICT;
+  accepted INTEGER NOT NULL DEFAULT 0, done TEXT, error TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, mutation_id TEXT NOT NULL UNIQUE,
   draft TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL) STRICT;
 ";
@@ -284,7 +284,7 @@ fn row(db: &Connection, id: Uuid) -> Result<Option<Row>> {
 
 fn outbox(db: &Connection, item: Option<Uuid>) -> Result<Vec<Pending>> {
     let mut query = db.prepare_cached(
-        "SELECT id,item_id,mutation_id,draft,trashed,base,resolves,request,done_seq,done,error FROM outbox \
+        "SELECT id,item_id,mutation_id,draft,trashed,base,resolves,request,accepted,done,error FROM outbox \
          WHERE ?1 IS NULL OR item_id=?1 ORDER BY id",
     )?;
     let mut found = query.query([item.map(|i| i.to_string())])?;
@@ -299,7 +299,7 @@ fn outbox(db: &Connection, item: Option<Uuid>) -> Result<Vec<Pending>> {
             base: r.get::<_, Option<String>>(5)?.map(|t| parse(&t)).transpose()?,
             resolves: parse(&r.get::<_, String>(6)?)?,
             request: r.get(7)?,
-            done_seq: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+            accepted: r.get(8)?,
             done: r.get::<_, Option<String>>(9)?.map(|t| parse(&t)).transpose()?,
             error: r.get(10)?,
         });
@@ -358,7 +358,7 @@ impl Open {
             search: item.search_text(),
             // Un choix fait hors ligne vaut tout de suite pour la personne, même s'il part plus tard.
             conflict: row(db, id)?.is_some_and(|r| r.branches.iter().any(|b| !waiting.iter().any(|p| p.resolves.contains(&b.mutation_id)))),
-            pending: waiting.iter().any(|p| p.done_seq.is_none()),
+            pending: waiting.iter().any(|p| !p.accepted),
             error: waiting.iter().find_map(|p| p.error.clone()),
             kind: item.kind,
             title: item.title,
@@ -549,7 +549,7 @@ impl Vault {
         let waiting = outbox(&inner.db, None)?;
         Ok(Status {
             unlocked: inner.open.is_some(),
-            pending: waiting.iter().filter(|p| p.done_seq.is_none()).count(),
+            pending: waiting.iter().filter(|p| !p.accepted).count(),
             blocked: waiting.iter().filter(|p| p.error.is_some()).count(),
             conflicts: inner.open.as_ref().map_or(0, |o| o.items.values().filter(|s| s.conflict).count()),
             proposals: inner.db.query_row("SELECT count(*) FROM proposals", [], |r| r.get::<_, i64>(0))? as usize,
@@ -863,14 +863,11 @@ impl Vault {
             }
         }
         for waiting in outbox(&tx, None)? {
-            // Accepté et maintenant relu : l'état du serveur prend le relais. Après une
-            // restauration, l'accusé ne vaut plus si la version n'y est pas.
+            // Accepté : la lecture, toujours postérieure à l'envoi, doit le contenir. L'état du
+            // serveur prend alors le relais. Aucun numéro ne fait patienter : le serveur le choisit,
+            // et les envois s'accumuleraient ici.
             let present = row(&tx, waiting.item_id)?;
-            if let Some(seq) = waiting.done_seq {
-                if !restored && seq > cursor.1 {
-                    touched.insert(waiting.item_id);
-                    continue;
-                }
+            if waiting.accepted {
                 // Le serveur a pu accuser réception d'une version qu'il ne rend pas, ou plus : le
                 // brouillon en est peut-être le seul exemplaire.
                 let (named, reason) = Self::named(present.as_ref(), &new_key, account.vault_id, restored);
@@ -950,7 +947,7 @@ impl Vault {
         let (mut sent, mut again) = (false, false);
         let mut stopped: BTreeSet<Uuid> = BTreeSet::new();
         let queue: Vec<(i64, Uuid)> =
-            outbox(&self.lock_inner().db, None)?.iter().filter(|p| p.done_seq.is_none()).map(|p| (p.id, p.item_id)).collect();
+            outbox(&self.lock_inner().db, None)?.iter().filter(|p| !p.accepted).map(|p| (p.id, p.item_id)).collect();
         for (id, item_id) in queue {
             // La suite d'une modification refusée attend : sa base n'est pas encore connue.
             if stopped.contains(&item_id) {
@@ -1029,11 +1026,10 @@ impl Vault {
             serde_json::from_value(answer["epoch"].clone()).map_err(|_| broken())?,
             answer["revision"].as_u64().ok_or_else(broken)?,
         );
-        let seq = answer["change_seq"].as_u64().ok_or_else(broken)?;
         let applied = answer["outcome"] == "applied";
         let mut inner = self.lock_inner();
         let tx = inner.db.transaction()?;
-        tx.execute("UPDATE outbox SET done_seq=?2,done=?3,error=NULL WHERE id=?1", params![id, seq as i64, applied.then(|| text(&revision))])?;
+        tx.execute("UPDATE outbox SET accepted=1,done=?2,error=NULL WHERE id=?1", params![id, applied.then(|| text(&revision))])?;
         if applied {
             // Une modification faite pendant l'envoi continue celle-ci, elle ne la concurrence pas.
             tx.execute(

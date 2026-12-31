@@ -59,7 +59,7 @@ const answers = {
         account: { display_name: 'Dominique', org_name: 'Exemple', email: '', server: 'https://v.test' },
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
-    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; },
+    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, account_key: () => KEY, devices: () => [],
     enroll: () => ({ exists: false, escrow_checked: true, account: { org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
     enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; },
     unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
@@ -161,6 +161,20 @@ const click = async (text) => {
         release();
         await settle();
         assert(!root.querySelector('nav') && root.querySelector('form'), 'page affichée par-dessus l\'écran verrouillé');
+
+        // Clé de compte demandée, puis poste oublié : elle ne s'affiche pas sur l'écran d'accueil.
+        for (const forgotten of [false, true]) {
+            held = null;
+            stage = 'unlocked';
+            await boot();
+            await click('Réglages');
+            held = 'account_key';
+            await click('Afficher');
+            if (forgotten) { stage = 'welcome'; await boot(); }
+            release();
+            await settle();
+            assert.equal(root.textContent.includes(KEY), !forgotten, forgotten ? 'clé de compte affichée après l\'oubli du poste' : 'témoin : la clé aurait dû s\'afficher');
+        }
     } finally {
         fs.rmSync(folder, { recursive: true });
     }

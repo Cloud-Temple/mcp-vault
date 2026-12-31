@@ -821,6 +821,30 @@ fn branches_hors_contrat_refusees() {
     assert_eq!(a.branches(id).unwrap().len(), 11, "témoin : dix versions en conflit restent admises");
 }
 
+/// Le numéro d'ordre rendu avec un accusé est choisi par le serveur : il ne doit pas faire garder
+/// chaque envoi sur le poste, où ils s'accumuleraient sans borne.
+#[test]
+fn accuse_au_numero_futur_ne_fait_rien_garder() {
+    let a = first(&world());
+    a.line.on(|method, path, answer| {
+        answer.map(|mut answer| {
+            if method == "PUT" && path.contains("items") {
+                answer.body["change_seq"] = json!(1_u64 << 62);
+            }
+            answer
+        })
+    });
+    let id = a.add(login("Banque", "v0")).unwrap();
+    for n in 1..6 {
+        a.edit(id, &format!("v{n}"));
+        a.clean();
+        let db = rusqlite::Connection::open(&a.path).unwrap();
+        let waiting: i64 = db.query_row("SELECT count(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(waiting, 0, "envoi {n} gardé alors qu'il a été relu");
+    }
+    assert_eq!((a.passwords(), a.proposals().unwrap().len()), (vec!["v5".to_owned()], 0));
+}
+
 /// Rejouer d'anciennes versions fait des propositions : elles comptent dans la même limite.
 #[test]
 fn accumulation_par_anciennes_versions_rejouees_refusee() {
