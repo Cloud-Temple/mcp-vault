@@ -5,6 +5,7 @@ pub mod enroll;
 pub mod error;
 pub mod generator;
 pub mod import;
+pub mod json;
 pub mod model;
 pub mod remote;
 pub mod service;

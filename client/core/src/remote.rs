@@ -82,7 +82,7 @@ impl Remote for Http {
         let status = response.status().as_u16();
         let text = response.body_mut().with_config().limit(MAX_RESPONSE).read_to_vec().map_err(unreachable)?;
         // Un portail captif ou un relais répond du HTML : ce n'est pas une réponse du serveur.
-        let body = serde_json::from_slice(&text).map_err(|_| Error::Offline(format!("réponse illisible ({status})")))?;
+        let body = crate::json::parse(&text).ok_or_else(|| Error::Offline(format!("réponse illisible ({status})")))?;
         Ok(Answer { status, body })
     }
 }

@@ -29,8 +29,9 @@ L'application le rappelle avant la copie.
 
 ## Ce que l'application protège, et ce qu'elle ne protège pas
 
-- Sur le disque, tout est chiffré, sauf le nom de l'organisation, celui de la personne, l'adresse du serveur et
-  des compteurs. Jeton du poste et clé de compte sont dans le trousseau du système.
+- Sur le disque, les fiches sont chiffrées, y compris les modifications en attente. Restent lisibles : le nom et
+  l'adresse électronique de la personne, son organisation, le nom du poste, l'adresse du serveur, la partie
+  publique de la clé de récupération, les réglages, des identifiants, des dates et des compteurs. Jeton du poste et clé de compte sont dans le trousseau du système.
 - Un poste compromis pendant que le coffre est ouvert peut tout lire. Aucun gestionnaire de mots de passe ne
   l'empêche.
 - Un poste retiré garde sa copie chiffrée. Le mot de passe maître et le trousseau de ce poste l'ouvrent encore.

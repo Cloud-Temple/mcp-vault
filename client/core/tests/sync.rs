@@ -955,6 +955,42 @@ fn accuse_au_numero_futur_ne_fait_rien_garder() {
     assert_eq!((a.passwords(), a.proposals().unwrap().len()), (vec!["v5".to_owned()], 0));
 }
 
+/// La dernière version, authentique, présentée comme simple branche : la fiche disparaîtrait de
+/// l'écran, sans proposition puisque rien ne semble perdu.
+#[test]
+fn fiche_sans_version_courante_refusee() {
+    type Twist = fn(&mut Value);
+    let twists: [Twist; 3] = [
+        |row| {
+            let current = row["current"].take();
+            row["branches"].as_array_mut().unwrap().push(current);
+        },
+        |row| row["state"] = json!("purged"),
+        |row| row["state"] = json!("inconnu"),
+    ];
+    for twist in twists {
+        let a = first(&world());
+        let id = a.add(login("Banque", "un")).unwrap();
+        a.clean();
+        a.line.on(move |_, path, answer| {
+            answer.map(|mut answer| {
+                if path.contains("sync") {
+                    answer.body["items"].as_array_mut().unwrap().iter_mut().for_each(twist);
+                }
+                answer
+            })
+        });
+        // Relue parce qu'elle vient d'être modifiée ici.
+        a.edit(id, "deux");
+        assert_eq!(a.sync().unwrap_err().code(), "alert");
+        let a = a.restart();
+        assert_eq!(a.passwords(), ["deux"], "la fiche reste à l'écran");
+        a.line.off();
+        a.clean();
+        assert_eq!((a.passwords(), a.proposals().unwrap().len()), (vec!["deux".to_owned()], 0));
+    }
+}
+
 /// Rejouer d'anciennes versions fait des propositions : elles comptent dans la même limite.
 #[test]
 fn accumulation_par_anciennes_versions_rejouees_refusee() {

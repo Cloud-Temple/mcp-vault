@@ -19,7 +19,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{AccountKey, Bundle, Identity, ItemContext, KdfParameters, SealedItem, Secret, VaultKey, decode, encode, unlock_key};
-use crate::enroll::{API, Account, Invitation, Keys, call, refusal};
+use crate::enroll::{API, Account, Invitation, Keys, brief, call, refusal};
 use crate::error::{Error, Result};
 use crate::generator::strength;
 use crate::model::{Item, fold};
@@ -92,10 +92,17 @@ impl Row {
     }
 
     /// Le contrat du serveur : dix versions en conflit au plus, toutes différentes. Au-delà, une
-    /// seule fiche occuperait le poste, coffre ouvert, le temps de tout déchiffrer.
+    /// seule fiche occuperait le poste, coffre ouvert, le temps de tout déchiffrer. Et une version
+    /// courante, sauf pour une fiche purgée, qui n'en a aucune : sinon la fiche disparaîtrait de
+    /// l'écran alors que ses versions, présentes en branches, passeraient pour conservées.
     fn within_contract(&self) -> bool {
         let ids: BTreeSet<Uuid> = self.versions().map(|v| v.mutation_id).collect();
-        self.branches.len() <= MAX_BRANCHES && ids.len() == self.versions().count()
+        let sound = match self.state.as_str() {
+            "live" | "trash" => self.current.is_some(),
+            "purged" => ids.is_empty(),
+            _ => false,
+        };
+        sound && self.branches.len() <= MAX_BRANCHES && ids.len() == self.versions().count()
     }
 }
 
@@ -763,7 +770,7 @@ impl Vault {
             // Nos clés, acceptées sans que la réponse arrive puis modifiées depuis un autre poste :
             // la lecture qui suit les vérifie et les reprend. Sinon, un autre poste a créé le coffre.
             inner.opened()?.identity.check(&kept.bundle, &inner.account()?.owner()).map_err(|_| {
-                Error::invalid("Ce coffre a été créé sur un autre poste : ajouter celui-ci depuis l'autre, après l'avoir oublié ici s'il y est enregistré")
+                Error::invalid("Ce coffre a été créé sur un autre poste : l'oublier ici, puis l'ajouter depuis cet autre poste")
             })?;
         } else if kept.bundle != keys.bundle || kept.key_record != keys.key_record {
             return Err(lost());
@@ -1219,9 +1226,9 @@ impl Vault {
         // Avant : un poste ajouté à un coffre encore inconnu du serveur en créerait un autre.
         self.publish()?;
         let answer = call(&*self.remote, "POST", "devices/invitation", Some(&self.secrets()?.token), Some("{}"))?;
-        let code = answer["code"].as_str().ok_or_else(|| Error::Offline("réponse illisible".into()))?.to_owned();
+        let code = answer["code"].as_str().filter(|c| c.len() <= 300).ok_or_else(|| Error::Offline("réponse illisible".into()))?.to_owned();
         let link = Invitation { server: account.server.clone(), code, escrow: Some(account.escrow_fingerprint()?) }.link();
-        Ok((link, answer["expires_at"].as_str().unwrap_or_default().into()))
+        Ok((link, brief(&answer["expires_at"])))
     }
 
     /// Rend vrai si le retrait est aussi recopié hors de la base du serveur.

@@ -332,8 +332,11 @@ fn jeton_de_service_jamais_presente_a_un_autre_serveur() {
 }
 
 /// Relais vers le vrai serveur. Il répond lui-même aux lectures de coffres de service, après `wait`.
-/// `lose` : le dépôt des clés atteint le serveur, mais sa réponse se perd, tant que c'est vrai.
-fn relay(wait: Arc<std::sync::Barrier>, lose: Arc<AtomicBool>) -> String {
+/// Le dépôt des clés atteint le serveur ; le poste reçoit `instead` à la place de la réponse, ou rien
+/// si ce texte est vide.
+type Instead = Arc<Mutex<Option<&'static str>>>;
+
+fn relay(wait: Arc<std::sync::Barrier>, instead: Instead) -> String {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -341,7 +344,7 @@ fn relay(wait: Arc<std::sync::Barrier>, lose: Arc<AtomicBool>) -> String {
     let behind = server().trim_start_matches("http://").to_owned();
     std::thread::spawn(move || {
         for mut client in listener.incoming().map(|c| c.unwrap()) {
-            let (behind, wait, lose) = (behind.clone(), wait.clone(), lose.clone());
+            let (behind, wait, instead) = (behind.clone(), wait.clone(), instead.clone());
             std::thread::spawn(move || {
                 let mut head = vec![0; 65_536];
                 let size = client.read(&mut head).unwrap_or(0);
@@ -366,8 +369,12 @@ fn relay(wait: Arc<std::sync::Barrier>, lose: Arc<AtomicBool>) -> String {
                 upstream.write_all(&head[..size]).unwrap();
                 let (mut from, mut to) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
                 std::thread::spawn(move || std::io::copy(&mut from, &mut to));
-                if head.starts_with(b"PUT /personal/api/v1/keys") && lose.load(Ordering::SeqCst) {
+                let instead = *instead.lock().unwrap();
+                if let Some(body) = instead.filter(|_| head.starts_with(b"PUT /personal/api/v1/keys")) {
                     let _ = upstream.read(&mut head); // traité par le serveur
+                    if !body.is_empty() {
+                        let _ = write!(client, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                    }
                     let _ = client.shutdown(std::net::Shutdown::Both);
                     return;
                 }
@@ -391,31 +398,37 @@ fn relayed() -> (Arc<std::sync::Barrier>, String, Arc<Post>) {
     (wait, address, post)
 }
 
-/// Le serveur a créé le coffre, sa réponse se perd et l'application se ferme : les seules clés qui
-/// l'ouvrent doivent déjà être sur le poste.
+/// Le serveur a créé le coffre, sa réponse se perd ou ne veut rien dire, et l'application se ferme :
+/// les seules clés qui l'ouvrent doivent déjà être sur le poste, et y rester.
 #[test]
-fn creation_dont_la_reponse_se_perd_puis_application_fermee() {
-    let lose = Arc::new(AtomicBool::new(true));
+fn creation_mal_confirmee_puis_application_fermee() {
+    for (answer, code) in [("", "offline"), ("{}", "alert"), (r#"{"key_generation":0,"bundle_version":0}"#, "alert")] {
+        creation_mal_confirmee(answer, code);
+    }
+}
+
+fn creation_mal_confirmee(answer: &'static str, code: &str) {
+    let instead: Instead = Arc::new(Mutex::new(Some(answer)));
     let mut found = Invitation::parse(&invitation()).unwrap();
-    found.server = relay(Arc::new(std::sync::Barrier::new(2)), lose.clone());
+    found.server = relay(Arc::new(std::sync::Barrier::new(2)), instead.clone());
     let mut post = Post::new();
     post.ok("enroll", json!({"link": found.link(), "server": "", "device_name": "p"}));
     let key = post.ok("enroll_create", json!({ "master": MASTER }))["account_key"].clone();
     assert_eq!(banc("sql", json!({"query": "SELECT count(*) FROM vault_personal.principals WHERE key_generation=1"}))["rows"], json!([["1"]]), "témoin : le serveur a bien gardé les clés");
-    assert_eq!(post.ok("state", json!({}))["problem"]["code"], "offline", "la personne sait que le serveur n'a pas répondu");
+    assert_eq!(post.ok("state", json!({}))["problem"]["code"], code, "la personne sait que le dépôt n'est pas confirmé");
     post.restart();
     assert_eq!(post.stage(), "locked");
     post.ok("unlock", json!({ "master": MASTER }));
     assert_eq!(post.ok("account_key", json!({})), key);
     add(&post, "Banque");
-    lose.store(false, Ordering::SeqCst);
+    *instead.lock().unwrap() = None;
     let state = post.ok("sync", json!({}));
     assert_eq!((&state["problem"], &state["status"]["pending"]), (&Value::Null, &json!(0)));
 }
 
-/// Refus certain : rien ne reste du coffre refusé, et le poste peut être ajouté normalement.
+/// Coffre créé au même moment ailleurs : la personne en est avertie, et peut relier ce poste.
 #[test]
-fn creation_refusee_ne_laisse_rien_sur_le_poste() {
+fn creation_devancee_par_un_autre_poste() {
     let link = invitation();
     let person = banc("sql", json!({"query": "SELECT principal_id FROM vault_personal.principals"}))["rows"][0][0].clone();
     let code = banc("invite", json!({ "principal_id": person }))["code"].as_str().unwrap().to_owned();
@@ -426,8 +439,10 @@ fn creation_refusee_ne_laisse_rien_sur_le_poste() {
         post
     });
     first.ok("enroll_create", json!({ "master": MASTER }));
-    assert_eq!(late.code("enroll_create", json!({ "master": MASTER })), "invalid");
-    assert_eq!(late.stage(), "welcome");
+    late.ok("enroll_create", json!({ "master": MASTER }));
+    let problem = late.ok("state", json!({}))["problem"]["message"].as_str().unwrap().to_owned();
+    assert!(problem.contains("créé sur un autre poste"), "{problem}");
+    late.ok("forget", json!({ "confirm": "oublier ce poste" }));
     assert!(late.keychain.0.lock().unwrap().is_empty());
     let link = first.ok("device_invite", json!({}))["link"].clone();
     assert_eq!(late.ok("enroll", json!({"link": link, "server": "", "device_name": "p"}))["exists"], true);

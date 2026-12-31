@@ -45,7 +45,7 @@ fn read_json(path: &str) -> Result<Value> {
     if text.len() as u64 > MAX_EXPORT {
         return Err(format!("{path} : plus grand que l'export d'un coffre plein"));
     }
-    serde_json::from_slice(&text).map_err(|_| format!("{path} : JSON illisible"))
+    mcp_vault_core::json::parse(&text).ok_or_else(|| format!("{path} : JSON illisible ou démesuré"))
 }
 
 fn number(args: &[String], name: &str, default: u8) -> Result<u8> {

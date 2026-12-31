@@ -486,15 +486,9 @@ impl Desk {
         let vault = self.install(enrollment.token(), done)?;
         let opened = vault.unlock_if(master, || self.still(session));
         if opened.is_ok() {
-            match vault.publish() {
-                Ok(()) => {}
-                // Peut-être accepté : le coffre est gardé ici, et déposé à la prochaine synchronisation.
-                Err(error @ Error::Offline(_)) => *hold(&self.problem) = Some(failure(&error)),
-                Err(error) => {
-                    vault.forget(&self.path())?;
-                    return Err(error);
-                }
-            }
+            // Quelle que soit la réponse, le serveur a pu garder ces clés : le coffre reste ici, et le
+            // dépôt reprend à la prochaine synchronisation. Seule la personne peut oublier ce poste.
+            *hold(&self.problem) = vault.publish().err().map(|e| failure(&e));
         }
         *slot = None;
         self.keep(session, vault, opened)?;

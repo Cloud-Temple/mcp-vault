@@ -79,7 +79,12 @@ fn finish(out: &mut Imported, mut item: Item) -> Result<()> {
 
 fn table(text: &str) -> Result<Imported> {
     let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(text.as_bytes());
-    let headers: Vec<String> = reader.headers().map_err(|_| Error::invalid("CSV illisible"))?.iter().map(|h| fold(h.trim())).collect();
+    let headers = reader.headers().map_err(|_| Error::invalid("CSV illisible"))?;
+    let wide = || Error::invalid(format!("CSV refusé : plus de {MAX_PARTS} colonnes"));
+    if headers.len() > MAX_PARTS {
+        return Err(wide());
+    }
+    let headers: Vec<String> = headers.iter().map(|h| fold(h.trim())).collect();
     let column = |names: &[&str]| headers.iter().position(|h| names.contains(&h.as_str()));
     let title = column(&["title", "name", "titre", "nom"]);
     let url = column(&["url", "urls", "login_uri", "website", "site", "web site"]);
@@ -88,6 +93,7 @@ fn table(text: &str) -> Result<Imported> {
     let notes = column(&["notes", "note", "extra", "notesplain"]);
     let totp = column(&["totp", "login_totp", "otpauth", "one-time password", "otp"]);
     let tags = column(&["tags", "folder", "grouping", "etiquettes"]);
+    let favorite = column(&["favorite", "fav"]);
     if password.is_none() && notes.is_none() {
         return Err(Error::invalid("CSV non reconnu : aucune colonne de mot de passe ou de note"));
     }
@@ -98,6 +104,9 @@ fn table(text: &str) -> Result<Imported> {
             finish(&mut out, Item { title: format!("ligne {}", line + 2), ..Default::default() })?;
             continue;
         };
+        if record.len() > MAX_PARTS {
+            return Err(wide());
+        }
         let cell = |index: Option<usize>| index.and_then(|i| record.get(i)).unwrap_or_default();
         let mut item = Item { title: cell(title).trim().into(), ..Default::default() };
         add(&mut item, "username", "text", "", cell(username));
@@ -116,7 +125,7 @@ fn table(text: &str) -> Result<Imported> {
         }
         item.notes = Zeroizing::new(cell(notes).to_owned());
         item.tags = cell(tags).split([',', ';']).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).take(MAX_PARTS + 1).collect();
-        item.favorite = column(&["favorite", "fav"]).is_some_and(|i| matches!(record.get(i), Some("1" | "true")));
+        item.favorite = favorite.is_some_and(|i| matches!(record.get(i), Some("1" | "true")));
         item.kind = if item.fields.is_empty() { "note" } else { "login" }.into();
         finish(&mut out, item)?;
     }
@@ -124,7 +133,7 @@ fn table(text: &str) -> Result<Imported> {
 }
 
 fn bitwarden(text: &str) -> Result<Imported> {
-    let root: Value = serde_json::from_str(text).map_err(|_| Error::invalid("JSON illisible"))?;
+    let root: Value = crate::json::parse(text.as_bytes()).ok_or_else(|| Error::invalid("JSON illisible, ou trop de contenu pour un seul import"))?;
     if root["encrypted"] == true {
         return Err(Error::invalid("Export Bitwarden chiffré : refaire l'export au format JSON non chiffré"));
     }
@@ -196,7 +205,7 @@ fn one_password(bytes: &[u8]) -> Result<Imported> {
     if data.len() as u64 > MAX_FILE {
         return Err(Error::invalid("Archive trop volumineuse (64 Mio au plus)"));
     }
-    let root: Value = serde_json::from_str(&data).map_err(|_| bad())?;
+    let root: Value = crate::json::parse(data.as_bytes()).ok_or_else(bad)?;
     let mut out = Imported::default();
     let accounts = root["accounts"].as_array().ok_or_else(bad)?;
     for vault in accounts.iter().flat_map(|a| a["vaults"].as_array().into_iter().flatten()) {
@@ -334,8 +343,8 @@ mod tests {
         assert_eq!(read(json("Perso", 20_000).as_bytes()).unwrap().items.len(), 20_000);
         assert_eq!(read(csv("pin", 10_000).as_bytes()).unwrap().items.len(), 10_000);
         assert!(read(json("Perso", 20_001).as_bytes()).is_err());
-        for wide in [format!("name,url,password\na,\"{}\",p\n", "x,".repeat(2000)), format!("name,password,tags\na,p,\"{}\"\n", "x,".repeat(2000)), format!("name,password\na,p{}\n", ",x".repeat(2000))] {
-            assert!(read(wide.as_bytes()).expect_err("fiche démesurée acceptée").to_string().contains("champs ou étiquettes"));
+        for wide in [format!("name,url,password\na,\"{}\",p\n", "x,".repeat(2000)), format!("name,password,tags\na,p,\"{}\"\n", "x,".repeat(2000)), format!("name,password\na,p{}\n", ",x".repeat(2000)), format!("name,password{}\na,p\n", ",x".repeat(2000))] {
+            assert!(read(wide.as_bytes()).expect_err("fiche démesurée acceptée").to_string().contains(" plus de 1000 "));
         }
     }
 
