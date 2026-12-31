@@ -32,7 +32,7 @@ class Node {
     focus() {}
     click() { picked = this; }
     select() {}
-    closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector) ?? null; }
+    closest(selector) { return selector.split(',').some((s) => this.matches(s)) ? this : this.parent?.closest(selector) ?? null; }
     get isConnected() { return this === root || !!this.parent?.isConnected; }
     insertBefore(node, next) { node.parent = this; this.children.splice(this.children.indexOf(next), 0, node); }
     get firstChild() { return this.children[0]; }
@@ -397,6 +397,24 @@ const click = async (text) => {
                 assert.deepEqual(S.items.map((i) => i.id), ['relue']);
                 Object.assign(answers, { list: usual, open: shown });
                 await select(null);
+            }
+
+            // Double clic : le deuxième clic n'agit pas sur ce que le premier vient de faire apparaître.
+            {
+                const passes = (node, detail) => ['mousedown', 'click'].every((name) => {
+                    let through = true;
+                    heard[name]({ target: node, detail, preventDefault() {}, stopImmediatePropagation() { through = false; } });
+                    return through;
+                });
+                await go('all');
+                const opener = $('.list').querySelectorAll('button')[0];
+                assert(passes(opener, 1) && passes(opener, 2), 'deux clics rapides sur le même bouton comptent');
+                await opener.listeners.click({});
+                const entry = $('#layer').querySelector('.menu').querySelectorAll('button').at(-1);
+                assert(!passes(entry, 2), 'fiche créée par le deuxième clic d\'un double clic');
+                assert(!passes($('.veil'), 2), 'fenêtre refermée par le deuxième clic');
+                assert(passes(entry, 1), 'un clic voulu compte');
+                await click('Annuler');
             }
 
             // Mot de passe maître perdu, ou oubli interrompu : l'écran d'ouverture permet d'oublier le poste.

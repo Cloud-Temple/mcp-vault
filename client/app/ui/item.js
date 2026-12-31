@@ -93,7 +93,7 @@ export async function renderItem(host, id) {
       h("p", "Son contenu a été modifié ou endommagé hors de vos postes. Si ce poste en avait une version saine, elle vous est proposée dans « À vérifier »."))));
     return host.replaceChildren(page);
   }
-  page.append(h("div.tools",
+  page.append(h("div.tools", { "data-tauri-drag-region": "deep" },
     item.trashed
       ? button("Remettre", async () => { await attempt(() => invoke("trash", { id, trashed: false }), "Fiche remise"); await refresh(); }, "", "back")
       : [iconButton("star", "Favori", async () => { await attempt(() => invoke("favorite", { id, favorite: !item.favorite })); await refresh(); }, { "aria-pressed": String(item.favorite) }),
@@ -253,7 +253,7 @@ function form(item, save) {
     if (e.key === "Escape") cancel();
     if (e.key === "s" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submit(); }
   } },
-    h("div.tools", button("Annuler", cancel), h("button.btn.main", { type: "submit" }, "Enregistrer")),
+    h("div.tools", { "data-tauri-drag-region": "deep" }, button("Annuler", cancel), h("button.btn.main", { type: "submit" }, "Enregistrer")),
     h("div.head", tile({ ...item, title: item.title || KINDS[item.kind]?.one || "?" }, true), h("div", { class: "grow" }, title)),
     lines,
     h("div.card", h("h2", item.kind === "note" ? "Contenu" : "Notes"), h("div.body", notes)),

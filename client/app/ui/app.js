@@ -20,7 +20,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme
 function gate(...content) {
   const point = (name, title, text) => h("li", h("span", icon(name)), h("span", h("b", title), h("br"), text));
   app.replaceChildren(h("div.gate",
-    h("section.gate-side", h("h1", "Vos mots de passe, chiffrés sur votre poste."), h("p", "Un coffre personnel, le même sur tous vos postes."),
+    h("section.gate-side", { "data-tauri-drag-region": "deep" }, h("h1", "Vos mots de passe, chiffrés sur votre poste."), h("p", "Un coffre personnel, le même sur tous vos postes."),
       h("ul", point("lock", "Chiffré avant l'envoi", "Le serveur garde vos fiches sans pouvoir les lire."), point("device", "Disponible hors ligne", "Le coffre s'ouvre sans réseau et se met à jour ensuite."), point("shield", "Récupération encadrée", "En cas de départ, plusieurs porteurs réunis peuvent l'ouvrir. Vous en êtes averti.")),
       h("footer", "Cloud Temple")),
     h("main.gate-main", h("div.gate-box", content))));
@@ -164,7 +164,7 @@ function nav() {
   const tags = [...new Set(all.flatMap((i) => i.tags))].sort((a, b) => a.localeCompare(b, "fr"));
   const [dot, text] = problem ? (problem.code === "offline" ? ["off", status.pending ? `Hors ligne, ${status.pending} à envoyer` : "Hors ligne"] : ["bad", "Synchronisation arrêtée"]) : status.pending ? ["off", `${status.pending} à envoyer`] : ["", "À jour"];
   return h("nav.nav", { "aria-label": "Coffre" },
-    h("div.who", h("div.face", [...account.display_name][0]?.toUpperCase()), h("div", h("b", account.display_name), h("small", account.org_name))),
+    h("div.who", { "data-tauri-drag-region": "deep" }, h("div.face", [...account.display_name][0]?.toUpperCase()), h("div", h("b", account.display_name), h("small", account.org_name))),
     h("div.nav-scroll", VIEWS.map(([key, text, name]) => entry(key, text, name, count(key))),
       tags.length > 0 && [h("h3", "Étiquettes"), tags.map((t) => entry("tag", t, "tag", all.filter((i) => i.tags.includes(t)).length, t))],
       h("h3", "Outils"), status.proposals > 0 && entry("review", "À vérifier", "clash", status.proposals, null, true),
@@ -204,7 +204,7 @@ function list() {
   rows.addEventListener("scroll", paint);
   rows.items = items;
   rows.draw = draw;
-  const node = h("section.list", h("header", h("div.search", icon("search"), search), S.view !== "trash" && h("button.btn.main", { type: "button", title: "Nouvelle fiche", "aria-label": "Nouvelle fiche", onclick: chooseKind }, icon("plus"))), rows);
+  const node = h("section.list", h("header", { "data-tauri-drag-region": "deep" }, h("div.search", icon("search"), search), S.view !== "trash" && h("button.btn.main", { type: "button", title: "Nouvelle fiche", "aria-label": "Nouvelle fiche", onclick: chooseKind }, icon("plus"))), rows);
   draw();
   requestAnimationFrame(paint);
   return node;
@@ -367,6 +367,19 @@ for (const name of ["pointerdown", "keydown", "wheel"]) {
     active = Date.now();
     invoke("active").catch(() => {});
   }, { passive: true });
+}
+
+// Le deuxième clic d'un double clic tombe parfois sur un bouton que le premier vient de faire apparaître :
+// la personne ne l'a pas choisi. Il ne compte que sur le même bouton.
+let pressed = null;
+for (const name of ["mousedown", "click"]) {
+  addEventListener(name, (e) => {
+    const target = e.target.closest?.("button, a, .veil") ?? null;
+    if (e.detail < 2) return void (pressed = target);
+    if (!target || target === pressed) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
 }
 
 setInterval(async () => {
