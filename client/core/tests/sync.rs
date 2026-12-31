@@ -1863,6 +1863,8 @@ fn serveur_honnete_jamais_de_fausse_alerte() {
         state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (state >> 33) as usize % n
     };
+    // « too_large » vient d'un choix de la personne entre deux longs historiques, pas du serveur.
+    let alarms = |post: &Post| post.proposals().unwrap().iter().filter(|p| p.reason != "too_large").count();
     let (mut conflicts, mut trashed, mut rekeyed) = (0, 0, 0);
     for step in 0..240 {
         let (n, id) = (pick(3), ids[pick(3)]);
@@ -1888,7 +1890,10 @@ fn serveur_honnete_jamais_de_fausse_alerte() {
                 post.revoke_device(gone.account.device_id).unwrap();
                 rekeyed += 1;
             }
-            _ => assert_eq!(post.clean().proposals, 0, "poste {n}, geste {step}"),
+            _ => {
+                post.clean();
+                assert_eq!(alarms(post), 0, "poste {n}, geste {step}");
+            }
         }
         if step % 40 == 39 {
             let post = posts.remove(0).restart();
@@ -1897,7 +1902,7 @@ fn serveur_honnete_jamais_de_fausse_alerte() {
     }
     assert!(conflicts > 3 && trashed > 5 && rekeyed > 2, "témoin : {conflicts} conflits, {trashed} corbeilles, {rekeyed} clés");
     for _ in 0..2 {
-        posts.iter().for_each(|p| assert_eq!(p.clean().proposals, 0));
+        posts.iter().for_each(|p| assert_eq!((p.clean(), alarms(p)).1, 0));
     }
     for id in ids {
         assert_eq!(versions(&posts[0], id), versions(&posts[1], id));

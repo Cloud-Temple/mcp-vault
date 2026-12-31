@@ -117,9 +117,14 @@ let saving = Promise.resolve();
 export async function settings() {
   await saving;
   const { account, settings: current, status, version } = S.app;
-  // Sans `attempt` : une réponse périmée arrêterait la file pour de bon.
-  const save = (change) => (saving = saving.then(() => invoke("settings", { settings: change })).then(
-    (next) => { S.app.settings = next; applyTheme(); },
+  // Sans `attempt` : une réponse périmée arrêterait la file pour de bon. Un changement qui attend encore
+  // son tour au verrouillage est abandonné.
+  const save = (change, same = sameSession()) => (saving = saving.then(() => same() && invoke("settings", { settings: change })).then(
+    (next) => {
+      if (!next) return;
+      S.app.settings = next;
+      applyTheme();
+    },
     (error) => {
       if (error.code === "stale") return;
       toast(error.message, true);
@@ -205,7 +210,7 @@ function importFile() {
         found.attachments > 0 && h("div.note.warn", icon("info"), h("div", `${found.attachments} pièces jointes ne sont pas reprises. Gardez-les ailleurs avant d'effacer l'ancien coffre.`)),
         found.omitted > 0 && h("div.note.warn", icon("info"), h("div", `${found.omitted} éléments ne sont pas repris : clés d'accès, types inconnus, très anciens mots de passe, fin d'un titre de section très long, ou étiquettes et favoris d'une fiche déjà présente. Gardez l'ancien coffre tant qu'ils vous servent.`)),
         found.skipped.length > 0 && h("p", `Sans contenu, non reprises : ${found.skipped.slice(0, 8).join(", ")}${found.skipped.length > 8 ? "…" : ""}`),
-        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, les icônes personnalisées, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
+        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, les icônes personnalisées, le nom d'un coffre 1Password quand il est seul, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
         h("p.soft.small", "Après l'import, effacez le fichier : il contient vos mots de passe en clair.")),
       found.count ? [["Annuler"], ["Importer", async () => {
         const done = await attempt(() => invoke("import_run", { import: found.import }));

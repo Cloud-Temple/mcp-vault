@@ -18,7 +18,7 @@ const MASTER: &str = "girafe-violon-39-tempête";
 const SECRET: &str = "S3cret!Tr3s-Reconnaissable";
 
 #[derive(Default)]
-struct Memory(Mutex<HashMap<String, String>>, Mutex<Option<Arc<Barrier>>>);
+struct Memory(Mutex<HashMap<String, String>>, Mutex<Option<Arc<Barrier>>>, Mutex<Option<&'static str>>);
 
 impl Keychain for Memory {
     /// Le système peut demander un accord avant de rendre le jeton : la lecture attend deux signaux.
@@ -34,7 +34,11 @@ impl Keychain for Memory {
         self.0.lock().unwrap().insert(name.into(), value.into());
         Ok(())
     }
+    /// Refuse l'entrée nommée dans `2`, comme un trousseau que la personne n'a pas voulu ouvrir.
     fn delete(&self, name: &str) -> Result<()> {
+        if *self.2.lock().unwrap() == Some(name) {
+            return Err(mcp_vault_core::error::Error::invalid("refusé"));
+        }
         self.0.lock().unwrap().remove(name);
         Ok(())
     }
@@ -864,6 +868,45 @@ fn oublier_ce_poste_efface_tout() {
     assert!(left.iter().all(|f| f == "reglages.json"), "{left:?}");
     post.restart();
     assert_eq!(post.stage(), "welcome");
+}
+
+/// Le trousseau refuse : le compte est toujours là, et visible sans redémarrer.
+#[test]
+fn oubli_refuse_par_le_trousseau() {
+    let post = enrolled();
+    let id = add(&post, "Banque");
+    let forget = json!({ "confirm": "oublier ce poste" });
+    for entry in ["coffres-de-service", "compte"] {
+        *post.keychain.2.lock().unwrap() = Some(entry);
+        assert_eq!(post.code("forget", forget.clone()), "invalid");
+        if post.stage() == "locked" {
+            post.ok("unlock", json!({ "master": MASTER }));
+        }
+        assert_eq!(post.ok("open", json!({ "id": id }))["title"], "Banque", "entrée refusée : {entry}");
+    }
+    *post.keychain.2.lock().unwrap() = None;
+    post.ok("forget", forget);
+    assert_eq!(post.stage(), "welcome");
+}
+
+/// Le même fichier relu pendant son import : les fiches pas encore ajoutées paraîtraient nouvelles.
+#[test]
+fn imports_qui_se_chevauchent_refuses() {
+    let post = enrolled();
+    let lines: String = (0..4000).map(|n| format!("Site {n},https://s{n}.test,u,p{n},\n")).collect();
+    let file = json!({ "data": encode(format!("name,url,username,password,note\n{lines}").as_bytes()) });
+    let found = post.ok("import_read", file.clone());
+    let count = || post.ok("list", json!({ "query": "" })).as_array().unwrap().len();
+    std::thread::scope(|threads| {
+        let running = threads.spawn(|| post.ok("import_run", json!({ "import": found["import"] })));
+        while count() == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(post.code("import_read", file.clone()), "invalid");
+        assert!(!running.is_finished(), "témoin : l'import devait encore tourner");
+        assert_eq!(running.join().unwrap(), json!({"added": 4000, "refused": []}));
+    });
+    assert_eq!((count(), post.ok("import_read", file)["count"].clone()), (4000, json!(0)));
 }
 
 #[test]

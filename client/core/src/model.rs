@@ -79,33 +79,38 @@ impl Item {
     pub fn succeed(&mut self, before: Option<&Item>, now: &str) {
         self.updated_at = now.into();
         if let Some(before) = before {
-            self.absorb(before, now);
+            let own = self.history.clone();
+            self.absorb(before, now, &own);
         }
     }
 
     /// Reprend les mots de passe d'une version que celle-ci remplace : l'actuel et les anciens, dans la
-    /// limite de `HISTORY`. Rend `false` si l'un d'eux, apparu depuis que les deux versions se sont
-    /// séparées, n'y a pas trouvé place. Les plus anciens, eux, vieillissent comme à chaque modification.
-    pub fn absorb(&mut self, other: &Item, now: &str) -> bool {
-        let common = self.history.iter().filter(|h| other.history.contains(h)).map(|h| h.until.clone()).max().unwrap_or_default();
+    /// limite de `HISTORY`. Rend `false` si l'un d'eux n'y a pas trouvé place alors qu'une seule des
+    /// deux versions le connaissait (`own` : l'historique d'origine de celle-ci). Ceux que les deux connaissent vieillissent comme à chaque modification.
+    /// Aucune date n'en décide : l'horloge d'un poste peut reculer.
+    pub fn absorb(&mut self, other: &Item, now: &str, own: &[Former]) -> bool {
+        let known = |list: &[Former], value: &str| list.iter().any(|h| h.value.as_str() == value);
         let mut all = other.history.clone();
         all.append(&mut self.history);
         // Du plus récent au plus ancien : les dates sont au même format, en temps universel.
         all.sort_by(|a, b| b.until.cmp(&a.until));
         for old in other.fields.iter().filter(|f| f.name == "password" && !f.value.is_empty()) {
             if !self.fields.iter().any(|f| f.name == "password" && f.value == old.value) {
-                all.insert(0, Former { value: old.value.clone(), until: now.into() });
+                // Jamais avant le précédent : après un recul de l'horloge, le plus récent serait effacé le premier.
+                let until = all.first().map_or(now, |h| now.max(&h.until)).into();
+                all.insert(0, Former { value: old.value.clone(), until });
             }
         }
         let mut whole = true;
         for former in all {
-            if self.history.iter().any(|h| h.value == former.value) {
+            if known(&self.history, &former.value) {
                 continue;
             }
             if self.history.len() < HISTORY {
                 self.history.push(former);
             } else {
-                whole &= former.until <= common || self.fields.iter().any(|f| f.name == "password" && f.value == former.value);
+                whole &= (known(own, &former.value) && known(&other.history, &former.value))
+                    || self.fields.iter().any(|f| f.name == "password" && f.value == former.value);
             }
         }
         whole
@@ -158,4 +163,39 @@ impl Item {
 pub fn fold(text: &str) -> String {
     use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
     text.nfkd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known(password: &str, history: &[(&str, &str)]) -> Item {
+        let history = history.iter().map(|(v, until)| Former { value: Zeroizing::new((*v).into()), until: (*until).into() }).collect();
+        Item { fields: vec![Field::new("password", "secret", password)], history, ..Default::default() }
+    }
+
+    /// Les dates viennent des postes : une horloge qui recule ne doit faire passer aucun mot de passe
+    /// récent pour un ancien, ni lors d'un choix, ni lors d'une simple modification.
+    #[test]
+    fn horloge_reculee_sans_perte() {
+        let day = |prefix: &str, n: usize, hour: usize| (format!("{prefix}{n:02}"), format!("2026-01-01T{hour:02}:{:02}:00Z", 30 - n));
+        let of = |prefix: &str, hour: usize| {
+            let own: Vec<_> = (0..14).map(|n| day(prefix, n, hour)).chain([("commun".to_owned(), "2026-01-01T10:30:00Z".to_owned())]).collect();
+            known(&format!("{prefix} actuel"), &own.iter().map(|(v, u)| (v.as_str(), u.as_str())).collect::<Vec<_>>())
+        };
+        // A a reculé d'avant le dernier mot de passe commun ; B est à l'heure.
+        let mut kept = of("B", 11);
+        assert!(!kept.absorb(&of("A", 9), "2026-01-01T12:00:00Z", &of("B", 11).history), "des mots de passe de A ne tiennent pas : le dire");
+
+        let mut item = known("p0", &[]);
+        for n in 1..=30 {
+            let mut next = known(&format!("p{n}"), &[]);
+            next.history = item.history.clone();
+            // Une heure de recul à la dixième modification.
+            next.succeed(Some(&item), &format!("2026-01-01T{:02}:{n:02}:00Z", if n < 10 { 10 } else { 9 }));
+            item = next;
+        }
+        let expected: Vec<String> = (10..30).rev().map(|n| format!("p{n}")).collect();
+        assert_eq!(item.history.iter().map(|h| h.value.to_string()).collect::<Vec<_>>(), expected, "les vingt derniers, dans l'ordre");
+    }
 }

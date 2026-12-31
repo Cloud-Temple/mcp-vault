@@ -187,7 +187,9 @@ function tagsOf(text, known) {
   const long = known.map((t) => [t, cut(t)]).filter(([, parts]) => parts.length > 1).sort((a, b) => b[1].length - a[1].length);
   const out = new Set();
   for (let parts = cut(text); parts.length;) {
-    const [tag, { length }] = long.find(([, own]) => own.every((part, i) => part === parts[i])) || [parts[0], [0]];
+    const at = long.findIndex(([, own]) => own.every((part, i) => part === parts[i]));
+    // Reconnue une seule fois : la fiche peut aussi porter « Finance » et « France » à part.
+    const [tag, { length }] = at < 0 ? [parts[0], [0]] : long.splice(at, 1)[0];
     out.add(tag);
     parts = parts.slice(length);
   }

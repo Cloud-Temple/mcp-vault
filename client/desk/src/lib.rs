@@ -9,7 +9,7 @@ mod platform;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -84,6 +84,8 @@ pub struct Desk {
     closing: AtomicBool,
     /// Change à chaque connexion ou retrait du jeton de service : seule la dernière demande compte.
     service_turn: Mutex<u64>,
+    /// Tenu pendant toute lecture ou tout ajout d'un import.
+    importing: Mutex<()>,
 }
 
 struct Clock {
@@ -162,6 +164,7 @@ impl Desk {
             session: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             service_turn: Mutex::new(0),
+            importing: Mutex::new(()),
         };
         desk.load()?;
         Ok(desk)
@@ -561,9 +564,14 @@ impl Desk {
                     *hold(&self.vault) = Some(Arc::new(vault));
                     return Err(error);
                 }
-                vault.forget(&self.path())?;
+                let done = vault.forget(&self.path());
                 self.session.fetch_add(1, Ordering::SeqCst);
                 *hold(&self.imported) = None;
+                if done.is_err() {
+                    // Comme au démarrage : ce qui reste du compte se voit encore, et l'oubli peut être redemandé.
+                    self.load()?;
+                    return done.map(|()| Value::Null);
+                }
                 *hold(&self.problem) = None;
                 Ok(Value::Null)
             }
@@ -635,8 +643,19 @@ impl Desk {
 
     // ── Import ───────────────────────────────────────────────────────────────
 
+    /// Un seul import à la fois : un fichier relu pendant un ajout ne verrait pas comme déjà présentes
+    /// les fiches qui restent à ajouter.
+    fn alone(&self) -> Result<MutexGuard<'_, ()>> {
+        match self.importing.try_lock() {
+            Ok(held) => Ok(held),
+            Err(TryLockError::Poisoned(held)) => Ok(held.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(Error::invalid("Un import est déjà en cours : attendre qu'il se termine")),
+        }
+    }
+
     fn import_read(&self, session: u64, data: &str) -> Result<Value> {
         let vault = self.vault()?;
+        let _alone = self.alone()?;
         if data.len() as u64 > import::MAX_FILE / 3 * 4 + 4 {
             return Err(Error::invalid("Fichier trop volumineux (64 Mio au plus)"));
         }
@@ -705,6 +724,7 @@ impl Desk {
     /// `id` : l'aperçu que la personne accepte. Un autre fichier a pu être lu depuis.
     fn import_run(&self, id: Uuid) -> Result<Value> {
         let vault = self.vault()?;
+        let _alone = self.alone()?;
         let accepted = hold(&self.imported).take_if(|(shown, _)| *shown == id);
         let (_, items) = accepted.ok_or_else(|| Error::invalid("Cet aperçu ne vaut plus : choisir de nouveau le fichier"))?;
         let (mut added, mut refused) = (0, Vec::new());

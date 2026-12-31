@@ -45,7 +45,8 @@ Les mêmes gestes en ligne de commande : `person org-create`, `person add`, `per
 ## Inviter
 
 L'invitation est un lien `mcpvault://rejoindre?…`, valable 24 heures et une seule fois. La personne le **colle**
-dans l'application ; le clic n'est pas pris en charge.
+dans l'application ; le clic n'est pas pris en charge. Le lien qu'elle crée ensuite elle-même, dans les réglages,
+pour ajouter un autre poste n'est valable que dix minutes.
 
 Le lien porte l'empreinte de la clé de récupération. Un serveur compromis pourrait en fournir une autre et
 lire les futurs coffres : **comparez-la à celle notée pendant la cérémonie avant d'envoyer le lien**, et

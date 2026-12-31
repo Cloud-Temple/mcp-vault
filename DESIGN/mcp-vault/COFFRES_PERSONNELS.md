@@ -222,7 +222,7 @@ confondue avec la 9 d'après.
   **et** les branches qu'elle remplace. Si l'une a changé entre-temps, elle est refusée et rejouée.
 - Une fiche garde ses 20 derniers mots de passe : au-delà, une modification ordinaire efface le plus ancien.
 - Les mots de passe des versions écartées vont dans l'historique de la fiche. S'ils n'y tiennent pas (20 au plus,
-  188 Kio par fiche), aucun de ceux apparus depuis la séparation des versions n'est perdu : la version écartée est proposée dans « À vérifier ». Une modification que le serveur refuse, par
+  188 Kio par fiche), aucun de ceux qu'une seule des versions connaît n'est perdu : la version écartée est proposée dans « À vérifier ». Une modification que le serveur refuse, par
   exemple au-delà de 10 branches, n'empêche pas de choisir : elle est proposée de la même façon.
 - Un coffre neuf suit la même règle : ses clés sont enregistrées sur le poste **avant** d'être déposées. Si la
   réponse du serveur se perd et que l'application se ferme, le dépôt reprend à la synchronisation suivante. Si un

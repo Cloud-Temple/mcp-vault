@@ -690,12 +690,13 @@ impl Vault {
             aside.push((refused.mutation_id, draft, "refused"));
         }
         let dropped: Vec<&Version> = row.branches.iter().filter(|b| seen.contains(&b.mutation_id)).collect();
+        let own = item.history.clone();
         let mut replaced = Vec::new();
         for version in dropped.iter().copied().chain([current]) {
             let Some(known) = version.open(&open.key, vault, id) else { continue };
             replaced.extend(known.replaces.iter().copied());
             let mut whole = item.clone();
-            if whole.absorb(&known, &now) && check(&whole).is_ok() { item = whole } else { aside.push((version.mutation_id, known, "too_large")) }
+            if whole.absorb(&known, &now, &own) && check(&whole).is_ok() { item = whole } else { aside.push((version.mutation_id, known, "too_large")) }
         }
         let resolves: Vec<Uuid> = dropped.iter().map(|b| b.mutation_id).collect();
         item.replace(replaced.into_iter().chain([current.mutation_id]).chain(resolves.iter().copied()));
@@ -749,7 +750,7 @@ impl Vault {
         let id = match self.get(found.item_id) {
             Ok(opened) => {
                 let mut whole = item.clone();
-                if whole.absorb(&opened.item, &now()) && check(&whole).is_ok() {
+                if whole.absorb(&opened.item, &now(), &item.history) && check(&whole).is_ok() {
                     self.write(found.item_id, item, false, Some(&opened))?;
                     found.item_id
                 } else {

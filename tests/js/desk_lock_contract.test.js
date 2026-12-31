@@ -66,13 +66,14 @@ const answers = {
         account: { display_name: 'Dominique', org_name: 'Exemple', email: '', server: 'https://v.test' },
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
-    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, copy_text: () => ({ seconds: 30 }), import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
+    service_read: () => ({ password: SECRET }), service_disconnect: () => null, generate: () => 'mot-de-passe', strength: () => 4, settings: () => ({ theme: 'dark', lock_minutes: 10, clipboard_seconds: 30 }), lock: () => { stage = 'locked'; return null; }, copy_text: () => ({ seconds: 30 }), import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
     enroll: () => ({ exists: false, escrow_checked: true, account: { org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
     enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; },
     unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
 };
 let reader = null;          // lecture de fichier en cours
 const asked = [];           // commandes reçues
+const unknown = new Set();  // commandes sans réponse prévue : l'essai croirait observer autre chose
 let sent = null;            // paramètres de la dernière demande d'import
 let held = null;            // commande dont la réponse est retenue
 let release = () => {};
@@ -91,6 +92,7 @@ define('document', { body, documentElement: root, activeElement: null, createEle
 define('window', { __TAURI__: { core: { invoke: async (_, { command, args }) => {
     if (['import_run', 'copy_text', 'save', 'settings', 'copy', 'reveal', 'open_url', 'service_read'].includes(command)) sent = args;
     asked.push(command);
+    if (!answers[command]) unknown.add(command);
     const answer = await answers[command]();
     if (command === held) await new Promise((done) => { release = done; });
     return answer;
@@ -239,6 +241,7 @@ const click = async (text) => {
                 [null, ['Finance, France', 'Pro']],
                 ['Finance, France, Pro, Neuve', ['Finance, France', 'Pro', 'Neuve']],
                 ['Pro', ['Pro']],
+                ['Finance, France, Finance, France, Pro', ['Finance, France', 'Finance', 'France', 'Pro']],
                 ['Finance', ['Finance']],
             ]) {
                 stage = 'unlocked';
@@ -283,12 +286,29 @@ const click = async (text) => {
                 late();
                 await settle();
                 assert.deepEqual([root.querySelector('form.page') === kept, S.dirty, $('#layer').children.length], [true, true, 0], `saisie touchée par la suite de « ${command} »`);
+                assert(!$('#toast').textContent.includes('verrouillé'), `erreur d'avant le verrouillage montrée après : ${command}`);
                 S.editing = S.dirty = false;
             }
             stage = 'unlocked';
             await boot();
             await click('Réglages');
             assert($('#app').textContent.includes('Oublier ce poste'), 'les réglages doivent encore s\'ouvrir après une réponse périmée');
+
+            // Deux réglages changés, le premier traîne : au verrouillage, le second ne part plus.
+            for (const locked of [false, true]) {
+                const [theme] = root.querySelectorAll('select');
+                asked.length = 0;
+                held = 'settings';
+                theme.listeners.change({ target: { value: 'dark' } });
+                theme.listeners.change({ target: { value: 'light' } });
+                await settle();
+                const late = release;
+                held = null;
+                if (locked) { stage = 'locked'; await tick(); await settle(); }
+                late();
+                await settle();
+                assert.equal(asked.filter((c) => c === 'settings').length, locked ? 1 : 2, locked ? 'réglage écrit après le verrouillage' : 'témoin : les deux partent');
+            }
 
             // Dossier lent à s'ouvrir : l'ancienne liste, encore à l'écran, vise toujours son dossier.
             stage = 'unlocked';
@@ -552,6 +572,7 @@ const click = async (text) => {
     } finally {
         fs.rmSync(folder, { recursive: true });
     }
+    assert.deepEqual([...unknown], [], 'commandes sans réponse prévue par cet essai');
     process.exitCode = 0;
     console.log('✓ aucune réponse tardive affichée après un verrouillage');
 })().catch((error) => { console.error(error); process.exit(1); });
