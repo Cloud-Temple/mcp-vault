@@ -4,7 +4,7 @@
 
 const AUDIT_CATEGORIES = {
     system: 'Système', vault: 'Coffres', secret: 'Secrets', ssh: 'SSH', pki: 'PKI',
-    policy: 'Policies', token: 'Jetons', audit: 'Audit', other: 'Autres',
+    policy: 'Policies', token: 'Jetons', audit: 'Audit', personal: 'Coffres personnels', other: 'Autres',
 };
 const AUDIT_STATUSES = {
     ok: ['Réussi', 'ok'], created: ['Créé', 'ok'], updated: ['Modifié', 'info'],

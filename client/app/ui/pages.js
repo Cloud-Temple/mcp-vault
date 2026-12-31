@@ -45,7 +45,7 @@ const REASONS = {
 };
 
 export async function review() {
-  const lead = "Versions que ce poste garde et que votre coffre ne contient plus. Rien n'est remis ni effacé sans vous.";
+  const lead = "Versions que ce poste garde et que votre coffre ne contient plus. Rien n'est remis ni effacé sans vous. Une version remise remplace la fiche actuelle si seuls des mots de passe changent, gardés dans l'historique ; sinon elle est ajoutée à côté.";
   const list = await attempt(() => invoke("proposals"));
   if (!list) return page("À vérifier", lead, unread("review"));
   // Une carte déjà en cours de traitement n'accepte plus rien : ni second clic, ni l'autre choix.
@@ -170,7 +170,7 @@ export async function settings() {
       row("Mot de passe maître", "Sur vos autres postes, l'ancien ouvre encore jusqu'à la première ouverture avec le nouveau.", button("Changer", changePassword)),
       row("Clé de compte", "Nécessaire, avec le mot de passe maître, pour ouvrir votre coffre sur un nouveau poste.", button("Afficher", showKey))),
     h("div.card", h("h2", "Récupération par l'entreprise"), h("div.body",
-      h("p", `${account.org_name} peut ouvrir ce coffre sans vous : il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis, et vous en êtes averti ici.`),
+      h("p", `${account.org_name} peut ouvrir ce coffre sans vous : il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis, d'après le serveur, et vous en êtes averti ici.`),
       h("p.soft.small", "Empreinte de la clé de récupération : ", h("span.mono.selectable", account.escrow_fingerprint)))),
     h("div.card", h("h2", "Import"), row("Depuis 1Password, Bitwarden ou un navigateur", "Fichier .1pux, .json ou .csv. Il est lu sur ce poste seulement.", button("Choisir un fichier", importFile, "", "import"))),
     h("div.card", h("h2", "Compte"),
@@ -180,7 +180,7 @@ export async function settings() {
 }
 
 function revoke(device) {
-  confirmDialog(`Retirer « ${device.name} » ?`, "Il ne recevra plus rien et la clé de votre coffre sera changée. Ce qu'il a déjà lu doit être considéré comme connu : si ce poste est perdu ou volé, changez les mots de passe importants.", "Retirer ce poste", async () => {
+  confirmDialog(`Retirer « ${device.name} » ?`, "Il ne recevra plus rien et la clé de votre coffre sera changée. Ce qu'il a déjà lu doit être considéré comme connu : si ce poste est perdu ou volé, changez les mots de passe importants. Si quelqu'un a pu y ouvrir votre coffre, demandez-en un nouveau à votre administrateur : changer la clé ne suffit pas.", "Retirer ce poste", async () => {
     const done = await attempt(() => invoke("device_revoke", { id: device.device_id }));
     if (done) toast("Poste retiré." + (done.rekeyed ? " Clé du coffre changée." : " Le changement de la clé du coffre n'est pas encore confirmé.") + (done.confirmed ? "" : " Copie de sécurité du retrait en attente sur le serveur."));
     again("settings");
@@ -235,12 +235,14 @@ function importFile() {
         found.attachments > 0 && h("div.note.warn", icon("info"), h("div", `${found.attachments} pièces jointes ne sont pas reprises. Gardez-les ailleurs avant d'effacer l'ancien coffre.`)),
         found.omitted > 0 && h("div.note.warn", icon("info"), h("div", `${found.omitted} éléments ne sont pas repris : clés d'accès, types inconnus, très anciens mots de passe, fin d'un titre de section très long, ou étiquettes et favoris d'une fiche déjà présente. Gardez l'ancien coffre tant qu'ils vous servent.`)),
         found.skipped.length > 0 && h("p", `Sans contenu, non reprises : ${found.skipped.slice(0, 8).join(", ")}${found.skipped.length > 8 ? "…" : ""}`),
-        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher des formulaires, l'empreinte d'une clé SSH, les icônes personnalisées, la description des coffres 1Password et le nom d'un coffre seul, les dossiers, collections et coffres vides, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
+        h("p.soft.small", "Ne sont jamais repris : les dates (création, modification, utilisation), les cases à cocher, boutons et listes de choix des formulaires, l'empreinte d'une clé SSH, les icônes personnalisées, la description des coffres 1Password et le nom d'un coffre seul, les dossiers, collections et coffres vides, le fournisseur d'une adresse de courriel et les options propres à l'ancien gestionnaire."),
         h("p.soft.small", "Après l'import, effacez le fichier : il contient vos mots de passe en clair.")),
       found.count ? [["Annuler"], ["Importer", async () => {
         const done = await attempt(() => invoke("import_run", { import: found.import }));
         if (!done) return;
-        toast(`${done.added} fiches importées` + (done.refused.length ? `, ${done.refused.length} refusées` : ""), done.refused.length > 0);
+        toast(`${done.added} fiches importées`);
+        // À lire avant d'effacer l'ancien coffre : rien d'autre ne dira lesquelles manquent.
+        if (done.refused.length) dialog(`${done.refused.length} fiches non importées`, "Gardez l'ancien coffre tant qu'elles n'ont pas été recopiées.", h("div.card", done.refused.map((text) => h("p.body.small.selectable", text))), [["J'ai compris", null, "main"]]);
         await (S.view === "settings" ? go("all") : refresh());
         invoke("sync").then(() => refresh()).catch(() => {});
       }, "main"]] : [["Fermer"]]);

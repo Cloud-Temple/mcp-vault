@@ -39,8 +39,12 @@ pub struct Service<'a> {
     pub token: &'a str,
 }
 
-fn encode(path: &str) -> String {
-    path.split('/').map(|s| utf8_percent_encode(s, SEGMENT).to_string()).collect::<Vec<_>>().join("/")
+/// Un segment vide, `.` ou `..` serait interprété en route et désignerait une autre adresse.
+fn encode(path: &str) -> Result<String> {
+    if path.split('/').any(|s| ["", ".", ".."].contains(&s)) {
+        return Err(Error::invalid("Emplacement invalide"));
+    }
+    Ok(path.split('/').map(|s| utf8_percent_encode(s, SEGMENT).to_string()).collect::<Vec<_>>().join("/"))
 }
 
 impl Service<'_> {
@@ -81,14 +85,14 @@ impl Service<'_> {
     /// Un niveau : les dossiers se terminent par `/`.
     pub fn keys(&self, vault: &str, prefix: &str) -> Result<Vec<String>> {
         let query = if prefix.is_empty() { String::new() } else { format!("?prefix={}", utf8_percent_encode(prefix, SEGMENT)) };
-        let answer = self.call("GET", &format!("vaults/{}/secrets{query}", encode(vault)), None)?;
+        let answer = self.call("GET", &format!("vaults/{}/secrets{query}", encode(vault)?), None)?;
         let keys: Vec<String> = answer["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_owned)).collect();
         listed(keys.iter().map(String::as_str))?;
         Ok(keys)
     }
 
     pub fn read(&self, vault: &str, path: &str) -> Result<Map<String, Value>> {
-        let mut answer = self.call("GET", &format!("vaults/{}/secrets/{}", encode(vault), encode(path)), None)?;
+        let mut answer = self.call("GET", &format!("vaults/{}/secrets/{}", encode(vault)?, encode(path)?), None)?;
         match answer["data"].take() {
             Value::Object(data) if data.len() > MAX_FIELDS || data.iter().map(|(k, v)| k.len() + v.to_string().len()).sum::<usize>() > MAX_SECRET => {
                 Err(Error::invalid("Secret trop volumineux pour être affiché ici"))
@@ -102,7 +106,7 @@ impl Service<'_> {
     /// `create_only` : une copie ne remplace jamais un secret dont un agent dépend.
     pub fn copy(&self, vault: &str, path: &str, item: &Item) -> Result<()> {
         let (kind, data) = convert(item);
-        self.call("POST", &format!("vaults/{}/secrets", encode(vault)), Some(&json!({"path": path, "type": kind, "data": data, "create_only": true})))?;
+        self.call("POST", &format!("vaults/{}/secrets", encode(vault)?), Some(&json!({"path": path, "type": kind, "data": data, "create_only": true})))?;
         Ok(())
     }
 }
@@ -201,6 +205,10 @@ mod tests {
 
     #[test]
     fn un_chemin_ne_sort_pas_de_son_segment() {
-        assert_eq!(encode("a b/c?d#e%2F"), "a%20b/c%3Fd%23e%252F");
+        assert_eq!(encode("a b/c?d#e%2F").unwrap(), "a%20b/c%3Fd%23e%252F");
+        for bad in ["..", "a/../b", "./a", "a//b", "a/", ""] {
+            assert!(encode(bad).is_err(), "{bad}");
+        }
+        assert!(encode("a..b/.c").is_ok(), "témoin");
     }
 }

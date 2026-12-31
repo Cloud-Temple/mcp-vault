@@ -14,6 +14,8 @@ up=
 for _ in $(seq 60); do curl -fsS -m 2 -X POST "http://127.0.0.1:$port/banc/maintain" >/dev/null 2>&1 && up=1 && break; sleep 0.5; done
 [ "$up" = 1 ] || { docker logs "$name-srv" 2>&1 | tail -30; exit 1; }
 if [ -n "${BANC_GARDER:-}" ]; then echo "serveur : http://127.0.0.1:$port"; sleep "$BANC_GARDER"; exit; fi
+# Chiffrement, import, séquestre : sans serveur, mais eux aussi gardent la publication.
+cargo test --manifest-path client/Cargo.toml -p mcp-vault-core -p mcp-vault-desk -p mcp-vault-sequestre --lib --bins --test crypto --test tool "$@"
 # Un seul fil : chaque essai a sa base, mais le serveur n'en sert qu'une à la fois.
 status=0
 MCP_VAULT_TEST_SERVER="http://127.0.0.1:$port" cargo test --manifest-path client/Cargo.toml -p mcp-vault-core -p mcp-vault-desk --test sync --test desk "$@" -- --test-threads=1 || status=$?

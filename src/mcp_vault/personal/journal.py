@@ -25,6 +25,7 @@ BATCH = 1000
 _BASE = "personal/withdrawals"
 _lock = threading.Lock()
 _checked = {"at": None, "problem": None}
+_JOURNAL_AWAY = {"vault_unavailable", "personal_journal_unavailable"}
 
 
 def _digest(event):
@@ -48,6 +49,22 @@ def _read(name):
         return None
     except Exception as exc:
         raise MetadataUnavailable("personal_journal_unavailable") from exc
+
+
+def _numbers():
+    """Tous les numéros présents dans OpenBao, même effacés."""
+    import hvac.exceptions
+    from ..openbao.manager import get_hvac_client
+    client = get_hvac_client()
+    if client is None:
+        raise MetadataUnavailable("vault_unavailable")
+    try:
+        keys = client.secrets.kv.v2.list_secrets(path=_BASE, mount_point=get_settings().metadata_pg_vault_id)["data"]["keys"]
+    except hvac.exceptions.InvalidPath:
+        return set()
+    except Exception as exc:
+        raise MetadataUnavailable("personal_journal_unavailable") from exc
+    return {int(key) for key in keys if key.isdecimal()}
 
 
 def _write(name, value, *, once=False):
@@ -97,15 +114,21 @@ def _flush():
 def _problem():
     """Motif de fermeture, ou None si la base est au moins aussi récente que le journal."""
     head = _read("head")
-    # Écrit juste avant une panne, un retrait peut suivre la tête sans qu'elle le dise.
-    beyond = _read(str(head["n"] + 1)) if head else None
+    present = set() if head else _numbers()
+    # Écrits juste avant une panne, des retraits peuvent suivre la tête sans qu'elle le dise, ou exister
+    # avant qu'il y en ait une. D'ordinaire, une seule lecture, qui ne trouve rien. La base est lue APRÈS :
+    # un retrait y est toujours inscrit avant d'être copié.
+    beyond, last = [], head["n"] if head else 0
+    while (entry := _read(str(last + 1))) is not None:
+        last += 1
+        beyond.append({"n": last, "event": entry["event"]})
 
     def run(conn, meta):
         row, follows = None, True
         if beyond:
-            after = conn.execute("SELECT event FROM vault_personal.withdrawals WHERE instance_id=%s AND n=%s",
-                                 (store._instance(), head["n"] + 1)).fetchone()
-            follows = bool(after) and after["event"] == beyond["event"]
+            follows = beyond == conn.execute(
+                "SELECT n,event FROM vault_personal.withdrawals WHERE instance_id=%s AND n BETWEEN %s AND %s ORDER BY n",
+                (store._instance(), beyond[0]["n"], last)).fetchall()
         if head:
             row = conn.execute("SELECT event FROM vault_personal.withdrawals WHERE instance_id=%s AND n=%s",
                                (store._instance(), head["n"])).fetchone()
@@ -113,20 +136,28 @@ def _problem():
                               (store._instance(),)).fetchone()["n"]
         return meta, row, copied, follows
     meta, row, copied, follows = transaction(run, durable=False)
-    if head is None:
-        return "personal_journal_missing" if copied else None
-    if row is None or _digest(row["event"]) != head["digest"] or not follows:
+    if head is None and (copied or max(present, default=0) > last):
+        return "personal_journal_missing"
+    if not follows or head and (row is None or _digest(row["event"]) != head["digest"]):
         return "personal_database_restored"
-    return None if head["epoch"] == meta["epoch"] else "personal_epoch_mismatch"
+    return "personal_epoch_mismatch" if head and head["epoch"] != meta["epoch"] else None
 
 
-def gate():
-    """Refuse tout service personnel pendant une installation ou une restauration."""
-    if get_settings().metadata_operator_mode == "install":
+def gate(*, withdrawal=False):
+    """Refuse tout service personnel pendant une installation ou une restauration.
+
+    `withdrawal` : couper un accès n'attend pas le retour d'OpenBao, tant que le dernier contrôle réussi
+    n'avait rien trouvé. Le retrait reste alors « non confirmé ».
+    """
+    if get_settings().metadata_operator_mode in {"install", "restore"}:
         # Une base restaurée peut contenir des accès ou des approbations retirés depuis : rien ne
         # sert avant que l'exploitant ait rouvert, même si le journal ne montre aucun écart.
         raise Refused(503, "service_closed", "Coffres personnels fermés pendant une intervention de l'exploitation")
-    _concordance()
+    try:
+        _concordance()
+    except MetadataUnavailable as exc:
+        if not (withdrawal and exc.reason in _JOURNAL_AWAY and _checked["at"] is not None and not _checked["problem"]):
+            raise
 
 
 def _concordance(*, force=False):
@@ -189,16 +220,26 @@ def reopen(*, without_proof=False):
     Avec la preuve : chaque retrait manquant est relu dans OpenBao et rejoué ; un seul trou
     et rien n'est rouvert. Sans la preuve (journal perdu) : TOUS les appareils sont révoqués
     et chaque personne doit être invitée de nouveau. Rejouable en cas d'interruption.
+
+    La preuve part du dernier retrait que la base a, et qui doit être le même dans le journal : la
+    relecture ne grandit pas avec l'âge de l'instance.
     """
     with _lock:
-        head = _read("head")
-        have = transaction(lambda conn, meta: meta["withdrawals"], durable=False)
+        try:
+            head = _read("head")
+        except MetadataUnavailable as exc:
+            if not without_proof or exc.reason != "personal_journal_erased":
+                raise
+            head = None
+        have, copied = transaction(lambda conn, meta: (meta["withdrawals"], conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM vault_personal.withdrawals WHERE instance_id=%s AND journaled_at IS NOT NULL) AS some",
+            (store._instance(),)).fetchone()["some"]), durable=False)
         known = head["n"] if head else 0
         missing = []
         if not without_proof:
-            if head is None and have:
+            if head is None and copied:
                 raise Refused(409, "journal_missing", "Journal des retraits introuvable")
-            for n in range(1, known + 1) if known > have else ():
+            for n in range(max(have, 1), known + 1) if known > have else ():
                 entry = _read(str(n))
                 if entry is None:
                     raise Refused(409, "journal_incomplete", f"Retrait {n} absent du journal")
@@ -206,11 +247,13 @@ def reopen(*, without_proof=False):
             if missing and _digest(missing[-1][1]) != head["digest"]:
                 raise Refused(409, "journal_incomplete", "La fin du journal ne correspond pas à son dernier numéro")
         # Retraits copiés sans que la tête ait suivi : ils comptent aussi, et leurs numéros sont pris.
-        taken = max(known, have) if without_proof else known
-        while (entry := _read(str(taken + 1))) is not None:
+        # Sans preuve, le journal peut avoir des trous ou des entrées effacées : aucun numéro n'est repris.
+        taken = max(known, have, *_numbers()) if without_proof else known
+        while not without_proof and (entry := _read(str(taken + 1))) is not None:
             taken += 1
-            if not without_proof:
-                missing.append((taken, entry["event"]))
+            missing.append((taken, entry["event"]))
+        if not without_proof and head is None and max(_numbers(), default=0) > taken:
+            raise Refused(409, "journal_incomplete", "Le début du journal des retraits a disparu")
 
         def run(conn, meta):
             replayed = 0

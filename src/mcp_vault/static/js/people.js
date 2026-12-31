@@ -127,10 +127,10 @@ async function selectPerson(id) {
 
     el.innerHTML = panel('Compte', details, actions) +
         panel('Postes', table(['Nom', 'Système', 'Ajouté le', 'Vu le', ''], deviceRows, 'Aucun poste.')) +
-        panel('Récupération', table(['Demandée le', 'Par', 'Motif', 'État', ''], recoveryRows, 'Aucune demande.') +
-            '<p class="panel-body help-text">Il faut deux approbations de personnes distinctes, puis les porteurs de parts. La personne est toujours prévenue.</p>',
+        panel('Récupération', (recoveries.length >= 50 ? '<p class="panel-body help-text">Les 50 dernières demandes.</p>' : '') + table(['Demandée le', 'Par', 'Motif', 'État', ''], recoveryRows, 'Aucune demande.') +
+            '<p class="panel-body help-text">Il faut deux approbations de personnes distinctes, puis les porteurs de parts. La personne est prévenue à sa prochaine synchronisation ; une personne suspendue ou sans poste ne l’est pas.</p>',
             person.status === 'closed' ? '' : `<button type="button" ${act('openRecovery', id)}>Demander une récupération</button>`) +
-        panel('Historique', table(['Date', 'Événement', 'Auteur'], eventRows, 'Aucun événement.'));
+        panel('Historique', (events.length >= 100 ? '<p class="panel-body help-text">Les 100 derniers événements.</p>' : '') + table(['Date', 'Événement', 'Auteur'], eventRows, 'Aucun événement.'));
 }
 
 /* ─── Actions ─── */

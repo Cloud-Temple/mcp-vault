@@ -76,6 +76,17 @@ impl Item {
     }
 
     /// Prépare l'enregistrement : garde les mots de passe remplacés par rapport à `before`.
+    /// Les deux fiches ne diffèrent que par ce que l'historique sait garder.
+    pub fn same_but_passwords(&self, other: &Self) -> bool {
+        let rest = |item: &Self| {
+            let mut item = item.clone();
+            item.fields.retain(|f| f.name != "password");
+            (item.history, item.replaces, item.updated_at) = (Vec::new(), Vec::new(), String::new());
+            item
+        };
+        rest(self) == rest(other)
+    }
+
     pub fn succeed(&mut self, before: Option<&Item>, now: &str) {
         self.updated_at = now.into();
         if let Some(before) = before {

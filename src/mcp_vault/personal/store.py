@@ -294,7 +294,9 @@ def _erase(conn, person):
 
 # ── Appareils ────────────────────────────────────────────────────────────────
 
-_CLOSED_CODE = Refused(403, "invitation_invalid", "Invitation inconnue, expirée ou déjà utilisée")
+def _closed_code():
+    # Toujours une exception neuve : relevée, une instance partagée garderait chaque requête en mémoire.
+    return Refused(403, "invitation_invalid", "Invitation inconnue, expirée ou déjà utilisée")
 
 
 def enroll(code_hash, device_id, token_hash, name, platform):
@@ -304,23 +306,23 @@ def enroll(code_hash, device_id, token_hash, name, platform):
         owner = conn.execute("SELECT principal_id::text FROM vault_personal.invitations WHERE instance_id=%s AND code_hash=%s",
                              (_instance(), code_hash)).fetchone()
         if not owner:
-            raise _CLOSED_CODE
+            raise _closed_code()
         person = _principal(conn, owner["principal_id"])
         row = conn.execute("SELECT invitation_id::text,device_id::text,created_by,"
                            "expires_at>clock_timestamp() AS valid,revoked_at FROM vault_personal.invitations "
                            "WHERE instance_id=%s AND code_hash=%s FOR UPDATE", (_instance(), code_hash)).fetchone()
         if not row or row["revoked_at"]:
-            raise _CLOSED_CODE
+            raise _closed_code()
         if person["status"] != "active":
-            raise _CLOSED_CODE
+            raise _closed_code()
         if row["device_id"]:
             known = conn.execute("SELECT token_hash,revoked_at FROM vault_personal.devices WHERE instance_id=%s "
                                  "AND device_id=%s", (_instance(), row["device_id"])).fetchone()
             if row["device_id"] != device_id or known["token_hash"] != token_hash or known["revoked_at"]:
-                raise _CLOSED_CODE
+                raise _closed_code()
             return _welcome(conn, meta, person)
         if not row["valid"]:
-            raise _CLOSED_CODE
+            raise _closed_code()
         active = conn.execute("SELECT count(*) AS n FROM vault_personal.devices WHERE instance_id=%s AND principal_id=%s "
                               "AND revoked_at IS NULL", (_instance(), person["principal_id"])).fetchone()["n"]
         if active >= MAX_DEVICES:
@@ -509,12 +511,14 @@ def rekey(token_hash, expected_generation, key_record, wrapped):
             if changed != len(wrapped):
                 raise MetadataUnavailable("personal_rekey_incomplete")
         # Chaque fiche reçoit un nouveau numéro de changement : les autres postes la relisent.
+        # Sauf une fiche purgée, qui n'a plus de clé : renumérotée, elle ferait relire tout le coffre aux postes
+        # à jour le jour où son marqueur, déjà ancien, disparaît.
         conn.execute("WITH o AS (SELECT item_id,row_number() OVER (ORDER BY change_seq) AS k FROM vault_personal.items "
-                     "WHERE instance_id=%s AND vault_id=%s) UPDATE vault_personal.items i SET change_seq=%s+o.k FROM o "
+                     "WHERE instance_id=%s AND vault_id=%s AND state<>'purged') UPDATE vault_personal.items i SET change_seq=%s+o.k FROM o "
                      "WHERE i.instance_id=%s AND i.vault_id=%s AND i.item_id=o.item_id",
                      (*vault, person["seq"], *vault))
         conn.execute("UPDATE vault_personal.principals SET key_record=%s,key_generation=%s,rekey_wanted=false,"
-                     "seq=seq+(SELECT count(*) FROM vault_personal.items WHERE instance_id=%s AND vault_id=%s) "
+                     "seq=seq+(SELECT count(*) FROM vault_personal.items WHERE instance_id=%s AND vault_id=%s AND state<>'purged') "
                      "WHERE instance_id=%s AND principal_id=%s",
                      (_json(key_record), key_record["generation"], *vault, _instance(), person["principal_id"]))
         event(conn, "rekeyed", "device_" + device["device_id"], org_id=person["org_id"],
@@ -550,6 +554,10 @@ def write_item(token_hash, item_id, request):
             if seen["digest"] != digest:
                 raise Refused(409, "mutation_reused", "Identifiant d'écriture déjà utilisé pour un autre contenu")
             return seen["result"]
+        # Numéro oublié depuis (180 jours), mais version toujours là : la clé primaire refuserait à chaque essai.
+        if conn.execute("SELECT 1 FROM vault_personal.versions WHERE instance_id=%s AND vault_id=%s AND mutation_id=%s",
+                        (*vault, mutation_id)).fetchone():
+            raise Refused(409, "mutation_reused", "Écriture déjà reçue : synchroniser")
         if not person["key_generation"]:
             raise Refused(409, "vault_not_ready", "Le coffre n'a pas encore de clé")
         if request["generation"] != person["key_generation"]:

@@ -142,7 +142,7 @@ impl AccountKey {
         Ok(Self(random()?))
     }
 
-    /// `MV1-XXXXX-…` : 128 bits et une somme de contrôle de 19 bits contre les fautes de frappe.
+    /// `MV1-XXXXX-…` : 128 bits et une somme de contrôle de 24 bits contre les fautes de frappe.
     pub fn to_text(&self) -> Zeroizing<String> {
         let sum = Sha256::digest(context("account-key-checksum", &[&self.0]));
         let mut raw = Zeroizing::new([0u8; 19]);
@@ -343,8 +343,8 @@ impl Identity {
         SigningKey::from_bytes(&self.signing)
     }
 
-    /// Clé des données gardées sur le poste seulement (brouillons, jeton d'appareil).
-    /// Indépendante de la clé du coffre, qui peut changer pendant qu'un brouillon attend.
+    /// Clé des données gardées sur le poste seulement : modifications en attente et propositions.
+    /// Indépendante de la clé du coffre, qui peut changer pendant qu'une modification attend.
     pub fn local_key(&self) -> Secret {
         Secret(self.exchange).derive("local")
     }

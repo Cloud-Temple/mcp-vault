@@ -50,7 +50,8 @@ pour ajouter un autre poste n'est valable que dix minutes.
 
 Le lien porte l'empreinte de la clé de récupération. Un serveur compromis pourrait en fournir une autre et
 lire les futurs coffres : **comparez-la à celle notée pendant la cérémonie avant d'envoyer le lien**, et
-transmettez-le par un canal où vous reconnaissez la personne.
+transmettez-le par un canal où la personne vous reconnaît. Pour elle, tout repose sur l'origine du lien :
+l'application montre l'adresse du serveur et la clé de récupération **d'après ce lien**.
 
 Pour un deuxième poste, la personne crée elle-même l'invitation depuis un poste déjà ouvert.
 
@@ -59,21 +60,25 @@ Pour un deuxième poste, la personne crée elle-même l'invitation depuis un pos
 | Situation | Geste | Effet |
 |---|---|---|
 | Poste perdu ou volé | La personne ou un administrateur le retire | Il ne se synchronise plus. **Sa copie chiffrée reste sur le disque** : changer les mots de passe importants |
+| Coffre ouvert par un tiers | Suspendre, recréer une personne, changer les mots de passe chez leurs émetteurs | Retirer le poste ne suffit pas : les clés de la personne ne sont jamais renouvelées |
+| Jeton d'un poste volé seul | Retirer le poste | Il ne permet pas de lire. Il permet d'effacer, d'encombrer ou de remplacer les clés déposées sur le serveur : les autres postes l'affichent et gardent leurs copies |
 | Départ | `person suspend` ou **Suspendre** | Tous les postes coupés tout de suite, coffre effacé 90 jours plus tard |
 | Retour avant 90 jours | **Rétablir**, puis inviter | Le coffre revient ; mot de passe maître et clé de compte toujours nécessaires |
 | Litige en cours | **Geler la clôture** | Le coffre suspendu n'est pas effacé |
 | Mot de passe maître ou clé de compte oubliés, aucun poste ouvert | Récupération | Personne d'autre ne peut les retrouver |
 
 Si une action répond « copie de sécurité en attente », elle est appliquée mais une restauration ancienne
-pourrait l'annuler : vérifier OpenBao, l'écriture est retentée seule.
+pourrait l'annuler : vérifier OpenBao. La copie est retentée chaque minute et à l'arrêt du service.
 
 ## Récupérer un coffre
 
 1. Un administrateur demande la récupération, avec un motif.
 2. **Deux autres** administrateurs l'approuvent. Les trois jetons doivent être nominatifs : le serveur distingue
-   des jetons, pas des visages.
+   des jetons, pas des visages. Un administrateur peut créer des jetons : seule la relecture du journal montre
+   qu'une même personne en a utilisé plusieurs.
 3. Un administrateur télécharge l'export, chiffré, dans les 24 heures.
-4. Les porteurs l'ouvrent sur un poste isolé avec `mcp-vault-sequestre recuperer`.
+4. Les porteurs l'ouvrent sur un poste isolé avec `mcp-vault-sequestre recuperer`. Le résultat **n'est pas une
+   preuve** de ce que la personne a écrit : rien n'y authentifie l'auteur des fiches.
 5. Le fichier en clair est effacé le jour même.
 
 La personne est prévenue sur ses postes, et chaque étape est au journal.
@@ -112,6 +117,8 @@ Après restauration de la base, les coffres personnels restent fermés s'il manq
    - un poste ajouté depuis la sauvegarde n'est plus reconnu. Avant de l'oublier pour le relier, recopier les fiches
      qui ne sont que là : **l'oubli les efface** ;
    - les demandes de récupération ouvertes sont annulées et à refaire ;
+   - une fiche effacée depuis la sauvegarde ne revient pas, un changement de clé est refait par le premier poste
+     synchronisé ;
    - une récupération téléchargée depuis la sauvegarde ne leur est plus signalée, et sa trace d'audit est perdue avec
      le reste de la base. Seule une copie externe de l'audit la garde.
 

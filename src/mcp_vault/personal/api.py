@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 
 from ..async_offload import run_blocking
 from ..auth.bearer import bearer_token
@@ -105,7 +106,8 @@ async def _device_route(scope, receive):
     if not path.startswith(PREFIX):
         raise Refused(404, "not_found", "Introuvable")
     route = path[len(PREFIX):]
-    await run_blocking(journal.gate)
+    leaving = method == "DELETE" and re.fullmatch("devices/" + _UUID, route)
+    await run_blocking(lambda: journal.gate(withdrawal=bool(leaving)))
 
     if (method, route) == ("POST", "enroll"):
         body = v.exact(await read_json(scope, receive, 8192), ("code", "device_id", "token_hash", "name", "platform"))
@@ -144,18 +146,21 @@ async def _device_route(scope, receive):
         body = v.exact(await read_json(scope, receive, MAX_REKEY_BODY), ("expected_generation", "key_record", "wrapped"))
         if not isinstance(body["wrapped"], dict):
             v.invalid("wrapped : objet attendu")
-        for mutation_id, wrapped in body["wrapped"].items():
-            v.identifier(mutation_id, "mutation_id")
-            v.wrapped_key(wrapped)
+
+        def check():
+            for mutation_id, wrapped in body["wrapped"].items():
+                v.identifier(mutation_id, "mutation_id")
+                v.wrapped_key(wrapped)
+        # Jusqu'à 60 000 clés : hors de la boucle, qui sert aussi tous les autres.
+        await run_blocking(check)
         return await run_blocking(store.rekey, who, v.integer(body["expected_generation"], "expected_generation", 1, 2**31 - 1),
                                   v.key_record(body["key_record"]), body["wrapped"])
     if (method, route) == ("GET", "devices"):
         return await run_blocking(store.list_devices, who)
     if (method, route) == ("POST", "devices/invitation"):
         return await run_blocking(store.invite_device, who)
-    match = re.fullmatch("devices/" + _UUID, route)
-    if match and method == "DELETE":
-        return await _withdrawal(store.revoke_own_device, who, match[1])
+    if leaving:
+        return await _withdrawal(store.revoke_own_device, who, leaving[1])
     raise Refused(404, "not_found", "Introuvable")
 
 
@@ -225,7 +230,8 @@ async def _admin(fn, *args):
 async def _admin_route(tool, ids, scope, receive, token_info):
     actor, name = _actor(token_info)
     body = await read_json(scope, receive, 65536) if scope["method"] == "POST" else {}
-    await run_blocking(journal.gate)
+    cuts = tool in {"personal_person_suspend", "personal_device_revoke"}
+    await run_blocking(lambda: journal.gate(withdrawal=cuts))
     if tool == "personal_org_list":
         return await _admin(store.list_orgs)
     if tool == "personal_org_create":
@@ -265,14 +271,20 @@ async def _admin_route(tool, ids, scope, receive, token_info):
 
 # ── Entretien périodique ─────────────────────────────────────────────────────
 
+FLUSH_SECONDS, MAINTAIN_SECONDS = 60, 3600
 _task = None
 
 
 async def _maintenance():
+    """Chaque minute, les retraits non confirmés ; chaque heure, le reste."""
+    due = 0.0
     while True:
         try:
             await run_blocking(journal.gate)
-            done = await run_blocking(store.maintain)
+            done = {}
+            if time.monotonic() >= due:
+                done = await run_blocking(store.maintain)
+                due = time.monotonic() + MAINTAIN_SECONDS
             await run_blocking(journal.flush)
             if any(done.values()):
                 logger.info("Coffres personnels : %(purged)d fiches purgées, %(closed)d comptes clos", done)
@@ -282,7 +294,7 @@ async def _maintenance():
             pass  # Service fermé : déjà journalisé par gate().
         except Exception as exc:
             logger.warning("Entretien des coffres personnels reporté (%s)", type(exc).__name__)
-        await asyncio.sleep(3600)
+        await asyncio.sleep(FLUSH_SECONDS)
 
 
 def start():
@@ -298,3 +310,5 @@ async def stop():
     if task and not task.done():
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        # Dernière occasion d'inscrire un retrait dans la sauvegarde qui va partir.
+        await run_blocking(journal.flush)

@@ -89,7 +89,8 @@ fn no_clipboard(error: arboard::Error) -> Error {
 }
 
 impl Clipboard for SystemClipboard {
-    /// Marqué confidentiel : ni historique, ni synchronisation entre appareils.
+    /// Marqué confidentiel. Windows : ni historique, ni synchronisation. macOS : une demande que respectent les
+    /// gestionnaires d'historique ; le presse-papiers universel peut tout de même passer sur un autre appareil.
     #[cfg(not(target_os = "linux"))]
     fn copy(&self, text: &str) -> Result<()> {
         let mut board = arboard::Clipboard::new().map_err(no_clipboard)?;

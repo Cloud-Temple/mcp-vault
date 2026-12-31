@@ -4,7 +4,7 @@
 //! l'empreinte du séquestre évite de mélanger les parts de deux organisations.
 
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::crypto::{CryptoError, Result, fingerprint, public_key};
 
@@ -55,15 +55,14 @@ struct Share {
 }
 
 fn parse(text: &str) -> Result<Share> {
-    let mut clean: String = text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_uppercase();
-    let raw = clean
-        .strip_prefix(PREFIX)
-        .and_then(|b| data_encoding::BASE32_NOPAD.decode(b.replace('0', "O").replace('1', "I").as_bytes()).ok())
-        .map(Zeroizing::new);
-    clean.zeroize();
-    let raw = raw.ok_or(CryptoError::Malformed)?;
+    // Le préfixe contient un vrai 1 ; après lui, 0 et 1 sont des fautes de lecture.
+    let clean: Zeroizing<String> =
+        Zeroizing::new(text.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect());
+    let body = clean.strip_prefix(PREFIX).ok_or(CryptoError::Malformed)?;
+    let body: Zeroizing<String> = Zeroizing::new(body.chars().map(|c| match c { '0' => 'O', '1' => 'I', other => other }).collect());
+    let raw = Zeroizing::new(data_encoding::BASE32_NOPAD.decode(body.as_bytes()).map_err(|_| CryptoError::Malformed)?);
     let (body, sum) = raw.split_last_chunk::<4>().ok_or(CryptoError::Malformed)?;
-    if body.len() != 1 + 4 + 33 || checksum(body) != *sum {
+    if body.len() != 1 + 4 + 33 || checksum(body) != *sum || !(2..=16).contains(&body[0]) {
         return Err(CryptoError::Malformed);
     }
     Ok(Share {
@@ -73,9 +72,10 @@ fn parse(text: &str) -> Result<Share> {
     })
 }
 
-/// Vérifie une part à la saisie ; rend le nombre de parts nécessaires.
-pub fn check(text: &str) -> Result<u8> {
-    parse(text).map(|share| share.threshold)
+/// Vérifie une part à la saisie : bien recopiée, et de cette clé. Rend le nombre de parts nécessaires.
+pub fn check(text: &str, public: &[u8; 32]) -> Result<u8> {
+    let share = parse(text)?;
+    if share.tag == tag(public) { Ok(share.threshold) } else { Err(CryptoError::Parameters) }
 }
 
 /// Reconstitue la clé privée et vérifie qu'elle correspond à `public`.

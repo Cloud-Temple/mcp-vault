@@ -97,7 +97,7 @@ fn spoken(recipe: &Recipe) -> Result<Zeroizing<String>> {
 /// 0 (à éviter) à 4 (très fort), selon zxcvbn.
 pub fn strength(password: &str, context: &[&str]) -> u8 {
     // Au-delà, l'estimation coûte cher et la réponse ne change plus.
-    let head: String = password.chars().take(72).collect();
+    let head: Zeroizing<String> = Zeroizing::new(password.chars().take(72).collect());
     u8::from(zxcvbn::zxcvbn(&head, context).score())
 }
 

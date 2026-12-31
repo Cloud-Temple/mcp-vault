@@ -19,9 +19,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::{AccountKey, Bundle, Identity, ItemContext, KdfParameters, SealedItem, Secret, VaultKey, decode, encode, unlock_key};
-use crate::enroll::{API, Account, Invitation, Keys, brief, call, refusal};
+use crate::enroll::{API, Account, Invitation, Keys, brief, call, not_opened, refusal};
 use crate::error::{Error, Result};
 use crate::generator::strength;
+use crate::import::MAX_ITEMS;
 use crate::model::{Item, fold};
 use crate::remote::Remote;
 
@@ -102,7 +103,11 @@ impl Row {
             "purged" => ids.is_empty(),
             _ => false,
         };
-        sound && self.branches.len() <= MAX_BRANCHES && ids.len() == self.versions().count()
+        // Hors de ces bornes, le serveur, une fois sain, refuserait pour toujours ce qu'on lui en renvoie.
+        let numbered = |revision: u64| (1..=1 << 62).contains(&revision);
+        let usable = numbered(self.revision)
+            && self.versions().all(|v| v.parent_revision.is_none_or(numbered) && decode(&v.wrapped_key).is_ok_and(|k| k.len() == 60));
+        sound && usable && self.branches.len() <= MAX_BRANCHES && ids.len() == self.versions().count()
     }
 }
 
@@ -147,6 +152,9 @@ pub struct Opened {
     pub item: Item,
     pub tag: Uuid,
     pub base: Option<Revision>,
+    /// En corbeille quand elle a été ouverte : une suppression arrivée depuis n'emporte pas la modification.
+    #[serde(default)]
+    pub trashed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -254,9 +262,16 @@ pub fn now() -> String {
     OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default()
 }
 
-/// Une modification faite pendant l'envoi `id` le continue, elle ne le concurrence pas.
-fn continue_from(tx: &Transaction, item_id: Uuid, id: i64, revision: &Revision) -> Result<()> {
-    tx.execute("UPDATE outbox SET base=?3 WHERE item_id=?1 AND id>?2 AND request IS NULL", params![item_id.to_string(), id, text(revision)])?;
+/// Une modification faite par-dessus l'envoi `id` le continue. Faite depuis une version plus ancienne, elle
+/// ne le nomme pas : elle garde son point de départ, et le serveur en fait un conflit.
+fn continue_from(tx: &Transaction, open: &Open, item_id: Uuid, id: i64, revision: &Revision) -> Result<()> {
+    let queue = outbox(tx, Some(item_id))?;
+    let Some(sent) = queue.iter().find(|p| p.id == id).map(|p| p.mutation_id) else { return Ok(()) };
+    for next in queue.iter().filter(|p| p.id > id && p.request.is_none()) {
+        if open.open_draft(item_id, &next.draft).is_some_and(|item| item.replaces.contains(&sent)) {
+            tx.execute("UPDATE outbox SET base=?2 WHERE id=?1", params![next.id, text(revision)])?;
+        }
+    }
     Ok(())
 }
 
@@ -278,6 +293,12 @@ fn discard(path: &Path) {
             _ => {}
         }
     }
+}
+
+/// Le droit d'écrire est pris dès le début : une transaction qui lit d'abord échouerait aussitôt, sans attendre
+/// son tour, si la base est occupée à ce moment.
+fn begin(db: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    Ok(rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?)
 }
 
 fn open_db(path: &Path) -> Result<Connection> {
@@ -316,7 +337,7 @@ fn check(item: &Item) -> Result<()> {
     if item.title.trim().is_empty() {
         return Err(Error::invalid("Un titre est nécessaire"));
     }
-    if text(item).len() - text(&item.replaces).len() - item.updated_at.len() > 188 * 1024 {
+    if Zeroizing::new(text(item)).len() - text(&item.replaces).len() - item.updated_at.len() > 188 * 1024 {
         return Err(Error::invalid("Fiche trop volumineuse (188 Kio au plus)"));
     }
     Ok(())
@@ -401,27 +422,27 @@ impl Open {
     }
 
     /// Ce que la personne voit : sa dernière modification, sinon la version du serveur.
-    fn effective(&self, db: &Connection, vault: Uuid, id: Uuid) -> Result<Option<(Opened, bool)>> {
+    fn effective(&self, db: &Connection, vault: Uuid, id: Uuid) -> Result<Option<Opened>> {
         let row = row(db, id)?;
         if let Some(last) = outbox(db, Some(id))?.pop() {
             let item = self.open_draft(id, &last.draft).ok_or_else(|| Error::Storage("modification locale illisible".into()))?;
             let base = last.done.or(last.base);
-            return Ok(Some((Opened { item, tag: last.mutation_id, base }, last.trashed)));
+            return Ok(Some(Opened { item, tag: last.mutation_id, base, trashed: last.trashed }));
         }
         let Some(row) = row else { return Ok(None) };
         let Some(current) = &row.current else { return Ok(None) };
         // Une fiche illisible reste visible, pour qu'on sache qu'elle existe.
         let item = current.open(&self.key, vault, id).unwrap_or_else(|| Item { kind: "unreadable".into(), title: "Fiche illisible".into(), ..Default::default() });
-        Ok(Some((Opened { item, tag: current.mutation_id, base: Some((row.epoch, row.revision)) }, current.state != "live")))
+        Ok(Some(Opened { item, tag: current.mutation_id, base: Some((row.epoch, row.revision)), trashed: current.state != "live" }))
     }
 
     fn refresh(&mut self, db: &Connection, vault: Uuid, id: Uuid) -> Result<()> {
-        let Some((opened, trashed)) = self.effective(db, vault, id)? else {
+        let Some(opened) = self.effective(db, vault, id)? else {
             self.items.remove(&id);
             return Ok(());
         };
         let waiting = outbox(db, Some(id))?;
-        let item = opened.item;
+        let (item, trashed) = (opened.item, opened.trashed);
         let summary = Summary {
             id,
             subtitle: item.subtitle(),
@@ -456,23 +477,36 @@ impl Inner {
         self.open.as_ref().ok_or(Error::Locked)
     }
 
+    /// Au-delà, le serveur refuserait la fiche, que plus rien ne permettrait de retirer d'ici.
+    fn room_for(&self, more: usize) -> Result<()> {
+        let count: i64 = self.db.query_row("SELECT count(*) FROM (SELECT item_id FROM items UNION SELECT item_id FROM outbox)", [], |r| r.get(0))?;
+        if count as usize + more > MAX_ITEMS {
+            return Err(Error::invalid(format!("Un coffre contient {MAX_ITEMS} fiches au plus, corbeille comprise")));
+        }
+        Ok(())
+    }
+
     /// Écrit dans la base seulement : à l'appelant de rafraîchir la liste, une fois tout enregistré.
     fn write(&self, id: Uuid, mut item: Item, trashed: bool, from: Option<&Opened>) -> Result<()> {
         let (open, vault) = (self.opened()?, self.account()?.vault_id);
-        let before = open.effective(&self.db, vault, id)?.map(|(o, _)| o);
-        item.succeed(before.as_ref().map(|b| &b.item), &now());
+        let before = open.effective(&self.db, vault, id)?;
         let unchanged = before.as_ref().map(|b| b.tag) == from.map(|f| f.tag);
+        let last = outbox(&self.db, Some(id))?.pop();
+        // Jamais envoyée, la version remplacée ici n'est connue de personne : la nommer finirait, après
+        // assez de modifications hors ligne, par chasser de la liste celle que les autres postes ont.
+        let unknown = last.as_ref().filter(|last| unchanged && last.request.is_none()).map(|last| last.mutation_id);
         // Seulement ce que la personne avait sous les yeux, jamais une version arrivée entre-temps.
-        if let Some(parent) = if unchanged { before.as_ref() } else { from } {
-            item.replace(parent.item.replaces.iter().copied().chain([parent.tag]).collect::<Vec<_>>());
+        let parent = if unchanged { before.as_ref() } else { from };
+        item.succeed(parent.map(|p| &p.item), &now());
+        if let Some(parent) = parent {
+            item.replace(parent.item.replaces.iter().copied().chain([parent.tag]).filter(|tag| Some(*tag) != unknown).collect::<Vec<_>>());
         }
         check(&item)?;
-        let last = outbox(&self.db, Some(id))?.pop();
         let draft = open.seal_draft(id, &item)?;
         let mutation = Uuid::new_v4().to_string();
         match last {
             // Pas encore envoyée : la modification suivante la remplace.
-            Some(last) if unchanged && last.request.is_none() => {
+            Some(last) if unknown.is_some() => {
                 self.db.execute(
                     "UPDATE outbox SET mutation_id=?2,draft=?3,trashed=?4,error=NULL WHERE id=?1",
                     params![last.id, mutation, draft, trashed],
@@ -501,12 +535,12 @@ impl Vault {
 
     /// Enregistre un compte neuf. Ses clés peuvent n'être pas encore déposées : voir `publish`.
     pub fn install(path: &Path, account: &Account, keys: &Keys, key: &AccountKey, token: &str, keystore: &dyn KeyStore) -> Result<()> {
-        let mut db = open_db(path)?;
+        let db = open_db(path)?;
         if get::<Account>(&db, "account")?.is_some() {
             return Err(Error::invalid("Un compte est déjà enregistré sur ce poste"));
         }
         keystore.save(&DeviceSecrets { account_key: key.to_text(), token: Zeroizing::new(token.to_owned()) })?;
-        let tx = db.transaction()?;
+        let tx = begin(&db)?;
         put(&tx, "keys", keys)?;
         put(&tx, "account", account)?;
         tx.commit()?;
@@ -549,25 +583,34 @@ impl Vault {
     /// ou dormir pendant la dérivation.
     pub fn unlock_if(&self, master: &str, allowed: impl FnOnce() -> bool) -> Result<()> {
         let key = AccountKey::parse(&self.secrets()?.account_key).map_err(|_| Error::Storage("clé de compte illisible".into()))?;
-        let (account, keys, previous) = {
+        let read = |inner: &Inner| Ok::<_, Error>((inner.keys()?, get::<Keys>(&inner.db, "previous_keys")?));
+        let (account, (mut keys, mut previous)) = {
             let inner = self.lock_inner();
-            (inner.account()?, inner.keys()?, get::<Keys>(&inner.db, "previous_keys")?)
+            (inner.account()?, read(&inner)?)
         };
         // Hors du verrou : la dérivation prend volontairement du temps.
         let attempt = |keys: &Keys| -> Result<Identity> {
             let unlock = unlock_key(master, &key, &account.owner(), &keys.bundle.kdf)?;
-            Identity::open(&keys.bundle, &unlock, &account.owner()).map_err(|_| Error::WrongPassword)
+            Identity::open(&keys.bundle, &unlock, &account.owner()).map_err(not_opened)
         };
-        let (identity, current) = match (attempt(&keys), &previous) {
-            (Ok(identity), _) => (identity, true),
-            // Mot de passe changé sur un autre poste : l'ancien ouvre encore la copie locale,
-            // sinon un serveur malveillant pourrait fermer ce coffre à sa propriétaire.
-            (Err(error), Some(previous)) => (attempt(previous).map_err(|_| error)?, false),
-            (Err(error), None) => return Err(error),
+        let (identity, current, vault_key, mut inner) = loop {
+            let (identity, current) = match (attempt(&keys), &previous) {
+                (Ok(identity), _) => (identity, true),
+                // Mot de passe changé sur un autre poste : l'ancien ouvre encore la copie locale,
+                // sinon un serveur malveillant pourrait fermer ce coffre à sa propriétaire.
+                (Err(error), Some(previous)) => (attempt(previous).map_err(|_| error)?, false),
+                (Err(error), None) => return Err(error),
+            };
+            let vault_key = VaultKey::open(&keys.key_record, &identity, &account.owner(), &account.escrow()?)
+                .map_err(|_| Error::Alert("la clé du coffre n'est pas signée par vous".into()))?;
+            let inner = self.lock_inner();
+            // Une autre ouverture a pu synchroniser pendant la dérivation, et recevoir une nouvelle clé.
+            let now = read(&inner)?;
+            if now == (keys.clone(), previous.clone()) {
+                break (identity, current, vault_key, inner);
+            }
+            (keys, previous) = now;
         };
-        let vault_key = VaultKey::open(&keys.key_record, &identity, &account.owner(), &account.escrow()?)
-            .map_err(|_| Error::Alert("la clé du coffre n'est pas signée par vous".into()))?;
-        let mut inner = self.lock_inner();
         if !allowed() {
             return Err(Error::Locked);
         }
@@ -633,7 +676,7 @@ impl Vault {
         let inner = self.lock_inner();
         let vault = inner.account()?.vault_id;
         let found = inner.opened()?.effective(&inner.db, vault, id)?;
-        found.map(|(opened, _)| opened).ok_or_else(|| Error::invalid("Fiche inconnue"))
+        found.ok_or_else(|| Error::invalid("Fiche inconnue"))
     }
 
     pub fn branches(&self, id: Uuid) -> Result<Vec<Branch>> {
@@ -681,8 +724,17 @@ impl Vault {
 
     pub fn dismiss_notice(&self, id: &str) -> Result<()> {
         let inner = self.lock_inner();
+        inner.opened()?;
         let mut notices: Vec<Notice> = get(&inner.db, "notices")?.unwrap_or_default();
         notices.retain(|n| n.id != id);
+        put(&inner.db, "notices", &notices)
+    }
+
+    /// Avis né sur ce poste, gardé jusqu'à ce que la personne l'écarte.
+    pub fn remind(&self, kind: &str) -> Result<()> {
+        let inner = self.lock_inner();
+        let mut notices: Vec<Notice> = get(&inner.db, "notices")?.unwrap_or_default();
+        notices.push(Notice { id: kind.into(), kind: kind.into(), at: now() });
         put(&inner.db, "notices", &notices)
     }
 
@@ -693,7 +745,7 @@ impl Vault {
         let mut same: BTreeMap<[u8; 32], Vec<Uuid>> = BTreeMap::new();
         for id in ids {
             let Ok(Opened { item, .. }) = self.get(id) else { continue };
-            if item.field("url").is_some_and(|u| u.to_lowercase().starts_with("http://")) {
+            if item.fields.iter().any(|f| f.name == "url" && f.value.trim().to_lowercase().starts_with("http://")) {
                 out.insecure_url.push(id);
             }
             let Some(password) = item.field("password") else { continue };
@@ -709,15 +761,36 @@ impl Vault {
     // ── Modification ─────────────────────────────────────────────────────────
 
     pub fn add(&self, item: Item) -> Result<Uuid> {
+        self.lock_inner().room_for(1)?;
         let id = Uuid::new_v4();
         self.write(id, item, false, None)?;
         Ok(id)
     }
 
+    /// Ajoute tout, ou rien : une panne, une veille ou un arrêt ne laisse pas un import à moitié fait. Rend
+    /// le nombre de fiches ajoutées, et pour chaque fiche refusée son titre et le motif.
+    pub fn add_all(&self, items: Vec<Item>) -> Result<(usize, Vec<String>)> {
+        let mut inner = self.lock_inner();
+        inner.room_for(items.len())?;
+        let tx = begin(&inner.db)?;
+        let (mut added, mut refused) = (Vec::new(), Vec::new());
+        for item in items {
+            let (id, title) = (Uuid::new_v4(), item.title.clone());
+            match inner.write(id, item, false, None) {
+                Ok(()) => added.push(id),
+                Err(Error::Invalid(reason)) => refused.push(format!("{title} : {reason}")),
+                Err(other) => return Err(other),
+            }
+        }
+        tx.commit()?;
+        let count = added.len();
+        inner.refresh(added)?;
+        Ok((count, refused))
+    }
+
     /// `opened` : la fiche telle qu'elle a été lue avant modification.
     pub fn save(&self, id: Uuid, opened: &Opened, item: Item) -> Result<()> {
-        let trashed = self.lock_inner().opened()?.items.get(&id).is_some_and(|s| s.trashed);
-        self.write(id, item, trashed, Some(opened))
+        self.write(id, item, opened.trashed, Some(opened))
     }
 
     pub fn set_trashed(&self, id: Uuid, trashed: bool) -> Result<()> {
@@ -764,7 +837,7 @@ impl Vault {
         let resolves: Vec<Uuid> = dropped.iter().map(|b| b.mutation_id).collect();
         item.replace(replaced.into_iter().chain([current.mutation_id]).chain(resolves.iter().copied()));
         let draft = open.seal_draft(id, &item)?;
-        let tx = inner.db.unchecked_transaction()?;
+        let tx = begin(&inner.db)?;
         for (mutation, item, reason) in &aside {
             open.propose(&tx, id, *mutation, item, reason)?;
         }
@@ -791,13 +864,16 @@ impl Vault {
         let (of, draft) = found.ok_or_else(|| Error::invalid("Proposition inconnue"))?;
         let of = uuid(&of)?;
         let item = open.open_draft(of, &draft).ok_or_else(|| Error::Storage("proposition illisible".into()))?;
-        // Une seule fiche ne peut pas toujours garder tous leurs mots de passe.
-        let target = open.effective(&inner.db, vault, of)?.map(|(opened, _)| opened).filter(|opened| {
+        // À la place de la fiche actuelle seulement si rien ne s'y perd : l'historique garde les mots de
+        // passe, tant qu'il y a la place, mais ni une note, ni une clé, ni un code. Sinon, à côté.
+        let target = open.effective(&inner.db, vault, of)?.filter(|opened| {
             let mut whole = item.clone();
-            whole.absorb(&opened.item, &now(), &item.history) && check(&whole).is_ok()
+            (opened.item.kind == "unreadable" || opened.item.same_but_passwords(&item))
+                && whole.absorb(&opened.item, &now(), &item.history)
+                && check(&whole).is_ok()
         });
         let id = if target.is_some() { of } else { Uuid::new_v4() };
-        let tx = inner.db.unchecked_transaction()?;
+        let tx = begin(&inner.db)?;
         inner.write(id, item, false, target.as_ref())?;
         tx.execute("DELETE FROM proposals WHERE id=?1", [proposal])?;
         tx.commit()?;
@@ -806,7 +882,9 @@ impl Vault {
     }
 
     pub fn dismiss_proposal(&self, proposal: i64) -> Result<()> {
-        self.lock_inner().db.execute("DELETE FROM proposals WHERE id=?1", [proposal])?;
+        let inner = self.lock_inner();
+        inner.opened()?;
+        inner.db.execute("DELETE FROM proposals WHERE id=?1", [proposal])?;
         Ok(())
     }
 
@@ -830,6 +908,9 @@ impl Vault {
         let token = self.secrets()?.token;
         self.publish_keys(&token)?;
         self.pull(&token)?;
+        // Avant tout envoi : une clé à changer est peut-être connue d'un poste retiré, rien de nouveau ne part sous elle.
+        self.restore_bundle(&token)?;
+        self.renew_keys(&token)?;
         // Chaque tour règle au moins un changement de clé ou de conflit survenu entre-temps.
         for _ in 0..4 {
             let (sent, again) = self.push(&token)?;
@@ -900,7 +981,7 @@ impl Vault {
         let mut full = since == 0;
         let mut found: BTreeMap<Uuid, Row> = BTreeMap::new();
         let begun = std::time::Instant::now();
-        let mut weight = 0;
+        let (mut weight, mut resets) = (0, 0_u8);
         let last = loop {
             // Le curseur peut avancer sans fin : le délai d'une requête ne borne pas le parcours.
             if begun.elapsed() > self.pull_limit {
@@ -929,10 +1010,13 @@ impl Vault {
                 }
                 found.insert(row.item_id, row);
             }
-            let cursor = page["cursor"].as_u64().ok_or_else(broken)?;
+            // Le serveur ne relit que 18 chiffres : au-delà, plus aucune lecture n'aboutirait, même une fois sain.
+            let cursor = page["cursor"].as_u64().filter(|c| *c < 10_u64.pow(18)).ok_or_else(broken)?;
             let more = page["more"].as_bool().ok_or_else(broken)?;
             // Sans cette règle, un serveur pourrait faire tourner le poste sans fin.
-            if more && cursor <= since && page["reset"] == false {
+            let reset = page["reset"] == true;
+            resets += u8::from(reset);
+            if resets > 3 || (more && cursor <= if reset { 0 } else { since }) {
                 return Err(broken());
             }
             epoch = Some(serde_json::from_value(page["epoch"].clone()).map_err(|_| broken())?);
@@ -986,7 +1070,7 @@ impl Vault {
                 .map_err(|_| Error::Alert("nouvelle clé de coffre non signée par vous, ou autre clé de séquestre".into()))?
         };
 
-        let tx = db.transaction()?;
+        let tx = begin(db)?;
         let mut notices: Vec<Notice> = get(&tx, "notices")?.unwrap_or_default();
         if restored {
             // Toujours montré : un serveur malveillant pourrait s'en servir pour revenir en arrière.
@@ -1044,8 +1128,13 @@ impl Vault {
         }
         let queue = outbox(&tx, None)?;
         // Création partie sans réponse connue, et absente d'une liste complète : elle a pu être reçue, puis
-        // effacée il y a si longtemps que le serveur a oublié l'une et l'autre.
-        let doubtful: BTreeSet<Uuid> = queue.iter().filter(|w| full && w.request.is_some()).map(|w| w.item_id).collect();
+        // effacée il y a si longtemps que le serveur a oublié l'une et l'autre. Trop récente pour avoir passé
+        // son temps en corbeille, elle n'est simplement jamais arrivée : elle repart.
+        let doubtful: BTreeSet<Uuid> = queue
+            .iter()
+            .filter(|w| full && w.request.is_some() && open.open_draft(w.item_id, &w.draft).is_none_or(|item| Open::expired(&item, cutoff)))
+            .map(|w| w.item_id)
+            .collect();
         for waiting in queue {
             // Accepté : la lecture, toujours postérieure à l'envoi, doit le contenir. L'état du
             // serveur prend alors le relais. Aucun numéro ne fait patienter : le serveur le choisit,
@@ -1064,13 +1153,13 @@ impl Vault {
                     open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, reason)?;
                 }
                 if let Some(now) = present.filter(|r| r.current.as_ref().is_some_and(|v| v.mutation_id == waiting.mutation_id)) {
-                    continue_from(&tx, waiting.item_id, waiting.id, &(now.epoch, now.revision))?;
+                    continue_from(&tx, open, waiting.item_id, waiting.id, &(now.epoch, now.revision))?;
                 }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             } else if (waiting.base.is_some() || doubtful.contains(&waiting.item_id)) && present.is_none() {
                 // Modification d'une fiche qui n'existe plus : elle ne revient que sur demande.
                 if let Some(item) = open.open_draft(waiting.item_id, &waiting.draft) {
-                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, "deleted_elsewhere")?;
+                    open.rescue(&tx, waiting.item_id, waiting.mutation_id, (&item, waiting.trashed), cutoff, if restored { reason } else { "deleted_elsewhere" })?;
                 }
                 tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             }
@@ -1093,7 +1182,14 @@ impl Vault {
         }
         put(&tx, "bundle_to_restore", &older)?;
         put(&tx, "keys", &keys)?;
-        put(&tx, "rekey_wanted", &page["rekey_wanted"].as_bool().unwrap_or(false))?;
+        // Retour à une ancienne clé : un poste retiré l'a peut-être connue. Ce poste le sait par lui-même,
+        // quoi que le serveur demande, et jusqu'à ce que la clé ait changé.
+        let highest = get::<u32>(&tx, "key_highest")?.unwrap_or(0).max(known_keys.key_generation);
+        let behind = keys.key_record != known_keys.key_record && keys.key_generation <= highest;
+        put(&tx, "key_highest", &highest.max(keys.key_generation))?;
+        let own = behind || (get(&tx, "rekey_own")?.unwrap_or(false) && keys.key_record == known_keys.key_record);
+        put(&tx, "rekey_own", &own)?;
+        put(&tx, "rekey_wanted", &(own || page["rekey_wanted"].as_bool().unwrap_or(false)))?;
         put(&tx, "cursor", &cursor)?;
         put(&tx, "notices", &notices)?;
         put(&tx, "notified", &notified)?;
@@ -1183,7 +1279,7 @@ impl Vault {
                             sent = true;
                         }
                         _ => {
-                            let tx = inner.db.unchecked_transaction()?;
+                            let tx = begin(&inner.db)?;
                             tx.execute("UPDATE outbox SET request=NULL,error=?2 WHERE id=?1", params![id, message])?;
                             again |= Self::give_way(&tx, inner.opened()?, item_id, id)?;
                             tx.commit()?;
@@ -1243,14 +1339,16 @@ impl Vault {
         let broken = || Error::Offline("accusé illisible".into());
         let revision: Revision = (
             serde_json::from_value(answer["epoch"].clone()).map_err(|_| broken())?,
-            answer["revision"].as_u64().ok_or_else(broken)?,
+            answer["revision"].as_u64().filter(|r| (1..=1 << 62).contains(r)).ok_or_else(broken)?,
         );
         let applied = answer["outcome"] == "applied";
         let mut inner = self.lock_inner();
-        let tx = inner.db.transaction()?;
+        let Inner { db, open } = &mut *inner;
+        let tx = begin(db)?;
         tx.execute("UPDATE outbox SET accepted=1,done=?2,error=NULL WHERE id=?1", params![id, applied.then(|| text(&revision))])?;
-        if applied {
-            continue_from(&tx, item_id, id, &revision)?;
+        // Verrouillé entre-temps : la prochaine lecture, qui rend cette version, le fera.
+        if let (true, Some(open)) = (applied, open) {
+            continue_from(&tx, open, item_id, id, &revision)?;
         }
         tx.commit()?;
         if inner.open.is_some() { inner.refresh([item_id]) } else { Ok(()) }
@@ -1288,7 +1386,13 @@ impl Vault {
                     return Ok(());
                 }
                 let (open, account, keys) = (inner.opened()?, inner.account()?, inner.keys()?);
-                let next = VaultKey::generate(keys.key_generation + 1)?;
+                // Avec une autre clé que celle des fiches, tout serait rendu illisible.
+                if open.key.generation != keys.key_generation {
+                    return Err(Error::Alert("la clé en mémoire n'est plus celle du coffre : verrouiller, puis rouvrir".into()));
+                }
+                // Au-dessus de toutes celles que ce poste a connues : deux clés ne portent jamais le même numéro.
+                let highest = get::<u32>(&inner.db, "key_highest")?.unwrap_or(0).max(keys.key_generation);
+                let next = VaultKey::generate(highest.checked_add(1).ok_or_else(|| Error::Alert("numéro de clé épuisé".into()))?)?;
                 let record = next.publish(&open.identity, &account.owner(), &account.escrow()?)?;
                 let mut wrapped = BTreeMap::new();
                 for row in rows(&inner.db)? {
@@ -1352,21 +1456,33 @@ impl Vault {
             (inner.account()?, inner.keys()?)
         };
         let identity = Identity::open(&keys.bundle, &unlock_key(old, &key, &account.owner(), &keys.bundle.kdf)?, &account.owner())
-            .map_err(|_| Error::WrongPassword)?;
+            .map_err(not_opened)?;
         let bundle = identity.seal(&unlock_key(new, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, keys.bundle.rank + 1)?;
         let body = json!({"expected_version": keys.bundle_version, "bundle": bundle}).to_string();
-        // Réponse perdue : la relecture dira si le changement a eu lieu.
-        let answer = match call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body)) {
-            Err(Error::Offline(_)) => call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body)),
-            other => other,
-        }?;
+        let mut answer = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
+        if matches!(answer, Err(Error::Offline(_))) {
+            answer = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
+        }
         let inner = self.lock_inner();
-        Self::keep_bundle(&inner, &answer, bundle)?;
+        match answer {
+            Ok(answer) => Self::keep_bundle(&inner, &answer, bundle)?,
+            // Le serveur l'a peut-être reçu. Annoncer un échec ferait oublier à la personne un mot de passe
+            // devenu le bon : le changement vaut ici, et repart à la prochaine synchronisation.
+            Err(Error::Offline(_)) => {
+                let tx = begin(&inner.db)?;
+                put(&tx, "keys", &Keys { bundle, ..keys })?;
+                put(&tx, "bundle_to_restore", &true)?;
+                tx.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
+                return Ok(tx.commit()?);
+            }
+            Err(other) => return Err(other),
+        }
         inner.db.execute("DELETE FROM kv WHERE name IN ('previous_keys','bundle_to_restore')", [])?;
         Ok(())
     }
 
     pub fn devices(&self) -> Result<Value> {
+        self.lock_inner().opened()?;
         let mut answer = call(&*self.remote, "GET", "devices", Some(&self.secrets()?.token), None)?;
         // Vingt postes actifs au plus, et ceux qui ont été retirés.
         if answer["devices"].as_array().is_none_or(|list| list.len() > 2000 || list.iter().any(|d| text(d).len() > 4096)) {

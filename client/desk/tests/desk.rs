@@ -265,8 +265,8 @@ fn verrouillage_par_inactivite_et_apres_une_veille() {
         beat(Duration::from_secs(s));
     }
     assert_eq!(post.stage(), "locked");
-    for command in ["list", "health", "proposals", "account_key", "service_vaults"] {
-        assert_eq!(post.code(command, json!({ "query": "" })), "locked", "{command}");
+    for command in ["list", "health", "proposals", "account_key", "service_vaults", "devices", "device_invite", "notice_dismiss", "proposal_dismiss"] {
+        assert_eq!(post.code(command, json!({ "query": "", "notice": "account_key", "proposal": 1 })), "locked", "{command}");
     }
     // Ce que l'interface lit toute seule ne prouve pas qu'une personne est là ; un geste, si.
     for (command, person) in [("state", false), ("list", false), ("active", true)] {
@@ -665,6 +665,7 @@ fn fermeture_retenue_si_la_copie_ne_s_efface_pas() {
     post.ok("copy", json!({"id": id, "name": "password"}));
     refusals(u32::MAX);
     assert!(!post.desk.may_close());
+    assert!(!post.desk.may_close(), "second clic avant toute explication : il n'accepte rien");
     assert_eq!((post.board.now().as_str(), stuck()), (SECRET, json!(1)));
     assert!(post.desk.may_close(), "la personne insiste");
     post.ok("copy", json!({"id": id, "name": "username"}));
@@ -678,6 +679,29 @@ fn fermeture_retenue_si_la_copie_ne_s_efface_pas() {
     refusals(u32::MAX);
     assert!(!post.desk.may_close());
     refusals(0);
+}
+
+/// Veille pendant la création : la clé n'a pas été montrée. L'avis le rappelle à l'ouverture, une fois.
+#[test]
+fn cle_de_compte_rappelee_tant_qu_elle_n_est_pas_notee() {
+    let post = enrolled();
+    let kinds = || post.ok("state", json!({}))["status"]["notices"].as_array().unwrap().iter().map(|n| n["kind"].clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(), ["account_key"]);
+    post.ok("sync", json!({}));
+    post.ok("lock", json!({}));
+    post.ok("unlock", json!({ "master": MASTER }));
+    assert_eq!(kinds(), ["account_key"], "ni la synchronisation ni une ouverture ne le retirent");
+    post.ok("notice_dismiss", json!({ "notice": "account_key" }));
+    post.ok("sync", json!({}));
+    assert_eq!(kinds(), [""; 0]);
+}
+
+/// Une demande traitée ne laisse pas le mot de passe maître dans la mémoire du programme.
+#[test]
+fn demande_effacee_une_fois_traitee() {
+    let mut args = json!({"master": MASTER, "item": {"fields": [{"value": SECRET}]}, "count": 3});
+    mcp_vault_desk::wipe(&mut args);
+    assert_eq!(args, json!({"master": "", "item": {"fields": [{"value": ""}]}, "count": 3}));
 }
 
 /// La copie survit au verrouillage et à l'oubli du poste : l'avertissement aussi.

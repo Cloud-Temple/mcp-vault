@@ -41,7 +41,9 @@ class Node {
     set textContent(text) { this.children = [String(text)]; }
     all() { return this.children.flatMap((c) => (c instanceof Node ? [c, ...c.all()] : [])); }
     matches(selector) {
-        const last = selector.trim().split(/\s+/).at(-1);
+        const [last, ...above] = selector.trim().split(/\s+/).reverse();
+        // « .search input » : l'ancêtre compte, sinon un autre champ passerait pour celui-ci.
+        if (above.length && !this.parent?.closest(above.reverse().join(' '))) return false;
         const [, tag, id, classes] = /^([a-z]*)(?:#([\w-]+))?((?:\.[\w-]+)*)$/i.exec(last) || [];
         return !!last && (!tag || this.tagName === tag.toUpperCase()) && (!id || this.id === id)
             && (classes || '').split('.').filter(Boolean).every((c) => this.className.split(' ').includes(c));
@@ -67,8 +69,8 @@ const answers = {
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
     service_read: () => ({ password: SECRET }), service_disconnect: () => null, generate: () => 'mot-de-passe', strength: () => 4, settings: () => ({ theme: 'dark', lock_minutes: 10, clipboard_seconds: 30 }), lock: () => { stage = 'locked'; return null; }, copy_text: () => ({ seconds: 30 }), import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
-    enroll: () => ({ exists: false, escrow_checked: true, account: { org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
-    enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; },
+    enroll: () => ({ exists: false, escrow_checked: true, account: { server: 'https://v.test', org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
+    enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; }, notice_dismiss: () => null,
     unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
 };
 let reader = null;          // lecture de fichier en cours
@@ -88,7 +90,7 @@ define('getSelection', () => selected);
 define('requestAnimationFrame', () => {});
 define('setInterval', (fn) => { tick = fn; return 0; });
 define('Event', class {});
-define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
+define('document', { addEventListener: (name, fn) => { heard[name] = fn; }, body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
 define('window', { __TAURI__: { core: { invoke: async (_, { command, args }) => {
     if (['import_run', 'copy_text', 'save', 'settings', 'copy', 'reveal', 'open_url', 'service_read'].includes(command)) sent = args;
     asked.push(command);
@@ -141,6 +143,11 @@ const click = async (text) => {
         await boot();
         await settle();
 
+        // Mauvais lien : la personne revient en arrière, et voit à quel serveur elle se confie.
+        await submit();
+        assert(root.textContent.includes('https://v.test'), 'adresse du serveur absente avant le choix du mot de passe');
+        await click('Retour');
+        assert(root.textContent.includes('Bienvenue'), 'impossible de revenir au lien');
         await submit();          // lien d'invitation
         await submit();          // mot de passe maître
         assert($('#app').textContent.includes(KEY), 'la clé de compte aurait dû être montrée');
@@ -148,7 +155,9 @@ const click = async (text) => {
         await settle();
         assert($('#app').textContent.includes(KEY), 'la surveillance ne doit pas retirer la clé tant que le coffre est ouvert');
         stage = 'locked';        // verrouillage par inactivité, décidé par le programme
-        await tick();
+        // Réveil : le retour de la fenêtre suffit, sans attendre le passage suivant.
+        assert(heard.focus && heard.visibilitychange, 'réveil non surveillé');
+        await heard.visibilitychange();
         await settle();
         assert(!$('#app').textContent.includes(KEY), 'clé de compte affichée sur un poste verrouillé');
         await submit();
@@ -1083,6 +1092,23 @@ const click = async (text) => {
         await first.querySelectorAll('button').find((b) => b.textContent.includes('Importer')).listeners.click({});
         assert.equal(sent.import, 'A', 'l\'aperçu accepté doit être nommé');
 
+        // Fiches refusées : une fenêtre les nomme et reste ; un message fugitif n'aurait donné que leur nombre.
+        for (const refused of [[], ['Banque : trop longue', 'Serveur : trop longue']]) {
+            answers.import_run = () => ({ added: 1, refused });
+            stage = 'unlocked';
+            await boot();
+            await click('Réglages');
+            await click('Choisir un fichier');
+            picked.files = [{ size: 10 }];
+            picked.listeners.change();
+            reader.result = 'data:,AAAA';
+            await reader.onload();
+            await settle();
+            await $('#layer').querySelectorAll('button').find((b) => b.textContent.includes('Importer')).listeners.click({});
+            await settle();
+            for (const text of ['Banque', 'Serveur']) assert.equal($('#layer').textContent.includes(text), refused.length > 0, `fiche refusée non nommée (${text})`);
+        }
+
         // Clé de compte demandée, puis poste oublié : elle ne s'affiche pas sur l'écran d'accueil.
         for (const forgotten of [false, true]) {
             held = null;
@@ -1096,6 +1122,18 @@ const click = async (text) => {
             await settle();
             assert.equal(root.textContent.includes(KEY), !forgotten, forgotten ? 'clé de compte affichée après l\'oubli du poste' : 'témoin : la clé aurait dû s\'afficher');
         }
+
+        // Clé de compte notée : l'avis cesse. Pas avant.
+        stage = 'welcome';
+        await boot();
+        await submit();
+        asked.length = 0;
+        await submit();
+        await submit();
+        assert(!asked.includes('notice_dismiss'), 'avis retiré sans que la clé soit notée');
+        root.querySelectorAll('input').find((n) => n.type === 'checkbox').checked = true;
+        await submit();
+        assert(asked.includes('notice_dismiss') && root.querySelector('nav'), 'clé notée : l\'avis devait cesser et le coffre s\'ouvrir');
     } finally {
         fs.rmSync(folder, { recursive: true });
     }

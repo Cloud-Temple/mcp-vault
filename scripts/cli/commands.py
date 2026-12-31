@@ -43,7 +43,7 @@ def cli(ctx, url, token):
       3. Path-level    — restriction par chemin via allowed_paths dans les policies
     """
     ctx.ensure_object(dict)
-    ctx.obj["url"] = url
+    ctx.obj["url"] = url.rstrip("/")
     ctx.obj["token"] = token
 
 
@@ -1670,7 +1670,7 @@ def mission_binding_purge_cmd(ctx, older_than, dry_run, yes, output_json):
 @click.option("--client", "-c", default="", help="Filtrer par client")
 @click.option("--vault", "-v", default="", help="Filtrer par vault")
 @click.option("--tool", default="", help="Filtrer par outil (wildcards: secret_*)")
-@click.option("--category", default="", help="Filtrer: system|vault|secret|ssh|policy|token")
+@click.option("--category", default="", help="Filtrer: system|vault|secret|ssh|pki|policy|token|audit|personal")
 @click.option("--status", "-s", default="", help="Filtrer: ok|error|created|deleted|denied")
 @click.option("--since", default="", help="Après cette date ISO 8601 (ex: 2026-03-18T10:00:00)")
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")

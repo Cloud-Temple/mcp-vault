@@ -8,7 +8,7 @@ mod platform;
 
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,8 +25,9 @@ use mcp_vault_core::totp::Totp;
 use mcp_vault_core::vault::{Opened, Vault};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use platform::{Clipboard, Keychain, SystemClipboard, SystemKeychain};
 
@@ -83,9 +84,7 @@ pub struct Desk {
     /// Le programme se ferme : plus personne n'effacerait une copie ni ne verrait un effet.
     closing: AtomicBool,
     /// Fermeture retenue parce que le presse-papiers n'a pas pu être effacé.
-    held_open: AtomicBool,
-    /// Nombre de fermetures retenues : l'interface explique chacune.
-    held_count: AtomicU32,
+    held: Mutex<Held>,
     /// Change à chaque connexion ou retrait du jeton de service : seule la dernière demande compte.
     service_turn: Mutex<u64>,
     /// Pendant l'oubli, que le trousseau peut faire attendre : l'état montré, celui d'un poste verrouillé.
@@ -93,6 +92,18 @@ pub struct Desk {
     /// Tenu pendant toute lecture ou tout ajout d'un import.
     importing: Mutex<()>,
 }
+
+/// Fermetures retenues. La suivante n'est accordée qu'une fois l'interface informée de celle-ci : un second
+/// clic, donné pendant que la fenêtre semblait figée, n'accepte rien.
+#[derive(Default)]
+struct Held {
+    since: Option<Instant>,
+    count: u32,
+    told: bool,
+}
+
+/// Interface muette depuis ce délai : la fenêtre ne doit pas devenir impossible à fermer.
+const MUTE: Duration = Duration::from_secs(15);
 
 struct Clock {
     active: Instant,
@@ -123,6 +134,28 @@ fn value(item: impl Serialize) -> Value {
 }
 
 /// Fiche pour l'affichage : les valeurs masquées sont remplacées par leur seule présence.
+struct Digesting(Sha256);
+
+impl std::io::Write for Digesting {
+    fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+        self.0.update(part);
+        Ok(part.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Efface les textes d'une demande une fois traitée : mot de passe maître, clé de compte, fiche, fichier.
+pub fn wipe(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(list) => list.iter_mut().for_each(wipe),
+        Value::Object(map) => map.values_mut().for_each(wipe),
+        _ => {}
+    }
+}
+
 fn masked(item: &Item) -> Value {
     let fields: Vec<Value> = item
         .fields
@@ -169,8 +202,7 @@ impl Desk {
             copied: platform::Copied::default(),
             session: AtomicU64::new(0),
             closing: AtomicBool::new(false),
-            held_open: AtomicBool::new(false),
-            held_count: AtomicU32::new(0),
+            held: Mutex::default(),
             service_turn: Mutex::new(0),
             leaving: Mutex::new(None),
             importing: Mutex::new(()),
@@ -238,11 +270,16 @@ impl Desk {
     /// personne en est avertie. Redemander, c'est accepter de la laisser.
     pub fn may_close(&self) -> bool {
         let cleared = platform::clear_now(&*self.clipboard, &self.copied);
-        let close = self.held_open.swap(!cleared, Ordering::SeqCst) || cleared;
-        if !close {
-            self.held_count.fetch_add(1, Ordering::SeqCst);
+        let mut held = hold(&self.held);
+        let insisted = held.since.is_some_and(|since| held.told || since.elapsed() > MUTE);
+        if cleared || insisted {
+            held.since = None;
+            return true;
         }
-        close
+        if held.since.is_none() {
+            *held = Held { since: Some(Instant::now()), count: held.count + 1, told: false };
+        }
+        false
     }
 
     /// À la fermeture : le fil qui devait effacer la copie s'arrête avec le programme. Les demandes
@@ -353,10 +390,6 @@ impl Desk {
             "enroll" => return self.enroll(args),
             "enroll_create" => return self.enroll_create(session, &secret(args, "master")?),
             "enroll_join" => return self.enroll_join(session, &secret(args, "master")?, &secret(args, "account_key")?),
-            "enroll_cancel" => {
-                *hold(&self.enrollment) = None;
-                Value::Null
-            }
 
             "unlock" => {
                 let vault = self.vault()?;
@@ -493,8 +526,10 @@ impl Desk {
     fn state(&self) -> Result<Value> {
         let mut out = self.stage()?;
         // Sur tout écran, accueil compris : la copie survit au verrouillage et à l'oubli du poste.
-        let stuck = self.held_open.load(Ordering::SeqCst) && platform::pending(&self.copied);
-        out["clipboard_stuck"] = json!(if stuck { self.held_count.load(Ordering::SeqCst) } else { 0 });
+        let mut held = hold(&self.held);
+        let stuck = held.since.is_some() && platform::pending(&self.copied);
+        held.told |= stuck;
+        out["clipboard_stuck"] = json!(if stuck { held.count } else { 0 });
         Ok(out)
     }
 
@@ -549,6 +584,8 @@ impl Desk {
             *hold(&self.problem) = vault.publish().err().map(|e| failure(&e));
         }
         *slot = None;
+        // Retiré quand la personne dit l'avoir notée : une veille ou un arrêt peut sauter l'écran qui la montre.
+        vault.remind("account_key")?;
         self.keep(session, vault, opened)?;
         Ok(json!({ "account_key": key.as_str() }))
     }
@@ -670,7 +707,7 @@ impl Desk {
     fn copy(&self, session: u64, text: Zeroizing<String>) -> Result<Value> {
         let seconds = hold(&self.settings).clipboard_seconds;
         platform::copy_for(self.clipboard.clone(), &self.copied, text, Duration::from_secs(seconds.into()), || self.still(session))?;
-        self.held_open.store(false, Ordering::SeqCst); // autre valeur : la personne n'a pas accepté de la laisser
+        hold(&self.held).since = None; // autre valeur : la personne n'a pas accepté de la laisser
         Ok(json!({ "seconds": seconds }))
     }
 
@@ -694,12 +731,16 @@ impl Desk {
         }
         let bytes = Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| Error::invalid("Fichier illisible"))?);
         let mut found = import::read(&bytes)?;
-        let print = |item: &Item| {
+        // Une empreinte à usage unique : tout le coffre n'est pas recopié en clair pour être comparé.
+        let salt = Uuid::new_v4();
+        let print = |item: &Item| -> [u8; 32] {
             let mut fields: Vec<[&str; 4]> = item.fields.iter().map(|f| [&f.name, &f.label, &f.kind, f.value.as_str()]).collect();
             fields.sort_unstable();
             // Un ancien mot de passe que seule une des deux fiches garde serait perdu.
             let former: std::collections::BTreeSet<&str> = item.history.iter().map(|h| h.value.as_str()).collect();
-            value((&item.kind, &item.title, fields, &item.notes, former)).to_string()
+            let mut digest = Digesting(Sha256::new_with_prefix(salt));
+            serde_json::to_writer(&mut digest, &(&item.kind, &item.title, fields, &item.notes, former)).expect("structure simple");
+            digest.0.finalize().into()
         };
         enum Seen {
             /// Dans le coffre, avec ces étiquettes et ce favori.
@@ -760,15 +801,7 @@ impl Desk {
         let _alone = self.alone()?;
         let accepted = hold(&self.imported).take_if(|(shown, _)| *shown == id);
         let (_, items) = accepted.ok_or_else(|| Error::invalid("Cet aperçu ne vaut plus : choisir de nouveau le fichier"))?;
-        let (mut added, mut refused) = (0, Vec::new());
-        for item in items {
-            let title = item.title.clone();
-            match vault.add(item) {
-                Ok(_) => added += 1,
-                Err(Error::Invalid(reason)) => refused.push(format!("{title} : {reason}")),
-                Err(other) => return Err(other),
-            }
-        }
+        let (added, refused) = vault.add_all(items)?;
         Ok(json!({"added": added, "refused": refused}))
     }
 

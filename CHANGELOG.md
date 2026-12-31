@@ -22,7 +22,7 @@
 
 - `PKI_CSR_DOMAIN` accepte plusieurs domaines, séparés par des virgules, sous la même autorité.
 - Un jeton existant ne signe que pour le premier. Les autres s’accordent par `pki_rules` dans la policy, domaine
-  et usage par usage. Voir `TECHNICAL.md`.
+  et usage par usage. Voir `DESIGN/mcp-vault/TECHNICAL.md`.
 
 ### Pare-feu
 
@@ -32,6 +32,8 @@
 ### Limites connues
 
 - La cryptographie n’a été relue par aucun cryptologue. Les paquets ne sont pas signés.
+- Les clés d’une personne ne sont jamais renouvelées : un coffre ouvert par un tiers doit être recréé.
+- Un coffre récupéré n’est pas une preuve : rien n’authentifie l’auteur des fiches.
 - Pas de SSO, de Touch ID, de Windows Hello, ni de remplissage dans le navigateur.
 - La sauvegarde de PostgreSQL est à prévoir : elle porte maintenant les coffres.
   Voir `docs/coffres-personnels.md`.

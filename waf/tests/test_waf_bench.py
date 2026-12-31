@@ -410,6 +410,24 @@ def test_exclusion_10005_pki_ne_fuit_pas_au_double_slash(factice):
     assert factice() == []
 
 
+def test_acme_accepte_sur_ses_trois_adresses(factice):
+    """OpenBao met dans son annuaire des adresses longues, avec ou sans rôle. Le corps d'un client ACME est une
+    enveloppe signée (JWS) en `application/jose+json` : aucune des trois ne doit être refusée."""
+    import base64
+    b64 = lambda v: base64.urlsafe_b64encode(json.dumps(v).encode()).decode().rstrip("=")
+    for debut in ("/acme", "/v1/_sys_pki_int/acme", "/v1/_sys_pki_int/roles/client-prod.exemple/acme"):
+        assert envoyer("GET", debut + "/directory").status == 200, debut
+        assert envoyer("HEAD", debut + "/new-nonce").status == 200, debut
+        for suite, contenu in (("/new-account", {"termsOfServiceAgreed": True, "contact": ["mailto:a@exemple.fr"]}),
+                               ("/new-order", {"identifiers": [{"type": "dns", "value": "a.prod.exemple"}]}),
+                               ("/order/0f-1/finalize", {"csr": "MIIC" + "A" * 1200}), ("/challenge/0f-1/http-01", {})):
+            corps = json.dumps({"protected": b64({"alg": "ES256", "nonce": "x", "url": "https://v.exemple" + debut + suite}),
+                                "payload": b64(contenu), "signature": "A" * 86})
+            r = envoyer("POST", debut + suite, corps, {"Content-Type": "application/jose+json"})
+            assert r.status == 200 and not r.bloque_waf, debut + suite
+    assert len(factice()) == 18
+
+
 # ── 8. Structure : rate limit avant tout aiguillage, Coraza hors branche MCP ─
 
 

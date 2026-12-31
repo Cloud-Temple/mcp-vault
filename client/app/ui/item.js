@@ -137,7 +137,7 @@ async function conflict(id, blocked) {
     blocked && h("p", "Votre dernière modification, refusée par le serveur, n'est pas dans cette liste. Elle ira dans « À vérifier »."),
     h("div.versions", versions.map((v, i) => h("div.version",
       h("b", v.trashed ? "Mise à la corbeille" : i === 0 && !blocked ? "Version affichée" : "Autre version"),
-      h("p.soft.small", (v.this_device ? "Ce poste" : "Autre poste") + (v.created_at ? ", " + when(v.created_at) : "")),
+      h("p.soft.small", (v.item?.updated_at ? `Écrite le ${when(v.item.updated_at)}` : "Date inconnue") + (v.this_device ? ", sur ce poste d'après le serveur" : ", sur un autre poste d'après le serveur")),
       v.item && h("p.small", v.item.title),
       v.differs.length > 0 && h("p.small", "Diffère : " + v.differs.map((n) => LABELS[n] || n).join(", ")),
       v.item && button("Garder celle-ci", async () => {
@@ -202,10 +202,10 @@ function form(item, save) {
   S.editing = true;
   S.dirty = false;
   const fresh = !item.title;
-  const title = h("input.title-input", { value: item.title, placeholder: "Titre", "aria-label": "Titre", maxlength: 200 });
+  const title = h("input.title-input", { value: item.title, placeholder: "Titre", "aria-label": "Titre", maxlength: 200, autocomplete: "off" });
   const lines = h("div.card");
-  const notes = h("textarea.input", { value: item.notes, "aria-label": "Notes", rows: item.kind === "note" ? 12 : 4 });
-  const tags = h("input.input", { value: item.tags.join(", "), placeholder: "Travail, Banque…" });
+  const notes = h("textarea.input", { value: item.notes, "aria-label": "Notes", autocomplete: "off", rows: item.kind === "note" ? 12 : 4 });
+  const tags = h("input.input", { value: item.tags.join(", "), placeholder: "Travail, Banque…", autocomplete: "off" });
   const rows = [];
 
   const add = (field, focus) => {
@@ -213,7 +213,7 @@ function form(item, save) {
     const hidden = !["text", "url"].includes(field.kind);
     const input = h(long ? "textarea.input.mono" : "input.input" + (hidden ? ".mono" : ""), { value: field.value, "aria-label": labelOf(field), autocomplete: "off", spellcheck: "false" });
     if (hidden && !long) input.type = "password";
-    const label = field.name ? h("span.label-input", labelOf(field)) : h("input.label-input", { value: field.label, placeholder: "Nom du champ", "aria-label": "Nom du champ" });
+    const label = field.name ? h("span.label-input", labelOf(field)) : h("input.label-input", { value: field.label, placeholder: "Nom du champ", "aria-label": "Nom du champ", autocomplete: "off" });
     const row = { field, input, label };
     const box = h("div", hidden && !long
       ? h("div.with", input, iconButton("eye", "Afficher", () => (input.type = input.type === "password" ? "text" : "password")))

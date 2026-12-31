@@ -109,6 +109,20 @@ async def test_invitation_expiree_ou_inconnue(banc, person):
     assert expired.status == unknown.status == 403 and expired.json == unknown.json
 
 
+async def test_un_code_refuse_ne_reste_pas_en_memoire(banc):
+    """Sans authentification : un refus qui garderait sa requête remplirait la mémoire du serveur."""
+    import gc
+    from types import TracebackType
+    code = "0" * 26
+    async def refused(n):
+        for _ in range(n):
+            assert (await Device(banc.app).enroll(code)).status == 403
+        gc.collect()
+        return sum(isinstance(o, TracebackType) and o.tb_frame.f_code is store.enroll.__code__ for o in gc.get_objects())
+    # Le dernier refus peut rester un instant ; les autres, jamais.
+    assert await refused(20) <= 1
+
+
 async def test_deux_enrolements_simultanes_un_seul_gagne(banc, person):
     code = store.invite(ALICE, person)["code"]
     results = await asyncio.gather(*(Device(banc.app).enroll(code) for _ in range(6)))
@@ -481,14 +495,46 @@ async def test_base_divergente_non_rouverte_avec_preuve(banc, person, device):
     assert journal.flush() is True
 
 
+async def test_preuve_de_nouveau_possible_apres_une_reouverture_sans_preuve(banc, person, device):
+    """Le début du journal reste perdu : il ne doit pas imposer de retirer tous les postes à chaque restauration."""
+    await device("DELETE", API + "devices/" + (await second(banc, device)).device_id)
+    await device("DELETE", API + "devices/" + (await second(banc, device)).device_id)
+    for lost in ("1", "head"):
+        banc.bao.secrets.kv.v2.delete_metadata_and_all_versions(path=f"personal/withdrawals/{lost}", mount_point=banc.db)
+    journal.reset_for_tests()
+    journal.reopen(without_proof=True)
+    kept, gone = Device(banc.app), Device(banc.app)
+    assert (await kept.enroll(store.invite(ALICE, person)["code"])).status == 200
+    assert (await gone.enroll(store.invite(ALICE, person)["code"])).status == 200
+    restore = snapshot(banc.db)
+    assert (await kept("DELETE", API + "devices/" + gone.device_id)).json["confirmed"] is True
+    restore()
+    assert (await kept("GET", API + "sync?since=0")).status == 503
+    assert journal.reopen()["replayed"] == 1
+    assert [(await p("GET", API + "sync?since=0")).status for p in (kept, gone)] == [200, 401]
+
+
 async def test_openbao_en_panne_retrait_immediat_mais_non_confirme(banc, device, monkeypatch):
     from mcp_vault.openbao import manager
     other = await second(banc, device)
+    third = await second(banc, device)
     monkeypatch.setattr(manager, "_client", None)
     answer = await device("DELETE", API + "devices/" + other.device_id)
     assert answer.status == 200 and answer.json["confirmed"] is False
-    assert (await other("GET", API + "sync?since=0")).status == 401
+    # Bien après le dernier contrôle réussi : plus rien ne se lit, mais un accès se coupe toujours.
+    journal._checked["at"] -= 10 * journal.CHECK_SECONDS
+    assert (await device("GET", API + "sync?since=0")).status == 503
+    answer = await device("DELETE", API + "devices/" + third.device_id)
+    assert answer.status == 200 and answer.json["confirmed"] is False
+    # Jamais contrôlée, ou écart connu : la base est peut-être ancienne, rien ne s'y applique.
+    for unsure in ({"at": None, "problem": None}, {"at": 1.0, "problem": "personal_database_restored"}):
+        kept = dict(journal._checked)
+        journal._checked.update(unsure)
+        assert (await device("DELETE", API + "devices/" + third.device_id)).status == 503
+        journal._checked.update(kept)
     monkeypatch.setattr(manager, "_client", banc.bao)
+    journal.reset_for_tests()
+    assert [(await p("GET", API + "sync?since=0")).status for p in (other, third)] == [401, 401]
     assert journal.flush() is True
     assert sql(banc, "SELECT count(*) FROM vault_personal.withdrawals WHERE journaled_at IS NULL") == [(0,)]
 
@@ -855,6 +901,16 @@ async def test_recuperation_annulee_ne_revient_pas_apres_restauration(banc, pers
         store.download_recovery(ALICE, request)
 
 
+async def test_ecriture_rejouee_apres_l_oubli_de_son_numero(banc, device):
+    """Absent plus de 180 jours : la réponse doit être un refus clair, pas une panne rejouée sans fin."""
+    item, first = str(uuid.uuid4()), write()
+    assert (await device.put(item, first)).status == 200
+    sql(banc, "DELETE FROM vault_personal.mutations")
+    again = await device.put(item, first)
+    assert (again.status, again.json["error_type"]) == (409, "mutation_reused")
+    assert len((await device.sync())["items"]) == 1
+
+
 async def test_deux_suppressions_de_contenus_differents_restent_un_conflit(banc, device):
     item = str(uuid.uuid4())
     base = revision((await device.put(item, write())).json)
@@ -876,7 +932,7 @@ async def test_administrateur_revoque_pendant_sa_requete(banc, administration, p
     """La révocation tombe entre l'entrée de la requête et son effet."""
     gate = journal.gate
 
-    def revoked_meanwhile():
+    def revoked_meanwhile(**_):
         gate()
         sql(banc, REVOKE, (ADMIN_A,))
     monkeypatch.setattr(journal, "gate", revoked_meanwhile)
@@ -907,7 +963,8 @@ async def test_revocation_d_un_administrateur_attend_son_action_en_cours(banc, a
     assert (await task).status == 200
 
 
-async def test_rien_ne_sert_pendant_une_intervention(banc, administration, person, device, monkeypatch):
+@pytest.mark.parametrize("mode", ("install", "restore"))
+async def test_rien_ne_sert_pendant_une_intervention(banc, administration, person, device, monkeypatch, mode):
     """Restauration sans aucun retrait perdu : le journal ne voit rien, mais une annulation a disparu."""
     from mcp_vault.config import get_settings
     request = store.request_recovery("tok_x", "xavier", person, "départ sans passation")["recovery_id"]
@@ -916,7 +973,7 @@ async def test_rien_ne_sert_pendant_une_intervention(banc, administration, perso
     restore = snapshot(banc.db)
     store.cancel_recovery(ALICE, request)
     restore()
-    monkeypatch.setenv("METADATA_OPERATOR_MODE", "install")
+    monkeypatch.setenv("METADATA_OPERATOR_MODE", mode)
     get_settings.cache_clear()
     export = lambda: administration("adm-a")("POST", f"{ADMIN}recoveries/{request}/export")   # noqa: E731
     for answer in (await export(), await device("GET", API + "sync?since=0")):
@@ -960,3 +1017,123 @@ def test_inventaire_des_personnes_jamais_tronque(banc, person):
     sql(banc, "INSERT INTO vault_personal.principals(instance_id,principal_id,org_id,vault_id,display_name,email) "
               "SELECT 'banc',gen_random_uuid(),%s,gen_random_uuid(),'P'||n,'' FROM generate_series(1,5001) n", (org,))
     assert len(store.list_principals(None)["people"]) == 5002
+
+
+# ── Relecture du 31/12 par deux autres modèles ───────────────────────────────
+
+@pytest.mark.parametrize("without_proof", (False, True))
+@pytest.mark.parametrize("copied", (0, 1))
+async def test_plusieurs_retraits_copies_sans_tete(banc, person, device, monkeypatch, copied, without_proof):
+    """La tête manque (tout premier retrait), ou retarde de plusieurs numéros ; la base revient entre les deux."""
+    first, second_one, stolen = [await second(banc, device) for _ in range(3)]
+    real = journal._write
+
+    def broken(name, value, **options):
+        if name == "head":
+            raise journal.MetadataUnavailable("panne")
+        real(name, value, **options)
+    if copied:
+        assert (await device("DELETE", API + "devices/" + first.device_id)).json["confirmed"]
+    monkeypatch.setattr(journal, "_write", broken)
+    await device("DELETE", API + "devices/" + second_one.device_id)
+    journal.reset_for_tests()
+    assert (await device("GET", API + "sync?since=0")).status == 200, "témoin : un simple retard n'est pas un écart"
+    restore = snapshot(banc.db)
+    await device("DELETE", API + "devices/" + stolen.device_id)
+    monkeypatch.setattr(journal, "_write", real)
+    restore()
+    assert (await stolen("GET", API + "sync?since=0")).status == 503, "le poste retiré serait de nouveau accepté"
+    assert journal.reopen(without_proof=without_proof)["replayed"] == (0 if without_proof else 1)
+    assert (await stolen("GET", API + "sync?since=0")).status == 401
+    assert (await device("GET", API + "sync?since=0")).status == (401 if without_proof else 200)
+    assert journal.flush() is True
+
+
+@pytest.mark.parametrize("damage", ("tête effacée", "entrée effacée", "trou", "tout effacé"))
+async def test_reouverture_sans_preuve_quel_que_soit_l_etat_du_journal(banc, person, device, damage):
+    """C'est le dernier recours : s'il échoue à son tour, les coffres restent fermés pour toujours."""
+    from mcp_vault.config import get_settings
+    posts = [await second(banc, device) for _ in range(4)]
+    restore = snapshot(banc.db)
+    for post in posts:
+        assert (await device("DELETE", API + "devices/" + post.device_id)).json["confirmed"]
+    kv, mount = banc.bao.secrets.kv.v2, get_settings().metadata_pg_vault_id
+    names = {"tête effacée": ["head"], "entrée effacée": ["1"], "trou": [], "tout effacé": ["head", "1", "2", "3", "4"]}[damage]
+    for name in names:
+        kv.delete_latest_version_of_secret(path=f"personal/withdrawals/{name}", mount_point=mount)
+    if damage == "trou":
+        for name in ("head", "1", "2"):
+            kv.delete_metadata_and_all_versions(path=f"personal/withdrawals/{name}", mount_point=mount)
+    restore()
+    journal.reset_for_tests()
+    assert (await posts[0]("GET", API + "sync?since=0")).status == 503, "un poste retiré serait de nouveau accepté"
+    if damage != "entrée effacée":
+        with pytest.raises((Refused, journal.MetadataUnavailable)):
+            journal.reopen()
+    assert journal.reopen(without_proof=True)["all_devices_revoked"]
+    for post in (*posts, device):
+        assert (await post("GET", API + "sync?since=0")).status == 401
+    again = Device(banc.app)
+    assert (await again.enroll(store.invite(ALICE, person)["code"])).status == 200
+    store.revoke_device(ALICE, person, again.device_id)
+    assert journal.flush() is True, "le journal repart"
+
+
+async def test_reouverture_ne_relit_que_la_suite(banc, person, device, monkeypatch):
+    """Une vieille instance a des milliers de retraits : tout relire dépasserait les délais."""
+    posts = [await second(banc, device) for _ in range(6)]
+    for post in posts[:5]:
+        await device("DELETE", API + "devices/" + post.device_id)
+    restore = snapshot(banc.db)
+    await device("DELETE", API + "devices/" + posts[5].device_id)
+    restore()
+    read, real = [], journal._read
+    monkeypatch.setattr(journal, "_read", lambda name: read.append(name) or real(name))
+    assert journal.reopen()["replayed"] == 1
+    assert not {"1", "2", "3", "4"} & set(read) and {"5", "6"} <= set(read)
+    assert (await posts[5]("GET", API + "sync?since=0")).status == 401
+
+
+async def test_marqueur_ancien_puis_changement_de_cle(banc, person, device):
+    """Le marqueur d'une fiche purgée garde son numéro : sinon son oubli ferait tout relire aux postes à jour."""
+    other, item, kept = await second(banc, device), str(uuid.uuid4()), str(uuid.uuid4())
+    base = revision((await device.put(item, write())).json)
+    await device.put(item, write(base, state="trash"))
+    await device.put(kept, write())
+    sql(banc, "UPDATE vault_personal.items SET trashed_at=clock_timestamp()-interval '31 days' WHERE state='trash'")
+    assert store.maintain()["purged"] == 1
+    sql(banc, "UPDATE vault_personal.items SET purged_at=clock_timestamp()-interval '179 days' WHERE state='purged'")
+    before = await other.sync()
+    current = next(i for i in before["items"] if i["item_id"] == kept)["current"]["mutation_id"]
+    answer = await device("POST", API + "rekey", {"expected_generation": 1, "key_record": record(2), "wrapped": {current: b64(60)}})
+    assert answer.status == 200, answer.json
+    sql(banc, "UPDATE vault_personal.items SET purged_at=clock_timestamp()-interval '181 days' WHERE state='purged'")
+    store.maintain()
+    assert sql(banc, "SELECT count(*) FROM vault_personal.items") == [(1,)], "témoin : le marqueur est parti"
+    after = await other.sync(before["cursor"], before["epoch"])
+    assert (after["reset"], [i["item_id"] for i in after["items"]]) == (False, [kept])
+
+
+async def test_retrait_en_attente_repris_chaque_minute_et_a_l_arret(banc, person, device, monkeypatch):
+    import asyncio
+    from mcp_vault.openbao import manager
+    pending = "SELECT count(*) FROM vault_personal.withdrawals WHERE journaled_at IS NULL"
+    monkeypatch.setattr(api, "FLUSH_SECONDS", 0.05)
+    maintained = []
+    monkeypatch.setattr(store, "maintain", lambda: maintained.append(1) or {"purged": 0, "closed": 0})
+    for at_stop in (False, True):
+        post = await second(banc, device)
+        monkeypatch.setattr(manager, "_client", None)
+        assert (await device("DELETE", API + "devices/" + post.device_id)).json["confirmed"] is False
+        if at_stop:
+            monkeypatch.setattr(api, "FLUSH_SECONDS", 3600)
+        api.start()
+        await asyncio.sleep(0.3)
+        assert sql(banc, pending) == [(1,)], "témoin : OpenBao absent, rien ne part"
+        monkeypatch.setattr(manager, "_client", banc.bao)
+        if not at_stop:
+            await asyncio.sleep(1)
+            assert sql(banc, pending) == [(0,)]
+        await api.stop()
+        assert sql(banc, pending) == [(0,)]
+    assert len(maintained) == 2, "l'entretien complet reste horaire"

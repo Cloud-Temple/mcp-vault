@@ -56,7 +56,10 @@ impl Http {
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(60)))
+            // Par étape : 8 Mio de clés à envoyer ou 4 Mio de fiches à lire prennent des minutes sur une liaison lente.
+            .timeout_send_body(Some(Duration::from_secs(300)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(Duration::from_secs(300)))
             .user_agent(concat!("mcp-vault-client/", env!("CARGO_PKG_VERSION")))
             .build();
         Ok(Self { base, agent: config.new_agent() })

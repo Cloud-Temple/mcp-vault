@@ -70,9 +70,17 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          npm install --no-save --prefix "$RUNNER_TEMP/outil" @tauri-apps/cli@2.13.1
+          npm ci --ignore-scripts --prefix empaquetage
           cd app
-          "$RUNNER_TEMP/outil/node_modules/.bin/tauri" build --bundles ${{ matrix.bundles }}
+          ../empaquetage/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }}
+
+      # Les paquets ne sont pas signés : c'est la seule façon de vérifier ce qu'on installe.
+      - name: Empreintes
+        run: |
+          cd target/release/bundle
+          sum="$(command -v sha256sum || echo 'shasum -a 256')"
+          find . -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec $sum {} + | tee SHA256SUMS
+          test -s SHA256SUMS
 
       - name: Paquets non signés
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -84,5 +92,6 @@ jobs:
             client/target/release/bundle/deb/*.deb
             client/target/release/bundle/rpm/*.rpm
             client/target/release/bundle/appimage/*.AppImage
+            client/target/release/bundle/SHA256SUMS
           if-no-files-found: error
           retention-days: 14

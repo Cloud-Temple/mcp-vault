@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mcp_vault_desk::{Desk, SystemClipboard, SystemKeychain};
+use mcp_vault_desk::{Desk, SystemClipboard, SystemKeychain, wipe};
 use serde_json::{Value, json};
 use tauri::Manager;
 
@@ -17,10 +17,14 @@ async fn desk(shared: tauri::State<'_, Shared>, command: String, args: Value) ->
     let ticket = desk.ticket();
     // Dérivation de clé et réseau : jamais sur le fil de la fenêtre.
     let work = tauri::async_runtime::spawn_blocking(move || {
-        if command == "open_url" {
-            return desk.open_url(ticket, &args, |url| open::that_detached(url));
-        }
-        desk.invoke_as(ticket, &command, &args)
+        let mut args = args;
+        let done = if command == "open_url" {
+            desk.open_url(ticket, &args, |url| open::that_detached(url))
+        } else {
+            desk.invoke_as(ticket, &command, &args)
+        };
+        wipe(&mut args);
+        done
     });
     work.await.unwrap_or_else(|_| Err(json!({"code": "internal", "message": "Erreur interne : fermer puis rouvrir l'application"})))
 }

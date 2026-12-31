@@ -33,7 +33,7 @@ function secretInput(label, props = {}) {
 }
 
 /** Formulaire avec une seule erreur et un bouton qui attend. */
-function step(title, text, fields, label, action) {
+function step(title, text, fields, label, action, back) {
   const error = h("p.error", { role: "alert" });
   const submit = h("button.btn.main.wide", { type: "submit" }, label);
   const form = h("form", { onsubmit: async (e) => {
@@ -46,7 +46,7 @@ function step(title, text, fields, label, action) {
       error.textContent = problem.message;
     }
     submit.disabled = false;
-  } }, h("h2", title), h("p.soft", text), h("br"), fields, error, submit);
+  } }, h("h2", title), h("p.soft", text), h("br"), fields, error, submit, back && h("p", button("Retour", back)));
   return form;
 }
 
@@ -70,7 +70,8 @@ function escrowNotice(found) {
   const node = h("div", h("div.note" + (found.escrow_checked ? "" : ".warn"), icon(found.escrow_checked ? "shield" : "clash"), h("div",
     h("b", `${account.org_name} pourra récupérer ce coffre`),
     h("p.small", `Il faut ${account.escrow_threshold} porteurs sur ${account.escrow_shares} réunis. Vous serez averti. N'y mettez pas de secrets strictement personnels.`),
-    h("p.small", found.escrow_checked ? "Clé de récupération vérifiée : " : "À comparer avec l'empreinte donnée par votre administrateur : ", h("span.mono.selectable", account.escrow_fingerprint)))),
+    h("p.small", "Serveur : ", h("span.mono.selectable", account.server), ". C'est celui qu'indique le lien : assurez-vous que ce lien vient bien de votre administrateur, ou d'un de vos postes."),
+    h("p.small", found.escrow_checked ? "Clé de récupération, identique à celle du lien reçu : " : "À comparer avec l'empreinte donnée par votre administrateur : ", h("span.mono.selectable", account.escrow_fingerprint)))),
     !found.escrow_checked && h("label.check", agree, h("span", "J'ai comparé l'empreinte, elle est identique")), h("br"));
   return [node, () => { if (!found.escrow_checked && !agree.checked) throw { message: "Comparez d'abord l'empreinte de la clé de récupération" }; }];
 }
@@ -98,7 +99,7 @@ function create(found) {
       S.app = await readState();
       if (S.app.stage !== "unlocked") return boot();  // Verrouillé entre-temps, par exemple par une mise en veille.
       kit(account_key);
-    }));
+    }, welcome));
 }
 
 function kit(key) {
@@ -106,6 +107,7 @@ function kit(key) {
   gate(step("Notez votre clé de compte", "Avec le mot de passe maître, elle ouvre votre coffre sur un nouveau poste. Si vous perdez tous vos postes et cette clé, seul le dispositif de récupération de l'entreprise pourra vous aider.",
     [h("div.key.mono", key), h("p", button("Copier", () => copy("copy_text", { text: key }), "", "copy")), h("label.check", agree, h("span", "Je l'ai notée en lieu sûr, hors de ce poste")), h("br")], "Ouvrir mon coffre", async () => {
       if (!agree.checked) throw { message: "Notez la clé, puis cochez la case" };
+      await invoke("notice_dismiss", { notice: "account_key" });
       await boot();
     }));
 }
@@ -120,7 +122,7 @@ function join(found) {
       await invoke("enroll_join", { master: master.value, account_key: key.value });
       await boot();
       sync();
-    }));
+    }, welcome));
 }
 
 function unlock() {
@@ -225,6 +227,7 @@ function empty() {
 }
 
 const NOTICES = {
+  account_key: ["warn", "Avez-vous noté votre clé de compte ?", "Sans elle, votre mot de passe maître ne suffit pas pour ouvrir ce coffre sur un nouveau poste. Affichez-la dans Réglages, Clé de compte, et gardez-la hors de ce poste."],
   server_restored: ["warn", "Le serveur a été restauré", "Il a pu revenir en arrière. Vos versions plus récentes sont gardées et proposées dans « À vérifier ». Si votre administrateur ne l'a pas annoncé, prévenez-le."],
   recovered: ["bad", "Votre coffre a été récupéré par l'entreprise", "Une copie chiffrée a été remise, que les porteurs réunis peuvent ouvrir. La clé de votre coffre change à la prochaine synchronisation réussie."],
 };
@@ -418,7 +421,7 @@ for (const name of ["mousedown", "click"]) {
   }, true);
 }
 
-setInterval(async () => {
+async function watch() {
   if (!S.app) return;
   try {
     const next = await readState();
@@ -428,7 +431,11 @@ setInterval(async () => {
     if (S.app.stage !== "unlocked") return;
     if (next.stamp !== S.app.stamp || JSON.stringify(next.problem) !== JSON.stringify(S.app.problem)) await refresh();
   } catch { /* nouvelle tentative au prochain passage */ }
-}, 3000);
+}
+setInterval(watch, 3000);
+// Fenêtre retrouvée, ou poste réveillé : un secret resté affiché n'attend pas le prochain passage.
+addEventListener("focus", watch);
+document.addEventListener("visibilitychange", watch);
 
 addEventListener("keydown", (e) => {
   if (S.app?.stage !== "unlocked" || !$(".nav") || $("#layer").firstChild) return;

@@ -23,7 +23,7 @@ impl Totp {
         let text = text.trim();
         let (mut digits, mut period, mut hash) = (6, 30, Hash::Sha1);
         let mut secret = Zeroizing::new(text.to_owned());
-        if text.to_lowercase().starts_with("otpauth://") {
+        if text.get(..10).is_some_and(|start| start.eq_ignore_ascii_case("otpauth://")) {
             let url = url::Url::parse(text).ok()?;
             if url.host_str() != Some("totp") {
                 return None;
@@ -31,7 +31,7 @@ impl Totp {
             secret.clear();
             for (key, value) in url.query_pairs() {
                 match key.as_ref() {
-                    "secret" => *secret = value.into_owned(),
+                    "secret" => secret = Zeroizing::new(value.into_owned()),
                     "digits" => digits = value.parse().ok()?,
                     "period" => period = value.parse().ok()?,
                     "algorithm" => {
@@ -46,10 +46,12 @@ impl Totp {
                 }
             }
         }
-        let clean = Zeroizing::new(
-            secret.chars().filter(|c| !matches!(c, ' ' | '-' | '=')).collect::<String>().to_uppercase(),
-        );
-        let secret = Zeroizing::new(data_encoding::BASE32_NOPAD_VISUAL.decode(clean.as_bytes()).ok()?);
+        let clean: Zeroizing<String> =
+            Zeroizing::new(secret.chars().filter(|c| !matches!(c, ' ' | '-' | '=')).map(|c| c.to_ascii_uppercase()).collect());
+        // Des services tirent le secret lettre par lettre : ses derniers bits, inutilisés, ne sont pas toujours nuls.
+        let mut base32 = data_encoding::BASE32_NOPAD_VISUAL.specification();
+        base32.check_trailing_bits = false;
+        let secret = Zeroizing::new(base32.encoding().ok()?.decode(clean.as_bytes()).ok()?);
         ((6..=8).contains(&digits) && (5..=300).contains(&period) && !secret.is_empty()).then_some(Self { secret, digits, period, hash })
     }
 
@@ -96,6 +98,15 @@ mod tests {
             assert_eq!(uri(&long[..32], "SHA256").at(time).0, sha256);
             assert_eq!(uri(&long[..64], "SHA512").at(time).0, sha512);
         }
+    }
+
+    /// Dix lettres tirées au hasard : 50 bits, dont deux en trop. D'autres applications les ignorent.
+    #[test]
+    fn derniers_bits_inutilises_ignores() {
+        let code = |secret: &str| Totp::parse(secret).unwrap().at(59);
+        assert_eq!(code("JBSWY3DPEH"), code("JBSWY3DPEE"));
+        assert_ne!(code("JBSWY3DPEH"), code("JBSWY3DPAA"));
+        assert_eq!(code("OTPAUTH://totp/x?secret=JBSWY3DPEH"), code("JBSWY3DPEH"));
     }
 
     #[test]

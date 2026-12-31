@@ -5,11 +5,14 @@ aussi sans réseau. Mise en service côté serveur : [docs/coffres-personnels.md
 
 > [!WARNING]
 > Cryptographie **non relue par un cryptologue**. Paquets **non signés** : macOS et Windows affichent un
-> avertissement. À réserver aux essais tant que ces deux points ne sont pas levés.
+> avertissement, **Linux n'en affiche aucun**. Comparer le paquet à `SHA256SUMS`, produit avec lui. À réserver
+> aux essais tant que ces deux points ne sont pas levés.
 
 ## Utiliser
 
-1. Coller le lien d'invitation, choisir un mot de passe maître.
+1. Coller le lien d'invitation. **S'assurer qu'il vient bien de son administrateur** : il désigne le serveur et la
+   clé de récupération. L'application montre les deux avant de demander un mot de passe maître. Quitter avant la
+   fin peut consommer l'invitation : en demander une autre.
 2. **Imprimer ou noter la clé de compte.** Elle est demandée avec le mot de passe maître sur tout nouveau poste.
    Sans poste ouvert, perdre l'un des deux impose une [récupération](../docs/coffres-personnels.md#récupérer-un-coffre).
 3. Importer ses fiches : 1Password (`.1pux`), Bitwarden (`.json` non chiffré) ou CSV. Le fichier exporté est en
@@ -35,14 +38,24 @@ L'application le rappelle avant la copie.
 
 ## Ce que l'application protège, et ce qu'elle ne protège pas
 
+- **Coffre ouvert par quelqu'un d'autre** (poste volé déverrouillé, mot de passe maître et clé de compte connus) :
+  retirer le poste et changer le mot de passe maître ne suffisent pas. Les clés de la personne ne sont **jamais
+  renouvelées** dans cette version. Créer un nouveau coffre, et changer les mots de passe chez leurs émetteurs.
+
 - Sur le disque, les fiches sont chiffrées, y compris les modifications en attente. Restent lisibles : le nom et
   l'adresse électronique de la personne, son organisation, le nom du poste, l'adresse du serveur, la partie
   publique de la clé de récupération, les réglages, des identifiants, des dates et des compteurs. Jeton du poste et clé de compte sont dans le trousseau du système.
 - Un poste compromis pendant que le coffre est ouvert peut tout lire. Aucun gestionnaire de mots de passe ne
   l'empêche.
+- Coffre ouvert, les fiches affichées et les textes saisis sont aussi dans la mémoire de l'interface, que
+  l'application ne peut pas effacer de façon certaine. Verrouiller retire l'écran ; seul quitter rend la mémoire.
+- Au réveil du poste, l'écran d'avant la veille peut rester visible un instant, le temps que le coffre se verrouille.
+- Sur macOS, le trousseau protège le jeton et la clé de compte contre les autres applications. Sans signature, le
+  système peut redemander l'accès après chaque mise à jour : ne l'accorder qu'après avoir soi-même mis à jour.
 - Une modification non enregistrée est perdue au verrouillage et à la fermeture : verrouiller n'attend aucune réponse.
 - Toute copie faite dans l'application s'efface après le délai, y compris par le clavier ou le menu. Sous Linux,
   sélectionner un texte le place aussi dans la sélection du système (clic du milieu), que l'application n'efface pas.
+  Sur macOS, si le presse-papiers universel est actif, une copie peut passer sur les autres appareils de la personne.
 - Un poste retiré garde sa copie chiffrée. Le mot de passe maître et le trousseau de ce poste l'ouvrent encore.
 - Après un changement de mot de passe, l'ancien ouvre encore les **autres** postes jusqu'à leur première
   ouverture avec le nouveau. C'est voulu : sinon un serveur hostile pourrait enfermer la personne dehors.
@@ -80,7 +93,13 @@ Récupération, sur un poste isolé, avec l'export téléchargé dans la console
 mcp-vault-sequestre recuperer export.json cle-publique.json sortie.json
 ```
 
-`sortie.json` est **en clair** : n'en garder que le nécessaire, l'effacer le jour même.
+L'outil refuse un `cle-publique.json` dont le seuil n'est pas celui des parts, et redemande une part mal saisie.
+
+`sortie.json` est **en clair** : n'en garder que le nécessaire, l'effacer le jour même. `export_sha256` y rattache le
+résultat à l'export remis.
+
+**Une récupération n'est pas une preuve.** L'export n'est signé par personne : un serveur compromis peut y mettre
+de fausses fiches, en retirer ou en rendre d'anciennes. Ne pas s'en servir pour établir ce que la personne a écrit.
 
 ## Construire
 

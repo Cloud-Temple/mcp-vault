@@ -16,7 +16,7 @@ use crate::model::{Field, Former, HISTORY, Item, fold};
 
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Un coffre n'en admet pas davantage (`store.MAX_ITEMS`).
-const MAX_ITEMS: usize = 20_000;
+pub(crate) const MAX_ITEMS: usize = 20_000;
 /// Champs, étiquettes ou colonnes d'une fiche.
 pub const MAX_PARTS: usize = 1000;
 /// Un nom de dossier ou de colonne est écrit une fois dans le fichier et recopié dans chaque
@@ -232,7 +232,8 @@ fn bitwarden(text: &str) -> Result<Imported> {
                 // 2 : note, 4 : identité. Un type plus récent garde ses notes et ses champs libres.
                 out.omitted += usize::from(!matches!(kind, Some(2 | 4)));
                 for (name, value) in entry["identity"].as_object().into_iter().flatten() {
-                    add(&mut item, "", "text", name, value.as_str().unwrap_or_default());
+                    let kind = if ["ssn", "passportNumber", "licenseNumber"].contains(&name.as_str()) { "secret" } else { "text" };
+                    add(&mut item, "", kind, name, value.as_str().unwrap_or_default());
                 }
                 "note"
             }
@@ -241,6 +242,8 @@ fn bitwarden(text: &str) -> Result<Imported> {
         for field in entry["fields"].as_array().into_iter().flatten() {
             // Type 0 : texte. Masqué, booléen ou inconnu : traité comme secret.
             let kind = if field["type"] == 0 { "text" } else { "secret" };
+            // Type 3 : renvoi à un autre champ de la fiche, sans valeur propre.
+            out.omitted += usize::from(field["type"] == 3 || !(field["value"].is_string() || field["value"].is_null()));
             add(&mut item, "", kind, str_of(field, "name"), str_of(field, "value"));
         }
         out.attachments += entry["attachments"].as_array().map_or(0, Vec::len);
@@ -349,6 +352,8 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
                 }
                 other => other.to_string(),
             };
+            // Présent, mais sous une forme inconnue : une clé privée ne disparaît pas sans le dire.
+            out.omitted += usize::from(shown.is_empty() && value.as_object().is_some_and(|o| o.values().any(|v| !v.is_null() && v != "")));
             let (name, shape) = match (kind.as_str(), str_of(field, "id")) {
                 ("totp", _) => ("totp", "totp"),
                 ("url", _) => ("", "url"),
@@ -507,6 +512,25 @@ mod tests {
         assert_eq!(site.fields.iter().filter(|f| f.name == "url").map(|f| f.label.as_str()).collect::<Vec<_>>(), ["", "secours"]);
         assert_eq!(site.fields.iter().filter(|f| f.name.is_empty()).map(|f| (f.label.as_str(), f.value.as_str(), f.is_secret())).collect::<Vec<_>>(), [("code_client", "123", true), ("Accès : PIN", "12", true)]);
         assert_eq!((out.omitted, out.attachments), (5 + 2, 1), "cinq anciens mots de passe, une clé d'accès, un type inconnu");
+    }
+
+    /// Un numéro de pièce d'identité s'affiche masqué ; un renvoi ou une forme inconnue est annoncé.
+    #[test]
+    fn identite_masquee_et_valeurs_inconnues_annoncees() {
+        let text = r#"{"items":[{"type":4,"name":"Moi","identity":{"firstName":"D","ssn":"1","passportNumber":"2","licenseNumber":"3"},
+          "fields":[{"name":"renvoi","type":3,"value":null,"linkedId":400},{"name":"vide","type":0,"value":null},{"name":"plein","type":0,"value":"v"}]}]}"#;
+        let out = read(text.as_bytes()).unwrap();
+        let hidden = |name: &str| out.items[0].fields.iter().find(|f| f.label == name).unwrap().is_secret();
+        assert_eq!(["firstName", "ssn", "passportNumber", "licenseNumber", "plein"].map(hidden), [false, true, true, true, false]);
+        assert_eq!(out.omitted, 1, "le renvoi, pas le champ vide");
+
+        let data = r#"{"accounts":[{"vaults":[{"attrs":{"name":"P"},"items":[{"categoryUuid":"114","overview":{"title":"Serveur"},"details":{"notesPlain":"n","sections":[{"title":"","fields":[
+            {"title":"clé","value":{"sshKey":{"autreForme":"SECRET"}}},{"title":"courriel","value":{"email":{"adresse":"a@b.fr"}}},{"title":"vide","value":{"email":{"email_address":""}}},{"title":"bonne","value":{"sshKey":{"privateKey":"K"}}}]}]}}]}]}]}"#;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("export.data", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+        let out = read(&zip.finish().unwrap().into_inner()).unwrap();
+        assert_eq!((out.omitted, out.items[0].field("private_key")), (2, Some("K")), "une clé et un courriel de forme inconnue");
     }
 
     /// Un nom écrit une fois dans le fichier est recopié dans chaque fiche : 1,5 Mio en demanderait 10 000.

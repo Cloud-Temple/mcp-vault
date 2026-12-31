@@ -12,6 +12,7 @@
 | Réouverture sans preuve (§5) | Deux approbateurs | Une action de l'exploitant ; tous les postes sont retirés |
 | Changement de clé du séquestre (§4) | Signé par l'ancienne | Impossible : la clé d'une organisation ne change pas |
 | Sauvegarde de la base (§5) | 5 minutes de perte, 4 h de reprise | À la charge de l'exploitation ; rien n'est fourni ni mesuré |
+| Liste des mots de passe à changer (§3, §6) | Proposée par le client | Absente ; le client conseille seulement de les changer |
 | Client (§7) | Touch ID, Windows Hello | Absents |
 | Client (§10) | Autre dépôt | Dans ce dépôt, dossier `client/` |
 | SSO (§3) | En option | Absent |
@@ -46,6 +47,8 @@ service. Le client le propose, dit clairement que le serveur pourra lire cette c
 | Serveur compromis qui cherche à saturer le poste | Oui | Copie locale, propositions, versions en conflit et textes bornés ; une synchronisation qui dépasse est refusée en entier |
 | Demande lente qui aboutit après un verrouillage ou une fermeture | Oui | Chaque commande appartient à une session, revérifiée juste avant tout effet hors du programme (presse-papiers, navigateur, jeton de service, copie vers un coffre de service). Exception voulue : un coffre en cours de création est enregistré, puis laissé verrouillé, car ses clés n'existent nulle part ailleurs |
 | Poste compromis, coffre ouvert | **Non** | Aucun gestionnaire de mots de passe ne le peut |
+| Clés de la personne connues d'un tiers (coffre ouvert chez lui) | **Non** | Voir « Limite : l'identité n'est jamais renouvelée » (§4) |
+| Récupération utilisée comme preuve | **Non** | L'export n'est pas authentifié : un serveur compromis peut fabriquer, retirer ou vieillir une fiche |
 | Assez de porteurs du séquestre qui s'entendent | **Non** | C'est le principe du séquestre ; la trace couvre l'accès au chiffré |
 
 Le serveur voit toujours : qui, quand, combien de fiches et leur taille. Noms, adresses et étiquettes sont
@@ -125,6 +128,12 @@ clé publique du séquestre ─ chiffre aussi la clé du coffre
   Argon2id, HPKE (RFC 9180), Ed25519. Hybridation post-quantique à examiner : un coffre volé aujourd'hui
   peut être conservé des années.
 
+**Limite : l'identité n'est jamais renouvelée.** Les clés X25519 et Ed25519 de la personne sont créées avec le
+coffre et pour toujours. Changer de mot de passe les rechiffre, retirer un poste change la clé du **coffre** : qui a
+connu les clés de la personne ouvre aussi la nouvelle clé du coffre, s'il obtient le chiffré. Le seul remède est un
+nouveau coffre. De plus, la clé des données locales dérive de la clé X25519. Un renouvellement signé par l'ancienne
+identité, et des clés d'usages séparés, sont **à soumettre au cryptologue** avec le reste.
+
 **Séquestre.** La clé privée est créée hors ligne, partagée entre plusieurs personnes (proposition : 3 sur
 5), et ne touche **jamais** le serveur. Une récupération :
 
@@ -186,6 +195,8 @@ ne doit être perdu.
 - Après restauration, le journal est réputé complet si un exemplaire va sans trou jusqu'au plus grand dernier
   numéro connu des deux. Sinon, ou si un seul exemplaire est lisible, sa complétude est inconnue et le service
   personnel **reste fermé**. Les coffres de service rouvrent normalement.
+- En 0.40.0, toute entrée au-delà de la tête connue ferme le service, même si la tête a disparu ou est en retard.
+  La réouverture rejoue à partir du dernier retrait connu de la base, et refuse si le début manque.
 - Si la preuve est définitivement perdue, la réouverture est une décision exceptionnelle, à deux approbateurs :
   chaque compte est revu un par un, tous les appareils sont enregistrés à nouveau, et chaque personne est
   prévenue que des fiches purgées ont pu revenir. C'est alors une perte, annoncée comme telle.

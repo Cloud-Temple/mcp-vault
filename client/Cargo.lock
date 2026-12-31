@@ -2857,6 +2857,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "url",
  "uuid",
  "zeroize",
@@ -2869,6 +2870,7 @@ dependencies = [
  "mcp-vault-core",
  "rpassword",
  "serde_json",
+ "sha2 0.11.3",
  "uuid",
  "zeroize",
 ]

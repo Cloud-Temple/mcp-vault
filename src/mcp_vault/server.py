@@ -1943,7 +1943,7 @@ async def audit_log(limit: int = 50, client: str = "", vault_id: str = "",
     - client : nom du client (ex: "agent-sre")
     - vault_id : vault concerné (ex: "prod-servers")
     - tool : nom de l'outil (supporte préfixes, ex: "secret_*")
-    - category : system, vault, secret, ssh, policy, token
+    - category : system, vault, secret, ssh, pki, policy, token, audit, personal
     - status : ok, error, created, deleted, updated, denied
     - since : date ISO 8601 (ex: "2026-03-18T10:00:00")
 

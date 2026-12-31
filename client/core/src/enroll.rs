@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::crypto::{AccountKey, Bundle, Identity, KdfParameters, KeyRecord, Owner, VaultKey, decode, fingerprint, random, unlock_key};
+use crate::crypto::{AccountKey, Bundle, CryptoError, Identity, KdfParameters, KeyRecord, Owner, VaultKey, decode, fingerprint, random, unlock_key};
 use crate::error::{Error, Result};
 use crate::remote::{Remote, normalize_server};
 
@@ -17,7 +17,8 @@ pub const API: &str = "/personal/api/v1/";
 pub struct Invitation {
     pub server: String,
     pub code: String,
-    /// Empreinte du séquestre, transmise hors du serveur.
+    /// Empreinte du séquestre. Elle ne protège d'un serveur compromis que si l'administrateur l'a comparée à
+    /// celle de la cérémonie avant d'envoyer le lien : c'est ce serveur qui compose le lien.
     pub escrow: Option<String>,
 }
 
@@ -108,8 +109,17 @@ impl Keys {
         if keys.key_record.generation != keys.key_generation {
             return Err(Error::Alert("génération de clé incohérente".into()));
         }
+        // Non signé, et renvoyé au serveur : hors de ces bornes, il le refuserait pour toujours.
+        if !(1..i32::MAX as u32).contains(&keys.bundle_version) || !(1..i32::MAX as u32).contains(&keys.key_generation) {
+            return Err(Error::Alert("numéro de clés hors limites".into()));
+        }
         Ok(Some(keys))
     }
+}
+
+/// Mauvais mot de passe, ou enveloppe que la personne n'a pas signée : ne jamais confondre les deux.
+pub(crate) fn not_opened(error: CryptoError) -> Error {
+    if error == CryptoError::Open { Error::WrongPassword } else { error.into() }
 }
 
 /// Texte du serveur destiné à être affiché, et parfois gardé : jamais plus de 300 caractères.
@@ -190,6 +200,9 @@ impl Enrollment {
         if [&account.org_name, &account.display_name, &account.email].iter().any(|t| t.chars().count() > 1000) {
             return Err(Error::Alert("nom démesuré dans la réponse d'enrôlement".into()));
         }
+        if !(2..=16).contains(&account.escrow_shares) || !(2..=account.escrow_shares).contains(&account.escrow_threshold) {
+            return Err(Error::Alert("nombre de porteurs incohérent dans la réponse d'enrôlement".into()));
+        }
         let actual = account.escrow_fingerprint()?;
         match &self.invitation.escrow {
             Some(expected) if clean(expected) != clean(&actual) => Err(Error::Alert(format!(
@@ -221,7 +234,10 @@ impl Enrollment {
     /// (`Vault::install`) AVANT `Vault::publish` : si le serveur les acceptait et que sa réponse se
     /// perdait, ces clés n'existeraient nulle part ailleurs.
     pub fn create(&self, master: &str, kdf: KdfParameters) -> Result<(Account, Keys, AccountKey)> {
-        let (account, _) = self.welcome.clone().ok_or_else(|| Error::invalid("Enrôlement non terminé"))?;
+        let (account, keys) = self.welcome.clone().ok_or_else(|| Error::invalid("Enrôlement non terminé"))?;
+        if keys.is_some() {
+            return Err(Error::invalid("Le coffre existe déjà : le rejoindre"));
+        }
         let (key, identity) = (AccountKey::generate()?, Identity::generate()?);
         let bundle = identity.seal(&unlock_key(master, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, 1)?;
         let key_record = VaultKey::generate(1)?.publish(&identity, &account.owner(), &account.escrow()?)?;
@@ -234,7 +250,7 @@ impl Enrollment {
         let keys = keys.ok_or_else(|| Error::invalid("Le coffre n'existe pas encore"))?;
         let key = AccountKey::parse(account_key).map_err(|_| Error::invalid("Clé de compte mal recopiée"))?;
         let unlock = unlock_key(master, &key, &account.owner(), &keys.bundle.kdf)?;
-        let identity = Identity::open(&keys.bundle, &unlock, &account.owner()).map_err(|_| Error::WrongPassword)?;
+        let identity = Identity::open(&keys.bundle, &unlock, &account.owner()).map_err(not_opened)?;
         // La signature couvre la clé du séquestre : si le serveur en montrait une autre ici,
         // elle ne correspondrait pas à ce que le premier poste a signé.
         VaultKey::open(&keys.key_record, &identity, &account.owner(), &account.escrow()?)

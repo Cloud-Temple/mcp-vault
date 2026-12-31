@@ -21,9 +21,14 @@ const MASTER: &str = "phrase de passe d'essai";
 
 type Hook = Box<dyn FnMut(&str, &str, Result<Answer>) -> Result<Answer> + Send>;
 
+/// Méthode, morceau d'adresse, combien.
+type Stop = Option<(&'static str, &'static str, usize)>;
+
 #[derive(Clone, Default)]
 struct Line {
     cut: Arc<Mutex<bool>>,
+    /// Demandes à perdre AVANT le serveur.
+    stop: Arc<Mutex<Stop>>,
     hook: Arc<Mutex<Option<Hook>>>,
 }
 
@@ -62,6 +67,12 @@ impl Remote for Wire {
     fn send(&self, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Result<Answer> {
         if *self.line.cut.lock().unwrap() {
             return Err(Error::Offline("câble débranché".into()));
+        }
+        if let Some((m, part, left)) = self.line.stop.lock().unwrap().as_mut()
+            && *left > 0 && *m == method && path.contains(*part)
+        {
+            *left -= 1;
+            return Err(Error::Offline("demande jamais arrivée".into()));
         }
         let answer = self.http.send(method, path, token, body);
         match self.line.hook.lock().unwrap().as_mut() {
@@ -431,6 +442,323 @@ fn rien_de_lisible_sur_le_serveur_ni_sur_le_disque() {
     for text in [secret, "TitreTemoin", MASTER, secrets.account_key.as_str(), secrets.token.as_str()] {
         assert!(!base.contains(text) && !local.contains(text), "{text} lisible");
     }
+    // Témoins : la modification en attente est bien dans ce qui a été lu, et un texte en clair s'y verrait.
+    let draft = rusqlite::Connection::open(&a.path).unwrap().query_row("SELECT draft FROM outbox", [], |r| r.get::<_, String>(0)).unwrap();
+    assert!(local.contains(&draft[..40]) && local.contains(&a.account.principal_id.to_string()));
+}
+
+/// Coffre neuf : tant que rien n'a été écrit, chaque lecture est complète et ne contient pas la fiche.
+#[test]
+fn premiere_fiche_dont_l_envoi_n_arrive_pas() {
+    for restored in [false, true] {
+        let mut a = first(&world());
+        if restored {
+            banc("snapshot", json!({}));
+        }
+        let id = a.add(login("Banque", "un")).unwrap();
+        *a.line.stop.lock().unwrap() = Some(("PUT", "items/", 3));
+        for _ in 0..2 {
+            assert_eq!(a.sync().unwrap_err().code(), "offline");
+            let status = a.status().unwrap();
+            assert_eq!((status.pending, status.proposals), (1, 0), "elle attend toujours son envoi");
+        }
+        if restored {
+            banc("restore", json!({}));
+        }
+        a = a.restart();
+        a.edit(id, "deux");
+        assert_eq!(a.sync().unwrap_err().code(), "offline");
+        assert_eq!(a.clean().proposals, 0);
+        assert_eq!((a.passwords(), other(&a).passwords()), (vec!["deux".to_owned()], vec!["deux".to_owned()]));
+    }
+}
+
+#[test]
+fn quarante_modifications_hors_ligne_sans_proposition() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "départ")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.line.cut(true);
+    (0..40).for_each(|n| a.edit(id, &format!("essai {n}")));
+    a.line.cut(false);
+    for post in [&a, &b] {
+        assert_eq!(post.clean().proposals, 0);
+        assert_eq!(post.passwords(), ["essai 39"]);
+    }
+}
+
+/// Deux enregistrements partis de la même version : le second n'a pas vu le premier.
+#[test]
+fn second_enregistrement_depuis_une_version_ancienne() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "départ")).unwrap();
+    a.clean();
+    for (n, lost) in [(0, false), (1, true)] {
+        let opened = a.get(id).unwrap();
+        a.save(id, &opened, login("Banque", "premier")).unwrap();
+        *a.line.stop.lock().unwrap() = Some(("PUT", "items/", usize::from(!lost)));
+        if lost {
+            a.line.lose("PUT", "items/", 1);
+        }
+        assert_eq!(a.sync().unwrap_err().code(), "offline");
+        a.line.off();
+        a.save(id, &opened, login("Banque", "second")).unwrap();
+        assert_eq!(a.sync().unwrap().proposals, 0, "cas {n}");
+        assert_eq!(versions(&a, id), ["premier", "second"], "cas {n} : un conflit, pas un remplacement");
+        let seen: Vec<Uuid> = a.branches(id).unwrap().iter().map(|b| b.tag).collect();
+        a.resolve(id, login("Banque", "choisi"), false, &seen).unwrap();
+        a.clean();
+    }
+}
+
+#[test]
+fn suppression_arrivee_pendant_la_saisie() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let b = other(&a);
+    let opened = a.get(id).unwrap();
+    b.set_trashed(id, true).unwrap();
+    b.clean();
+    a.clean();
+    a.save(id, &opened, login("Banque", "deux")).unwrap();
+    a.clean();
+    b.clean();
+    for post in [&a, &b] {
+        assert_eq!(post.passwords(), ["deux"], "la modification l'emporte sur la corbeille");
+    }
+}
+
+/// Restauration d'avant un changement de clé, sur un serveur qui ne demande pas de la changer.
+#[test]
+fn ancienne_cle_rendue_changee_sans_que_le_serveur_le_demande() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let b = other(&a);
+    banc("snapshot", json!({}));
+    a.revoke_device(b.account.device_id).unwrap();
+    a.clean();
+    assert_eq!(a.key_generation().unwrap(), 2);
+    banc("restore", json!({}));
+    sql("UPDATE vault_personal.principals SET rekey_wanted=false");
+    *a.line.stop.lock().unwrap() = Some(("POST", "rekey", 1));
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    assert_eq!(a.key_generation().unwrap(), 1, "témoin : l'ancienne clé est bien revenue");
+    let a = a.restart();
+    let changes = Arc::new(Mutex::new(0));
+    let seen = changes.clone();
+    a.line.on(move |method, path, answer| {
+        *seen.lock().unwrap() += i32::from(method == "POST" && path.contains("rekey"));
+        answer
+    });
+    a.clean();
+    a.line.off();
+    // Le numéro 2, repris pour une autre clé, serait remarqué ensuite et changé encore : deux envois.
+    assert_eq!(*changes.lock().unwrap(), 1, "un numéro déjà servi a été repris");
+    assert_eq!(sql("SELECT key_generation FROM vault_personal.principals"), json!([["3"]]), "un numéro jamais servi");
+    a.clean();
+    assert_eq!((a.key_generation().unwrap(), a.passwords()), (3, vec!["un".to_owned()]), "une seule fois");
+}
+
+/// Un poste a été retiré : la clé qu'il connaît ne doit plus rien protéger de nouveau.
+#[test]
+fn rien_ne_part_avant_le_changement_de_cle() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.revoke_device(b.account.device_id).unwrap();
+    let id = a.add(login("Nouvelle", "deux")).unwrap();
+    a.edit_all("trois");
+    *a.line.stop.lock().unwrap() = Some(("POST", "rekey", 1));
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    assert_eq!(sql("SELECT count(*) FROM vault_personal.versions"), json!([["1"]]), "rien n'est parti sous l'ancienne clé");
+    assert!(a.status().unwrap().pending == 2 && a.get(id).is_ok(), "rien n'est perdu non plus");
+    a.clean();
+    assert_eq!(sql("SELECT DISTINCT generation FROM vault_personal.versions"), json!([["2"]]));
+    assert_eq!(a.restart().passwords(), ["trois", "trois"]);
+}
+
+/// « Remettre » ne garde l'actuelle que si l'historique sait garder ce qui change : les mots de passe.
+#[test]
+fn proposition_remise_sans_effacer_une_note_ni_une_cle() {
+    for (secret, together) in [(false, true), (true, false)] {
+        let a = first(&world());
+        let id = a.add(login("Serveur", "un")).unwrap();
+        a.clean();
+        banc("snapshot", json!({}));
+        a.edit(id, "deux");
+        a.clean();
+        let b = other(&a);
+        banc("restore", json!({}));
+        // B, inscrit après la sauvegarde, n'existe plus ; A propose sa version perdue.
+        drop(b);
+        a.clean();
+        let opened = a.get(id).unwrap();
+        let mut now = login("Serveur", "trois");
+        if secret {
+            now.fields.push(Field::new("private_key", "secret", "clé SSH"));
+        }
+        a.save(id, &opened, now).unwrap();
+        a.clean();
+        let proposal = a.proposals().unwrap().into_iter().find(|p| p.item.as_ref().is_some_and(|i| password(i) == "deux")).unwrap();
+        let back = a.accept_proposal(proposal.id).unwrap();
+        a.clean();
+        assert_eq!(back == id, together);
+        let all: Vec<Item> = a.list("").unwrap().iter().map(|s| a.get(s.id).unwrap().item).collect();
+        assert!(all.iter().any(|i| password(i) == "deux"));
+        if together {
+            assert!(all[0].history.iter().any(|h| h.value.as_str() == "trois"));
+        } else {
+            assert!(all.iter().any(|i| i.field("private_key") == Some("clé SSH")), "la clé a disparu");
+        }
+    }
+}
+
+/// Un serveur un temps faussé ne doit pas laisser de quoi bloquer le poste une fois redevenu sain.
+#[test]
+fn nombres_hors_bornes_refuses_puis_tout_repart() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    type Change = fn(&mut Value);
+    let changes: [Change; 8] = [
+        |page| page["cursor"] = json!(1_000_000_000_000_000_000_u64),
+        |page| page["bundle_version"] = json!(u32::MAX),
+        |page| page["bundle_version"] = json!(i32::MAX),
+        |page| page["bundle_version"] = json!(0),
+        |page| page["items"][0]["revision"] = json!(0),
+        |page| page["items"][0]["revision"] = json!((1_u64 << 62) + 1),
+        |page| page["items"][0]["current"]["wrapped_key"] = json!("AAAA"),
+        |page| (page["reset"], page["more"], page["cursor"]) = (json!(true), json!(true), json!(5)),
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        a.edit(id, &format!("essai {n}"));
+        let mut asked = 0;
+        a.line.on(move |method, path, answer| {
+            let mut answer = answer?;
+            if method == "GET" && path.contains("sync") {
+                asked += 1;
+                assert!(asked < 10, "cas {n} : le poste tourne en rond");
+                if answer.body["items"] == json!([]) {
+                    answer.body["items"] = json!([{"item_id": Uuid::new_v4(), "epoch": Uuid::new_v4(), "revision": 1, "change_seq": 1, "state": "live",
+                        "current": {"mutation_id": Uuid::new_v4(), "parent_epoch": null, "parent_revision": null, "state": "live", "generation": 1,
+                                    "wrapped_key": encode(&[0; 60]), "content": "AAAA"}, "branches": []}]);
+                }
+                change(&mut answer.body);
+            }
+            Ok(answer)
+        });
+        assert_eq!(a.sync().unwrap_err().code(), "alert", "cas {n}");
+        a.line.off();
+        assert_eq!(a.clean().proposals, 0, "cas {n}");
+        assert_eq!(a.passwords(), [format!("essai {n}")]);
+    }
+}
+
+#[test]
+fn mot_de_passe_change_sans_reponse_du_serveur() {
+    for arrived in [true, false] {
+        let a = first(&world());
+        a.add(login("Banque", "un")).unwrap();
+        a.clean();
+        if arrived {
+            a.line.lose("PUT", "keys", 2);
+        } else {
+            *a.line.stop.lock().unwrap() = Some(("PUT", "keys", 2));
+        }
+        a.change_password(MASTER, "nouveau maître", cheap()).expect("le changement vaut ici, il partira plus tard");
+        a.line.off();
+        let a = a.restart_with("nouveau maître");
+        a.lock();
+        assert_eq!(a.unlock(MASTER).unwrap_err().code(), "wrong_password");
+        a.unlock("nouveau maître").unwrap();
+        a.clean();
+        // Un poste ajouté ensuite le confirme : c'est bien ce que le serveur a.
+        let mut enrollment = Enrollment::new(Invitation::parse(&a.invite_device().unwrap().0).unwrap(), "poste 2").unwrap();
+        enrollment.send(&*wire(&a.line)).unwrap();
+        assert!(enrollment.create(MASTER, cheap()).is_err(), "le coffre existe : il se rejoint");
+        assert_eq!(enrollment.join(MASTER, &a.account_key().unwrap()).err().unwrap().code(), "wrong_password");
+        enrollment.join("nouveau maître", &a.account_key().unwrap()).unwrap();
+        a.change_password("nouveau maître", "encore un autre", cheap()).unwrap();
+        assert!(!a.status().unwrap().password_changed_elsewhere);
+    }
+}
+
+/// Une enveloppe falsifiée n'est pas une faute de frappe : la personne chercherait son erreur pour rien.
+#[test]
+fn enveloppe_falsifiee_a_l_ajout_d_un_poste() {
+    let a = first(&world());
+    type Change = fn(&mut Value);
+    let changes: [(Change, &str); 4] = [
+        (|_| (), "ok"),
+        (|body| body["bundle"]["rank"] = json!(7), "alert"),
+        (|body| body["org"]["escrow_threshold"] = json!(0), "alert"),
+        (|body| body["org"]["escrow_shares"] = json!(99), "alert"),
+    ];
+    for (n, (change, wanted)) in changes.into_iter().enumerate() {
+        let line = Line::default();
+        line.on(move |_, _, answer| answer.map(|mut answer| { change(&mut answer.body); answer }));
+        let mut enrollment = Enrollment::new(Invitation::parse(&a.invite_device().unwrap().0).unwrap(), "poste 2").unwrap();
+        let result = enrollment.send(&*wire(&line)).map(drop).and_then(|()| enrollment.join(MASTER, &a.account_key().unwrap()).map(drop));
+        assert_eq!(result.as_ref().map_or_else(|e| e.code(), |()| "ok"), wanted, "cas {n}");
+    }
+}
+
+#[test]
+fn coffre_plein_dit_avant_l_ajout() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    let db = rusqlite::Connection::open(&a.path).unwrap();
+    db.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<19998) \
+                      INSERT INTO items(item_id,body) SELECT 'factice-'||i,'{}' FROM n").unwrap();
+    assert_eq!(a.add_all(vec![login("a", "1"), login("b", "2")]).unwrap_err().code(), "invalid");
+    a.add(login("Dernière", "deux")).unwrap();
+    assert_eq!(a.add(login("De trop", "trois")).unwrap_err().code(), "invalid");
+    db.execute("DELETE FROM items WHERE item_id LIKE 'factice-%'", []).unwrap();
+    assert_eq!(a.clean().pending, 0);
+    assert_eq!(a.passwords(), ["un", "deux"]);
+}
+
+/// La clé change pendant une ouverture : celle retenue à la fin doit être la nouvelle.
+#[test]
+fn ouverture_pendant_un_changement_de_cle() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    a.change_password(MASTER, MASTER, KdfParameters::with_cost(262_144, 8, 1).unwrap()).unwrap();
+    let b = other(&a);
+    a.revoke_device(b.account.device_id).unwrap();
+    std::thread::scope(|threads| {
+        let opening = threads.spawn(|| a.unlock(MASTER));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        a.sync().unwrap();
+        assert!(!opening.is_finished(), "témoin : la dérivation dure encore");
+        opening.join().unwrap().unwrap();
+    });
+    assert_eq!((a.key_generation().unwrap(), a.passwords()), (2, vec!["un".to_owned()]));
+    a.add(login("Suite", "deux")).unwrap();
+    a.clean();
+    assert_eq!(a.restart().passwords(), ["un", "deux"]);
+}
+
+#[test]
+fn ajout_groupe_tout_ou_rien() {
+    let a = first(&world());
+    let block = |sql: &str| rusqlite::Connection::open(&a.path).unwrap().execute_batch(sql).unwrap();
+    block("CREATE TRIGGER panne BEFORE INSERT ON outbox WHEN (SELECT count(*) FROM outbox)>=2 BEGIN SELECT RAISE(ABORT,'disque plein'); END");
+    let items = || vec![login("a", "1"), login("", "sans titre"), login("b", "2"), login("c", "3")];
+    assert_eq!(a.add_all(items()).unwrap_err().code(), "storage");
+    assert_eq!((a.status().unwrap().pending, a.passwords().len()), (0, 0));
+    block("DROP TRIGGER panne");
+    let (added, refused) = a.add_all(items()).unwrap();
+    assert_eq!((added, refused.len(), a.passwords()), (3, 1, vec!["1".to_owned(), "2".into(), "3".into()]));
+    a.clean();
+    a.lock();
+    assert_eq!(a.add_all(items()).unwrap_err().code(), "locked");
+    assert_eq!(a.devices().unwrap_err().code(), "locked", "verrouillé, le jeton du poste ne sert pas");
 }
 
 #[test]
@@ -1093,7 +1421,7 @@ fn accuse_perdu_puis_numero_d_envoi_oublie() {
 /// Créée, reçue, mais l'accusé se perd ; effacée ailleurs, puis oubliée du serveur avec son numéro d'envoi.
 #[test]
 fn creation_sans_accuse_puis_effacee_ailleurs() {
-    let a = first(&world());
+    let mut a = first(&world());
     a.add(login("Reste", "r")).unwrap();
     a.clean();
     let b = other(&a);
@@ -1112,6 +1440,9 @@ fn creation_sans_accuse_puis_effacee_ailleurs() {
     sql("UPDATE vault_personal.items SET purged_at=purged_at-interval '181 days'");
     sql("UPDATE vault_personal.mutations SET created_at=created_at-interval '181 days'");
     banc("maintain", json!({}));
+    // Le temps a passé sur ce poste aussi : sa fiche a plus que l'âge d'une corbeille.
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_trash_kept(time::Duration::ZERO);
+    a.unlock(MASTER).unwrap();
     a.clean();
     b.clean();
     for post in [&a, &b] {
