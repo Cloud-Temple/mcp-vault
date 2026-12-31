@@ -1052,6 +1052,9 @@ const click = async (text) => {
         asked.length = 0;
         await native('copy', key);
         assert(!asked.includes('copy_text'), 'une valeur voilée se copie sans avoir été dévoilée');
+        const drag = (node) => { let kept = true; document.activeElement = node; heard.dragstart({ target: {}, preventDefault() { kept = false; } }); return kept; };
+        assert.deepEqual([drag(key), drag(entered('Certificat'))], [false, true], 'glisser : une valeur voilée reste en place, une autre non');
+        document.activeElement = null;
         S.editing = S.dirty = false;
         answers.edit = before;
         Object.assign(answers, { list: () => [] });

@@ -496,4 +496,9 @@ for (const name of ["copy", "cut"]) {
   });
 }
 
+// Glisser une sélection voilée la déposerait en clair ailleurs.
+addEventListener("dragstart", (e) => {
+  if ([e.target, document.activeElement].some((n) => n?.classList?.contains("veiled"))) e.preventDefault();
+});
+
 boot().catch((error) => { app.replaceChildren(h("div.empty", icon("clash"), h("h2", "MCP Vault ne peut pas démarrer"), h("p", error.message))); toast(error.message, true); });
