@@ -801,6 +801,27 @@ fn changement_de_mot_de_passe_mal_confirme() {
     a.change_password("nouveau maître", "encore un autre", cheap()).unwrap();
 }
 
+/// Premier envoi reçu mais sans réponse, puis poste retiré : les autres postes ont déjà le nouveau mot de passe.
+#[test]
+fn poste_retire_pendant_le_changement_de_mot_de_passe() {
+    let a = first(&world());
+    let mut sent = 0;
+    a.line.on(move |method, path, answer| {
+        if method != "PUT" || !path.contains("keys") {
+            return answer;
+        }
+        sent += 1;
+        if sent == 1 {
+            return Err(Error::Offline("réponse perdue".into()));
+        }
+        Ok(Answer { status: 401, body: json!({"status": "error", "error_type": "device_unknown", "message": "retiré"}) })
+    });
+    a.change_password(MASTER, "nouveau maître", cheap()).expect("annoncer un échec ferait oublier le bon mot de passe");
+    a.lock();
+    assert_eq!(a.unlock(MASTER).unwrap_err().code(), "wrong_password");
+    a.unlock("nouveau maître").unwrap();
+}
+
 /// Refus : l'ancien mot de passe reste le seul bon.
 #[test]
 fn changement_de_mot_de_passe_refuse() {

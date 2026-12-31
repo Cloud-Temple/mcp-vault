@@ -1499,7 +1499,11 @@ impl Vault {
         };
         let mut answer = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
         if matches!(answer, Err(Error::Offline(_))) {
-            answer = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
+            let again = call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body));
+            // Poste retiré entre les deux : cela ne dit rien du premier envoi, dont l'issue reste inconnue.
+            if !matches!(again, Err(Error::Revoked)) {
+                answer = again;
+            }
         }
         let inner = self.lock_inner();
         match answer {

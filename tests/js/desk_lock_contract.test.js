@@ -143,6 +143,23 @@ const click = async (text) => {
         await boot();
         await settle();
 
+        // Premier envoi sans réponse, nom corrigé, renvoi : le poste garde le premier nom, et l'écran le dit.
+        const { enroll: known } = answers;
+        answers.enroll = () => { throw { code: 'offline', message: 'injoignable' }; };
+        const naming = () => root.querySelectorAll('input').find((i) => i.attributes['aria-label'] === 'Nom de ce poste');
+        naming().value = 'Mac';
+        $('#toast').textContent = '';
+        await submit();
+        assert(root.textContent.includes('injoignable'), 'témoin : l\'envoi devait échouer');
+        answers.enroll = known;
+        naming().value = 'Portable';
+        await submit();
+        assert($('#toast').textContent.includes('« Mac »'), 'nom ignoré sans le dire, après une panne');
+        await boot();
+        await settle();
+        naming().value = 'Mac';
+        $('#toast').textContent = '';
+
         // Mauvais lien : la personne revient en arrière, et voit à quel serveur elle se confie.
         await submit();
         assert(root.textContent.includes('https://v.test'), 'adresse du serveur absente avant le choix du mot de passe');
