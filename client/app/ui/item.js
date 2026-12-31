@@ -212,14 +212,17 @@ function form(item, save) {
     const long = LONG.includes(field.name) || field.value.includes("\n");
     const hidden = !["text", "url"].includes(field.kind);
     const input = h(long ? "textarea.input.mono" : "input.input" + (hidden ? ".mono" : ""), { value: field.value, placeholder: EXAMPLES[field.name], "aria-label": labelOf(field), autocomplete: "off", spellcheck: "false" });
-    if (hidden && !long) input.type = "password";
+    // Une zone de texte n'a pas de type « mot de passe » : une clé privée y est voilée par le style.
+    const veil = (on) => (long ? input.classList.toggle("veiled", on) : (input.type = on ? "password" : "text"));
+    let veiled = hidden;
+    if (hidden) veil(true);
     const label = field.name ? h("span.label-input", labelOf(field)) : h("input.label-input", { value: field.label, placeholder: "Nom du champ", "aria-label": "Nom du champ", autocomplete: "off" });
     const row = { field, input, label };
-    const box = h("div", hidden && !long
-      ? h("div.with", input, iconButton("eye", "Afficher", () => (input.type = input.type === "password" ? "text" : "password")))
+    const box = h("div", hidden
+      ? h("div.with", input, iconButton("eye", "Afficher", () => veil((veiled = !veiled))))
       : input);
     if (field.name === "password") {
-      const open = h("button.link.small", { type: "button", onclick: () => { open.hidden = true; box.append(generator((text) => { input.value = text; input.type = "text"; S.dirty = true; })); } }, "Générer un mot de passe");
+      const open = h("button.link.small", { type: "button", onclick: () => { open.hidden = true; box.append(generator((text) => { input.value = text; veil((veiled = false)); S.dirty = true; })); } }, "Générer un mot de passe");
       box.append(open);
     }
     const line = h("div.edit-line", h("div", label, box), h("div.side", iconButton("close", "Retirer " + labelOf(field), () => { rows.splice(rows.indexOf(row), 1); line.remove(); S.dirty = true; })));

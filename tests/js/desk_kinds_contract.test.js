@@ -24,6 +24,9 @@ assert.deepStrictEqual(Object.keys(TEMPLATES).sort(), [...kinds].sort(), 'chaque
 const dom = text('dom.js');
 const paths = new Function(`${dom.slice(dom.indexOf('const PATHS'), dom.indexOf('const SVG'))}; return PATHS;`)();
 const app = text('app.js');
+// Deux entrées de la barre au même intitulé ne se distinguent pas.
+const titles = [...app.matchAll(/entry\("\w+", "([^"]+)"/g)].map((m) => m[1]).concat(kinds.map((k) => KINDS[k].many));
+assert.strictEqual(new Set(titles).size, titles.length, titles.join(', '));
 const reserved = [...app.matchAll(/entry\("(\w+)"/g)].map((m) => m[1]).concat('all', 'star', 'tag', 'settings');
 assert.ok(reserved.includes('health') && reserved.includes('trash'), 'témoin : les pages sont bien lues');
 for (const kind of kinds) {

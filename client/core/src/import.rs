@@ -230,7 +230,7 @@ fn bitwarden(text: &str) -> Result<Imported> {
                 "key"
             }
             Some(4) => {
-                bitwarden_identity(&mut item, &entry["identity"]);
+                out.omitted += bitwarden_identity(&mut item, &entry["identity"]);
                 "identity"
             }
             kind => {
@@ -256,7 +256,8 @@ fn bitwarden(text: &str) -> Result<Imported> {
     Ok(out)
 }
 
-fn bitwarden_identity(item: &mut Item, identity: &Value) {
+/// Rend le nombre de valeurs qui n'ont pas pu être reprises.
+fn bitwarden_identity(item: &mut Item, identity: &Value) -> usize {
     const NAMES: [(&str, &str, &str, &str); 11] = [
         ("title", "", "text", "Civilité"),
         ("firstName", "first_name", "text", ""),
@@ -277,12 +278,16 @@ fn bitwarden_identity(item: &mut Item, identity: &Value) {
     let town = format!("{} {}", str_of(identity, "postalCode"), str_of(identity, "city"));
     let lines = [str_of(identity, "address1"), str_of(identity, "address2"), str_of(identity, "address3"), town.trim(), str_of(identity, "state"), str_of(identity, "country")];
     add(item, "address", "text", "", &lines.into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n"));
+    // Présent, mais ni texte ni vide : annoncé comme les champs libres.
+    let odd = |v: &&Value| !(v.is_string() || v.is_null());
+    let lost = identity.as_object().map_or(0, |o| o.values().filter(odd).count());
     // Un champ ajouté depuis par Bitwarden : gardé sous son nom, masqué faute de savoir ce qu'il contient.
     for (name, value) in identity.as_object().into_iter().flatten() {
         if !ADDRESS.contains(&name.as_str()) && !NAMES.iter().any(|(from, ..)| from == name) {
             add(item, "", "secret", name, value.as_str().unwrap_or_default());
         }
     }
+    lost
 }
 
 /// Catégories de 1Password. Une catégorie inconnue devient un identifiant : tous ses champs sont gardés.
@@ -294,7 +299,7 @@ fn category(code: &str) -> &'static str {
         "100" => "software",
         "101" => "bank",
         "102" => "database",
-        "103" => "driver",
+        "103" | "104" => "driver",
         "105" | "107" => "membership",
         "106" => "passport",
         "108" | "113" => "medical",
@@ -308,32 +313,40 @@ fn category(code: &str) -> &'static str {
     }
 }
 
+/// Formes de 1Password affichables ; toute autre est masquée.
+const SHOWN: [&str; 9] = ["string", "email", "phone", "date", "monthYear", "address", "menu", "gender", "creditCardType"];
+
 /// Champs de 1Password qui ont leur équivalent : nom et forme. Les autres gardent leur libellé.
 fn equivalent(kind: &str, id: &str) -> Option<(&'static str, &'static str)> {
     Some(match (kind, id) {
         ("card", "cardholder") => ("holder", "text"),
         ("card", "cvv") => ("cvv", "secret"),
         ("card" | "membership", "pin") | ("bank", "telephonePin") => ("pin", "secret"),
-        ("card", "expiry") | ("membership" | "driver" | "passport", "expiry_date") | ("api", "expires") => ("expiry", "text"),
+        ("card", "expiry") | ("membership" | "driver" | "passport", "expiry_date") | ("api" | "driver", "expires") => ("expiry", "text"),
         ("identity", "firstname") => ("first_name", "text"),
         ("identity", "lastname") => ("last_name", "text"),
         ("identity" | "driver" | "passport", "birthdate") => ("birthdate", "text"),
         ("identity", "company") => ("company", "text"),
+        // Réponse à une question secrète : elle ouvre un compte autant qu'un mot de passe.
+        ("identity", "remindera") => ("", "secret"),
         ("identity", "jobtitle") => ("job", "text"),
         ("identity" | "driver", "address") => ("address", "text"),
-        ("identity", "defphone") => ("phone", "text"),
+        ("identity", "defphone" | "cellphone") | ("bank", "branchPhone") => ("phone", "text"),
         ("identity", "email") | ("software", "reg_email") => ("email", "text"),
         ("identity" | "server" | "database" | "api", "username") | ("email", "pop_username") => ("username", "text"),
         ("server" | "database", "password") | ("email", "pop_password") | ("wifi", "wireless_password") => ("password", "secret"),
-        ("server", "url") | ("database" | "api", "hostname") => ("host", "text"),
+        ("server", "url") | ("database", "hostname") => ("host", "text"),
+        ("api", "hostname") => ("url", "url"),
         ("database", "database_type") => ("engine", "text"),
         ("database", "port") => ("port", "text"),
         ("database", "database") => ("database", "text"),
         ("bank", "bankName") => ("bank", "text"),
         ("bank", "owner") | ("software", "reg_name") => ("holder", "text"),
-        ("driver" | "passport", "fullname") | ("membership", "member_name") => ("holder", "text"),
+        ("driver" | "passport", "fullname") | ("driver", "name") | ("membership", "member_name") => ("holder", "text"),
         ("bank", "iban") => ("iban", "secret"),
         ("bank", "swift") => ("bic", "text"),
+        // Sans équivalent, mais ils valent un IBAN : gardés sous leur libellé, et masqués.
+        ("bank", "accountNo" | "routingNo") => ("", "secret"),
         ("driver" | "passport", "number") => ("number", "secret"),
         ("driver", "class") => ("classes", "text"),
         ("passport", "nationality") => ("nationality", "text"),
@@ -344,7 +357,7 @@ fn equivalent(kind: &str, id: &str) -> Option<(&'static str, &'static str)> {
         ("medical", "number") => ("ssn", "secret"),
         ("medical", "healthcareprofessional") => ("doctor", "text"),
         ("membership", "org_name" | "company_name") => ("organisation", "text"),
-        ("membership", "membership_no") => ("member_number", "text"),
+        ("membership", "membership_no" | "member_id") => ("member_number", "text"),
         ("wifi", "network_name") => ("ssid", "text"),
         ("wifi", "wireless_security") => ("security", "text"),
         ("email", "pop_server") => ("imap", "text"),
@@ -441,7 +454,11 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
                 Value::Object(object) if kind == "email" => str_of(&Value::Object(object.clone()), "email_address").into(),
                 Value::Object(object) if kind == "sshKey" => str_of(&Value::Object(object.clone()), "privateKey").into(),
                 Value::Object(object) if kind == "address" => {
-                    object.values().filter_map(Value::as_str).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(", ")
+                    // Dans l'ordre d'une enveloppe, puis ce qui serait inconnu.
+                    const LINES: [&str; 5] = ["street", "zip", "city", "state", "country"];
+                    let known = LINES.iter().filter_map(|name| object.get(*name));
+                    let other = object.iter().filter(|(name, _)| !LINES.contains(&name.as_str())).map(|(_, v)| v);
+                    known.chain(other).filter_map(Value::as_str).filter(|v| !v.is_empty()).collect::<Vec<_>>().join(", ")
                 }
                 Value::Null => continue,
                 Value::Object(_) => {
@@ -455,14 +472,18 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
             out.omitted += usize::from(shown.is_empty() && value.as_object().is_some_and(|o| o.values().any(|v| !v.is_null() && v != "")));
             let (name, shape) = match (kind.as_str(), str_of(field, "id")) {
                 ("totp", _) => ("totp", "totp"),
-                ("url", _) => ("", "url"),
                 ("creditCardNumber", _) => ("number", "secret"),
                 ("sshKey", _) => ("private_key", "secret"),
-                // Un même nom ne sert qu'une fois : le second garde son libellé, sans se faire passer pour le premier.
-                (_, id) if equivalent(&item.kind, id).is_some_and(|(name, _)| item.field(name).is_none()) => equivalent(&item.kind, id).expect("vérifié"),
-                ("string" | "email" | "phone" | "date" | "monthYear" | "address" | "menu" | "gender" | "creditCardType", _) => ("", "text"),
-                _ => ("", "secret"),
+                (shape, id) => match equivalent(&item.kind, id) {
+                    // Un même nom ne sert qu'une fois : le second garde son libellé, et reste masqué comme le premier.
+                    Some((name, shape)) => (if item.field(name).is_none() { name } else { "" }, shape),
+                    None if shape == "url" => ("", "url"),
+                    None if SHOWN.contains(&shape) => ("", "text"),
+                    None => ("", "secret"),
+                },
             };
+            // Masqué là-bas, masqué ici, même quand ce champ s'affiche d'ordinaire.
+            let shape = if kind == "concealed" { "secret" } else { shape };
             // Gardé même pour un champ reconnu : deux codes à usage unique ne se distinguent que par lui.
             let label = match (title.as_str(), label) {
                 ("", label) => label.to_owned(),
@@ -615,14 +636,14 @@ mod tests {
     /// Un numéro de pièce d'identité s'affiche masqué ; un renvoi ou une forme inconnue est annoncé.
     #[test]
     fn identite_masquee_et_valeurs_inconnues_annoncees() {
-        let text = r#"{"items":[{"type":4,"name":"Moi","identity":{"firstName":"D","ssn":"1","passportNumber":"2","licenseNumber":"3","address1":"1 rue A","postalCode":"75001","city":"Paris","country":"FR","nouveau":"?"},
+        let text = r#"{"items":[{"type":4,"name":"Moi","identity":{"firstName":"D","ssn":"1","passportNumber":"2","licenseNumber":"3","address1":"1 rue A","postalCode":"75001","city":"Paris","country":"FR","nouveau":"?","age":42},
           "fields":[{"name":"renvoi","type":3,"value":null,"linkedId":400},{"name":"vide","type":0,"value":null},{"name":"plein","type":0,"value":"v"}]}]}"#;
         let out = read(text.as_bytes()).unwrap();
         let hidden = |name: &str| out.items[0].fields.iter().find(|f| f.name == name || f.label == name).unwrap().is_secret();
         assert_eq!(["first_name", "ssn", "passport_number", "license_number", "nouveau", "plein"].map(hidden), [false, true, true, true, true, false]);
         assert_eq!((out.items[0].kind.as_str(), out.items[0].field("address")), ("identity", Some("1 rue A\n75001 Paris\nFR")));
         assert_eq!(out.items[0].fields.len(), 7, "rien en double, rien de perdu");
-        assert_eq!(out.omitted, 1, "le renvoi, pas le champ vide");
+        assert_eq!(out.omitted, 2, "le renvoi et la valeur qui n'est pas un texte, pas le champ vide");
 
         let data = r#"{"accounts":[{"vaults":[{"attrs":{"name":"P"},"items":[{"categoryUuid":"114","overview":{"title":"Serveur"},"details":{"notesPlain":"n","sections":[{"title":"","fields":[
             {"title":"clé","value":{"sshKey":{"autreForme":"SECRET"}}},{"title":"courriel","value":{"email":{"adresse":"a@b.fr"}}},{"title":"vide","value":{"email":{"email_address":""}}},{"title":"bonne","value":{"sshKey":{"privateKey":"K"}}}]}]}}]}]}]}"#;
@@ -639,40 +660,49 @@ mod tests {
     fn categories_de_1password_dans_les_bons_formulaires() {
         let screen = include_str!("../../app/ui/state.js");
         let forms = screen.split("export const TEMPLATES").nth(1).unwrap();
-        let cases: [(&str, &str, &[&str]); 16] = [
-            ("002", "card", &["cardholder", "cvv", "expiry", "pin"]),
-            ("004", "identity", &["firstname", "lastname", "birthdate", "company", "jobtitle", "address", "defphone", "email", "inconnu"]),
-            ("100", "software", &["product_version", "reg_code", "reg_name", "reg_email"]),
-            ("101", "bank", &["bankName", "owner", "iban", "swift", "accountNo", "telephonePin"]),
-            ("102", "database", &["database_type", "hostname", "port", "database", "username", "password", "sid"]),
-            ("103", "driver", &["fullname", "number", "class", "birthdate", "expiry_date"]),
-            ("105", "membership", &["org_name", "member_name", "membership_no", "pin", "expiry_date"]),
-            ("106", "passport", &["fullname", "number", "nationality", "birthdate", "birthplace", "issue_date", "expiry_date", "issuing_authority"]),
-            ("107", "membership", &["company_name", "membership_no"]),
-            ("108", "medical", &["name", "number"]),
-            ("109", "wifi", &["network_name", "wireless_password", "wireless_security", "disk_password"]),
-            ("110", "server", &["url", "username", "password", "admin_console_password"]),
-            ("111", "email", &["pop_username", "pop_password", "pop_server", "smtp_server", "smtp_password"]),
-            ("112", "api", &["username", "credential", "hostname", "expires"]),
-            ("115", "crypto", &["recoveryPhrase", "walletAddress"]),
+        let labels = screen.split("export const LABELS").nth(1).unwrap().split("};").next().unwrap();
+        // « ! » : masqué à l'arrivée, écrit ici champ par champ pour ne rien déduire du code vérifié.
+        let cases: [(&str, &str, &[&str]); 17] = [
+            ("002", "card", &["cardholder", "cvv!", "expiry", "pin!"]),
+            ("004", "identity", &["firstname", "lastname", "birthdate", "company", "jobtitle", "address", "defphone", "email", "remindera!", "inconnu"]),
+            ("100", "software", &["product_version", "reg_code!", "reg_name", "reg_email"]),
+            ("101", "bank", &["bankName", "owner", "iban!", "swift", "accountNo!", "routingNo!", "telephonePin!"]),
+            ("102", "database", &["database_type", "hostname", "port", "database", "username", "password!", "sid"]),
+            ("103", "driver", &["fullname", "number!", "class", "birthdate", "expiry_date"]),
+            ("104", "driver", &["name", "number!", "expires", "state"]),
+            ("105", "membership", &["org_name", "member_name", "membership_no", "pin!", "expiry_date"]),
+            ("106", "passport", &["fullname", "number!", "nationality", "birthdate", "birthplace", "issue_date", "expiry_date", "issuing_authority"]),
+            ("107", "membership", &["company_name", "member_id"]),
+            ("108", "medical", &["name", "number!"]),
+            ("109", "wifi", &["network_name", "wireless_password!", "wireless_security"]),
+            ("110", "server", &["url", "username", "password!"]),
+            ("111", "email", &["pop_username", "pop_password!", "pop_server", "smtp_server"]),
+            ("112", "api", &["username", "credential!", "hostname", "expires"]),
+            ("115", "crypto", &["recoveryPhrase!", "walletAddress", "password!"]),
             ("999", "login", &["quelconque"]),
         ];
         for (code, kind, ids) in cases {
             // « string » : la forme que 1Password donne même à un numéro de passeport ou à un IBAN.
-            let fields: Vec<_> = ids.iter().chain(ids.iter().take(1)).map(|id| serde_json::json!({"id": id, "title": format!("titre {id}"), "value": {"string": format!("valeur {id}")}})).collect();
+            // Tous en double : le second de chaque champ est aussi secret que le premier.
+            let fields: Vec<_> = ids.iter().chain(ids).map(|id| id.trim_end_matches('!')).map(|id| serde_json::json!({"id": id, "title": format!("titre {id}"), "value": {"string": format!("valeur {id}")}})).collect();
             let entry = serde_json::json!({"categoryUuid": code, "overview": {"title": "Fiche"}, "details": {"sections": [{"fields": fields}]}});
             let item = one_password_item(&mut Imported::default(), &entry);
-            assert_eq!((item.kind.as_str(), item.fields.len()), (kind, ids.len() + 1), "{code}");
+            assert_eq!((item.kind.as_str(), item.fields.len()), (kind, 2 * ids.len()), "{code}");
+            for (field, id) in item.fields.iter().zip(ids.iter().chain(ids)) {
+                assert_eq!(field.is_secret(), id.ends_with('!'), "{code}.{id}");
+            }
             let form = forms.split(&format!("  {kind}: \"")).nth(1).unwrap().split('"').next().unwrap();
             for field in item.fields.iter().filter(|f| !f.name.is_empty()) {
-                assert!(screen.contains(&format!("{}: \"", field.name)), "{} n'a pas de libellé", field.name);
+                assert!(labels.contains(&format!("{}: \"", field.name)), "{} n'a pas de libellé", field.name);
                 assert_eq!(item.fields.iter().filter(|f| f.name == field.name).count(), 1, "{code}.{}", field.name);
-                if let Some(planned) = form.split(' ').find(|n| n.trim_end_matches('!') == field.name) {
-                    assert_eq!(field.is_secret(), planned.ends_with('!'), "{code}.{}", field.name);
-                }
+                let planned = form.split(' ').find(|n| n.trim_end_matches('!') == field.name);
+                // Hors du formulaire de saisie, mais connus de tous les types.
+                assert!(planned.is_some() || ["username", "password", "pin"].contains(&field.name.as_str()), "{code}.{} : aucune case", field.name);
+                assert!(planned.is_none_or(|p| field.is_secret() == p.ends_with('!')), "{code}.{}", field.name);
             }
             if code != "999" {
-                assert!(!item.fields[0].name.is_empty() && item.fields.last().unwrap().name.is_empty(), "{code} : le second garde son libellé");
+                assert!(!item.fields[0].name.is_empty(), "{code}");
+                assert!(item.fields[ids.len()..].iter().all(|f| f.name.is_empty()), "{code} : le second garde son libellé");
             }
         }
         let known = |code: &str, id: &str, name: &str| {
@@ -684,6 +714,20 @@ mod tests {
             known(code, id, "password");
         }
         known("112", "credential", "api_key");
+        // Même exportée sous la forme d'un lien, l'adresse d'un serveur est son hôte.
+        let entry = serde_json::json!({"categoryUuid": "110", "details": {"sections": [{"fields": [{"id": "url", "value": {"url": "srv.test"}}, {"id": "x", "value": {"url": "https://a.fr"}}]}]}});
+        let item = one_password_item(&mut Imported::default(), &entry);
+        assert_eq!((item.field("host"), item.fields[1].kind.as_str()), (Some("srv.test"), "url"));
+
+        // Masqué dans 1Password, ou numéro de compte : jamais affiché ici, quel que soit le champ.
+        let entry = serde_json::json!({"categoryUuid": "101", "details": {"sections": [{"fields": [
+            {"id": "owner", "value": {"concealed": "a"}}, {"id": "bankName", "value": {"string": "b"}},
+            {"id": "accountNo", "title": "compte", "value": {"string": "c"}}, {"id": "routingNo", "title": "guichet", "value": {"string": "d"}},
+            {"id": "branchAddress", "value": {"address": {"city": "Paris", "country": "fr", "street": "1 rue A", "zip": "75001", "autre": "bât. B"}}}]}]}});
+        let item = one_password_item(&mut Imported::default(), &entry);
+        assert_eq!(item.fields.iter().map(|f| (f.value.as_str(), f.is_secret())).collect::<Vec<_>>(),
+            [("a", true), ("b", false), ("c", true), ("d", true), ("1 rue A, 75001, Paris, fr, bât. B", false)]);
+        assert_eq!((item.fields[2].label.as_str(), item.fields[3].label.as_str()), ("compte", "guichet"));
     }
 
     /// Un nom écrit une fois dans le fichier est recopié dans chaque fiche : 1,5 Mio en demanderait 10 000.

@@ -20,7 +20,9 @@ class Node {
     constructor(tag = '') {
         Object.assign(this, { tagName: tag.toUpperCase(), children: [], attributes: {}, listeners: {}, className: '', dataset: {}, scrollTop: 0, clientHeight: 0 });
         Object.assign(this, { style: {}, value: '' });
-        this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+        const names = () => this.className.split(' ').filter(Boolean);
+        this.classList = { contains: (n) => names().includes(n), add: (n) => { this.classList.remove(n); this.className = [...names(), n].join(' '); },
+            remove: (n) => { this.className = names().filter((m) => m !== n).join(' '); }, toggle: (n, on = !names().includes(n)) => this.classList[on ? 'add' : 'remove'](n) };
     }
     append(...nodes) { for (const n of nodes) { if (n instanceof Node) n.parent = this; this.children.push(n); } }
     prepend(...nodes) { this.children.unshift(...nodes); }
@@ -658,7 +660,7 @@ const click = async (text) => {
                 const before = { ...answers };
                 const { select } = await import(pathToFileURL(path.join(folder, 'app.js')));
                 const items = ['a', 'b'].map((id) => ({ id, kind: 'login', title: 'Fiche ' + id, subtitle: '', favorite: false, trashed: false, tags: [] }));
-                Object.assign(answers, { list: () => items, health: () => ({ weak: ['a'], reused: [], insecure_url: [] }), trash: () => null, branches: () => [],
+                Object.assign(answers, { list: () => items, health: () => ({ total: 1, weak: ['a'], reused: [], insecure_url: [] }), trash: () => null, branches: () => [],
                     open: () => ({ tag: 't', kind: 'login', title: 'Fiche', trashed: false, favorite: false, tags: [], fields: [], notes: '', history: [], updated_at: '' }),
                     service_vaults: () => { throw { code: 'service_absent', message: 'x' }; } });
                 const trash = async () => {
@@ -736,7 +738,7 @@ const click = async (text) => {
                     await go(view);
                     const text = $('#app').textContent;
                     assert(text.includes('Lecture impossible') && !text.includes(absent), `${command} : échec présenté comme une absence`);
-                    answers[command] = () => (command === 'health' ? { weak: [], reused: [], insecure_url: [] } : []);
+                    answers[command] = () => (command === 'health' ? { total: 0, weak: [], reused: [], insecure_url: [] } : []);
                     await click('Réessayer');
                     assert($('#app').textContent.includes(absent), `${command} : témoin`);
                 }
@@ -1023,6 +1025,35 @@ const click = async (text) => {
         held = null;
         release();
         await settle();
+        // Une note n'a rien à copier d'un geste : ni demande, ni message d'erreur.
+        Object.assign(answers, { list: () => [{ ...card, kind: 'note' }], open: () => ({ ...card, kind: 'note', tag: 'v9' }) });
+        await show();
+        asked.length = 0;
+        heard.keydown({ metaKey: true, key: 'c', preventDefault() {} });
+        root.querySelector('.row').listeners.dblclick();
+        await settle();
+        assert(!asked.includes('copy'), 'une note demande la copie d\'un mot de passe');
+        Object.assign(answers, { list: () => [] });
+
+        // Modifier une fiche ne montre aucun secret, même sur plusieurs lignes : une clé privée se voile et se dévoile.
+        const { edit: before } = answers;
+        answers.edit = () => ({ item: { ...card, kind: 'certificate', notes: '', history: [], updated_at: '', fields: [
+            { name: 'certificate', label: '', kind: 'text', value: 'PUBLIC' }, { name: 'private_key', label: '', kind: 'secret', value: 'PRIVE\nSUITE' }, { name: 'password', label: '', kind: 'secret', value: 'court' }] } });
+        await start();
+        const entered = (name) => root.querySelectorAll('input,textarea').find((n) => n.attributes['aria-label'] === name);
+        const open = (name) => (entered(name).tagName === 'TEXTAREA' ? !entered(name).classList.contains('veiled') : entered(name).type !== 'password');
+        assert.deepEqual(['Certificat', 'Clé privée', 'Mot de passe'].map(open), [true, false, false], 'secret affiché dès « Modifier »');
+        for (const name of ['Clé privée', 'Mot de passe']) {
+            const eye = entered(name).parent.querySelector('button');
+            for (const expected of [true, false]) { eye.listeners.click({ target: eye }); await settle(); assert.equal(open(name), expected, name); }
+        }
+        assert(fs.readFileSync(path.join(ui, 'app.css'), 'utf8').includes('textarea.veiled { -webkit-text-security: disc; }'), 'le voile doit avoir un effet');
+        const key = Object.assign(entered('Clé privée'), { selectionStart: 0, selectionEnd: 5 });
+        asked.length = 0;
+        await native('copy', key);
+        assert(!asked.includes('copy_text'), 'une valeur voilée se copie sans avoir été dévoilée');
+        S.editing = S.dirty = false;
+        answers.edit = before;
         Object.assign(answers, { list: () => [] });
 
         // Une action sur un champ désigné par sa place nomme la version affichée.

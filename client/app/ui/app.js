@@ -175,7 +175,7 @@ const VIEWS = [["all", "Toutes les fiches", "all"], ["star", "Favoris", "star"],
 const shown = () => S.items.filter((i) =>
   S.view === "trash" ? i.trashed : !i.trashed && (S.view === "all" || (S.view === "star" ? i.favorite : S.view === "tag" ? i.tags.includes(S.tag) : i.kind === S.view)));
 
-const copyMain = (item) => item && copy("copy", { id: item.id, name: KINDS[item.kind]?.main || "password" });
+const copyMain = (item) => item && item.kind !== "note" && copy("copy", { id: item.id, name: KINDS[item.kind]?.main || "password" });
 
 const TAGS = 100;
 function nav() {
@@ -217,7 +217,7 @@ function list() {
     const first = Math.max(0, Math.floor(rows.scrollTop / ROW) - 5);
     const last = Math.min(items.length, first + Math.ceil((rows.clientHeight || 900) / ROW) + 10);
     canvas.replaceChildren(...items.slice(first, last).map((item, i) => {
-      const row = h("div.row", { role: "option", id: "f-" + item.id, "aria-selected": String(item.id === S.selected), onclick: () => select(item.id), ondblclick: () => item.kind !== "note" && copyMain(item) },
+      const row = h("div.row", { role: "option", id: "f-" + item.id, "aria-selected": String(item.id === S.selected), onclick: () => select(item.id), ondblclick: () => copyMain(item) },
         tile(item), h("div", h("b", item.title), h("small", item.subtitle || KINDS[item.kind]?.one || "")),
         h("span.marks", item.error || item.conflict ? icon("clash", "clash") : item.pending ? icon("clock") : null, item.favorite && icon("star", "star")));
       row.style.top = (first + i) * ROW + "px";
@@ -485,7 +485,7 @@ for (const name of ["copy", "cut"]) {
     const text = typed ? before.slice(start, end) : String(getSelection());
     if (!text) return;
     e.preventDefault();
-    if (typed && field.type === "password") return; // masqué : le système non plus ne le copie pas
+    if (typed && (field.type === "password" || field.classList?.contains("veiled"))) return; // masqué : le système non plus ne le copie pas
     if (name !== "cut" || !typed) return copy("copy_text", { text });
     // Le formulaire attend avec la coupe : enregistré entre-temps, il partirait avec le texte coupé.
     await busy(field.closest("form, .dialog") || field, async () => {

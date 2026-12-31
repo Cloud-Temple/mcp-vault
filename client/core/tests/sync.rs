@@ -425,6 +425,26 @@ fn deux_postes_voient_la_meme_chose() {
 }
 
 #[test]
+fn sante_de_tous_les_mots_de_passe() {
+    let world = world();
+    let a = first(&world);
+    let of = |kind: &str, title: &str, fields: Vec<Field>| a.add(Item { kind: kind.into(), title: title.into(), fields, ..Default::default() }).unwrap();
+    let weak = a.add(login("Site", "azerty")).unwrap();
+    let wifi = of("wifi", "Bureau", vec![Field::new("ssid", "text", "b"), Field::new("password", "secret", "azerty")]);
+    of("server", "Sain", vec![Field::new("password", "secret", "v7#Kq9!xTz2@Lm4$Wp")]);
+    // Ni mot de passe, ni mot de passe en corbeille : hors du compte.
+    of("code", "Porte", vec![Field::new("pin", "secret", "1234")]);
+    let gone = a.add(login("Ancien", "azerty")).unwrap();
+    a.set_trashed(gone, true).unwrap();
+    let mut health = a.health().unwrap();
+    let mut both = vec![weak, wifi];
+    both.sort();
+    health.weak.sort();
+    health.reused.iter_mut().for_each(|g| g.sort());
+    assert_eq!((health.total, &health.weak, &health.reused), (3, &both, &vec![both.clone()]));
+}
+
+#[test]
 fn rien_de_lisible_sur_le_serveur_ni_sur_le_disque() {
     let world = world();
     let a = first(&world);

@@ -63,6 +63,7 @@ textarea.input { resize: vertical; min-height: 92px; line-height: 1.5; }
 select.input { cursor: default; }
 .input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .input::placeholder { color: var(--faint); }
+textarea.veiled { -webkit-text-security: disc; }
 .with { position: relative; }
 .with .input { padding-right: 44px; }
 .with .icon-btn { position: absolute; right: 4px; top: 4px; }
