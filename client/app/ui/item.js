@@ -99,8 +99,9 @@ export async function renderItem(host, id) {
       : [iconButton("star", "Favori", async () => { await attempt(() => invoke("favorite", { id, favorite: !item.favorite })); await refresh(); }, { "aria-pressed": String(item.favorite) }),
          S.app.service && iconButton("server", "Copier dans un coffre de service", () => copyToService(id, item)),
          iconButton("trash", "Mettre à la corbeille", () => confirmDialog("Mettre à la corbeille ?", `« ${item.title} » y restera 30 jours, puis sera effacée définitivement.${summary?.conflict ? " Tant que ses versions en conflit ne sont pas départagées, elle n'est pas effacée." : ""}`, "Mettre à la corbeille", async () => {
-           await attempt(() => invoke("trash", { id, trashed: true }), "Fiche mise à la corbeille");
-           await select(null);
+           if ((await attempt(() => invoke("trash", { id, trashed: true }), "Fiche mise à la corbeille")) === undefined) return;
+           if (S.selected === id && !S.editing) S.selected = null; // une autre a pu être ouverte depuis
+           await refresh();
          })),
          button("Modifier", () => edit(id), "", "pen")]));
   page.append(h("div.head", tile(item, true), h("div", h("h1", item.title), item.tags.length > 0 && h("div.tags", item.tags.map((t) => h("span.tag", t))))));
@@ -127,7 +128,8 @@ export async function renderItem(host, id) {
 }
 
 async function conflict(id, blocked) {
-  const versions = (await attempt(() => invoke("branches", { id }))) || [];
+  const versions = await attempt(() => invoke("branches", { id }));
+  if (!versions) return h("div.note.warn", icon("clash"), h("div", h("b", "Cette fiche a plusieurs versions"), h("p", "Elles n'ont pas pu être lues : rouvrir la fiche pour réessayer.")));
   const seen = versions.map((v) => v.tag);
   return h("div.note.warn", icon("clash"), h("div",
     h("b", `${versions.length} versions de cette fiche`),

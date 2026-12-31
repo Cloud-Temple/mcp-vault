@@ -8,16 +8,19 @@ const page = (title, lead, ...content) => h("div.page", h("h1.title", title), le
 
 const pickItem = (id, note) => {
   const item = S.items.find((i) => i.id === id);
-  return item && h("button.pick", { type: "button", onclick: async () => { await go("all"); select(id); } }, tile(item), h("div", h("b", item.title), h("span.soft.small", note || item.subtitle)), icon("next"));
+  return item && h("button.pick", { type: "button", onclick: async () => { await go("all"); if (S.view === "all" && !S.selected) select(id); } }, tile(item), h("div", h("b", item.title), h("span.soft.small", note || item.subtitle)), icon("next"));
 };
 
 // Une page de milliers de lignes figerait la fenêtre : les suivantes viennent quand celles-ci sont traitées.
 const SHOWN = 200;
 const rest = (all, shown = SHOWN) => all.length > shown && h("p.body.soft.small", `${shown} affichées sur ${all.length}. Les suivantes apparaîtront quand celles-ci seront traitées.`);
 
+/** Une lecture qui échoue n'est jamais présentée comme une absence. */
+const unread = (view) => h("div.card", h("div.empty", icon("clash"), h("h2", "Lecture impossible"), h("p", "Ce contenu existe peut-être : il n'a pas pu être lu."), button("Réessayer", () => again(view))));
+
 export async function health() {
   const found = await attempt(() => invoke("health"));
-  if (!found) return page("Santé des mots de passe");
+  if (!found) return page("Santé des mots de passe", null, unread("health"));
   const reused = found.reused.flat();
   const troubled = new Set([...found.weak, ...reused]);
   const total = S.items.filter((i) => !i.trashed && i.kind === "login").length;
@@ -42,14 +45,16 @@ const REASONS = {
 };
 
 export async function review() {
-  const list = (await attempt(() => invoke("proposals"))) || [];
+  const lead = "Versions que ce poste garde et que votre coffre ne contient plus. Rien n'est remis ni effacé sans vous.";
+  const list = await attempt(() => invoke("proposals"));
+  if (!list) return page("À vérifier", lead, unread("review"));
   // Une carte déjà en cours de traitement n'accepte plus rien : ni second clic, ni l'autre choix.
   const act = (card, command, text) => async () => {
     if (card.inert) return;
     await busy(card, () => attempt(() => invoke(command, { proposal: card.proposal }), text));
     await refresh(true);
   };
-  return page("À vérifier", "Versions que ce poste garde et que votre coffre ne contient plus. Rien n'est remis ni effacé sans vous.",
+  return page("À vérifier", lead,
     list.length === 0 && h("div.card", h("div.empty", icon("shield"), h("h2", "Rien à vérifier"))),
     list.map((p) => {
       const card = Object.assign(h("div.card"), { proposal: p.id });
@@ -98,12 +103,12 @@ export async function service() {
   }
   const open = (prefix) => { S.service = { vault: at.vault, prefix }; go("service"); };
   const parts = at.prefix.split("/").filter(Boolean);
-  const keys = (await attempt(() => invoke("service_keys", { vault: at.vault, path: at.prefix }))) || [];
+  const keys = (await attempt(() => invoke("service_keys", { vault: at.vault, path: at.prefix })));
   return page(at.vault, null,
     h("div.crumbs", h("button.link", { type: "button", onclick: () => { S.service = { vault: null, prefix: "" }; go("service"); } }, "Coffres de service"), icon("next"),
       h("button.link", { type: "button", onclick: () => open("") }, at.vault),
       parts.map((p, i) => [icon("next"), h("button.link", { type: "button", onclick: () => open(parts.slice(0, i + 1).join("/") + "/") }, p)])),
-    keys.length ? h("div.card", keys.map((k) => k.endsWith("/")
+    !keys ? unread("service") : keys.length ? h("div.card", keys.map((k) => k.endsWith("/")
       ? h("button.pick", { type: "button", onclick: () => open(at.prefix + k) }, h("span.tile.t5", icon("folder")), h("div", h("b", k.slice(0, -1))), icon("next"))
       : h("button.pick", { type: "button", onclick: () => showSecret(at.vault, at.prefix + k) }, h("span.tile.t1", icon("key")), h("div", h("b", k)), icon("next"))))
       : h("div.card", h("div.empty", icon("folder"), h("h2", "Aucun secret ici"))));

@@ -616,6 +616,106 @@ const click = async (text) => {
                 answers.service_vaults = usual;
             }
 
+            // Suite tardive d'une action quittée : elle ne touche ni la page ni la fiche ouvertes depuis.
+            {
+                const before = { ...answers };
+                const { select } = await import(pathToFileURL(path.join(folder, 'app.js')));
+                const items = ['a', 'b'].map((id) => ({ id, kind: 'login', title: 'Fiche ' + id, subtitle: '', favorite: false, trashed: false, tags: [] }));
+                Object.assign(answers, { list: () => items, health: () => ({ weak: ['a'], reused: [], insecure_url: [] }), trash: () => null, branches: () => [],
+                    open: () => ({ tag: 't', kind: 'login', title: 'Fiche', trashed: false, favorite: false, tags: [], fields: [], notes: '', history: [], updated_at: '' }),
+                    service_vaults: () => { throw { code: 'service_absent', message: 'x' }; } });
+                const trash = async () => {
+                    await go('all');
+                    await select('a');
+                    await settle();
+                    await click('Mettre à la corbeille');
+                    held = 'trash';
+                    root.querySelector('#layer').querySelectorAll('button').at(-1).listeners.click({ target: null });
+                    await settle();
+                };
+                const pick = async () => {
+                    await go('health');
+                    held = 'list';
+                    await click('Fiche a');
+                };
+                for (const [name, start] of Object.entries({ trash, pick })) {
+                    await start();
+                    const late = release;
+                    held = null;
+                    $('#layer').replaceChildren();
+                    await go('service');
+                    const field = $('.token');
+                    field.value = 'EN COURS';
+                    late();
+                    await settle();
+                    assert(field.isConnected && field.value === 'EN COURS', `${name} : jeton effacé par une action quittée`);
+                    field.value = '';
+                    assert.equal(S.view, 'service');
+                }
+                // Chaque protection seule : une page sans liste n'est jamais remplacée par une fiche…
+                await go('service');
+                const alone = $('.token');
+                await select('a');
+                await settle();
+                assert(alone.isConnected, 'fiche dessinée par-dessus une page');
+                // … et une fiche demandée ailleurs ne s'ouvre pas dans la liste choisie depuis.
+                await pick();
+                const later = release;
+                held = null;
+                await go('star');
+                later();
+                await settle();
+                assert.deepEqual([S.view, S.selected], ['star', null]);
+                // Une autre fiche ouverte pendant la mise à la corbeille le reste ; la même se ferme.
+                for (const [opened, left] of [['b', 'b'], ['a', null]]) {
+                    await trash();
+                    const late = release;
+                    held = null;
+                    $('#layer').replaceChildren();
+                    await select(opened);
+                    late();
+                    await settle();
+                    assert.equal(S.selected, left);
+                }
+                await pick();
+                held = null;
+                release();
+                await settle();
+                assert.deepEqual([S.view, S.selected], ['all', 'a'], 'témoin : le chemin direct ouvre bien la fiche');
+                // Refusée : la fiche reste ouverte.
+                answers.trash = () => { throw { code: 'invalid', message: 'refus' }; };
+                await trash();
+                held = null;
+                await settle();
+                assert.equal(S.selected, 'a');
+                $('#layer').replaceChildren();
+
+                // Une lecture en échec n'est jamais affichée comme une absence, et se réessaie.
+                Object.assign(answers, { service_vaults: before.service_vaults, trash: () => null });
+                const cases = { health: ['health', 'Aucun mot de passe faible'], proposals: ['review', 'Rien à vérifier'], service_keys: ['service', 'Aucun secret ici'] };
+                for (const [command, [view, absent]] of Object.entries(cases)) {
+                    S.service = { vault: 'web', prefix: '' };
+                    answers[command] = () => { throw { code: 'offline', message: 'panne' }; };
+                    await go(view);
+                    const text = $('#app').textContent;
+                    assert(text.includes('Lecture impossible') && !text.includes(absent), `${command} : échec présenté comme une absence`);
+                    answers[command] = () => (command === 'health' ? { weak: [], reused: [], insecure_url: [] } : []);
+                    await click('Réessayer');
+                    assert($('#app').textContent.includes(absent), `${command} : témoin`);
+                }
+                items[0].conflict = true;
+                answers.branches = () => { throw { code: 'storage', message: 'panne' }; };
+                await go('all');
+                await select('a');
+                await settle();
+                const text = $('.detail').textContent;
+                assert(text.includes('pas pu être lues') && !text.includes('0 versions'), text);
+                S.service = { vault: null, prefix: '' };
+                for (const name of Object.keys(answers)) if (!(name in before)) delete answers[name];
+                Object.assign(answers, before);
+                await go('all');
+            }
+
             // Import de 100 000 étiquettes : la navigation reste immédiate, et celle qui est ouverte y figure.
             {
                 const { list } = answers;

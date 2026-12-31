@@ -245,7 +245,7 @@ function notices() {
 
 export function renderDetail() {
   const host = $(".detail");
-  if (!host || S.editing) return;
+  if (!host || S.editing || PAGES[S.view]) return; // une page sans liste occupe seule cette place
   if (S.selected) return renderItem(host, S.selected);
   const notes = notices();
   host.replaceChildren(notes.length ? h("div.page", notes) : h("div.empty", icon("shield"), h("h2", "Choisissez une fiche"), h("p", "Double-cliquez sur un identifiant pour copier son mot de passe.")));
