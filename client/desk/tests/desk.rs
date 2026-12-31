@@ -721,6 +721,18 @@ fn import_d_une_fiche_rangee_dans_deux_dossiers() {
     post.ok("import_run", json!({ "import": found["import"] }));
     let list = post.ok("list", json!({ "query": "" }));
     assert_eq!((&list[0]["tags"], &list[0]["favorite"]), (&json!(["Perso", "Travail"]), &json!(true)));
+    // Déjà présente : elle n'est pas modifiée, et une étiquette de plus est annoncée.
+    let again = |folder: &str| {
+        let file = json!({"encrypted": false, "folders": [{"id": "a", "name": folder}], "items": [entry("a", false)]});
+        let found = post.ok("import_read", json!({ "data": encode(file.to_string().as_bytes()) }));
+        (found["count"].clone(), found["omitted"].clone())
+    };
+    assert_eq!((again("Perso"), again("Clients")), ((json!(0), json!(0)), (json!(0), json!(1))));
+    // Trop d'étiquettes réunies : refusé, jamais écarté en silence.
+    let folders: Vec<Value> = (0..1500).map(|n| json!({"id": n.to_string(), "name": format!("d{n}")})).collect();
+    let items: Vec<Value> = (0..1500).map(|n| json!({"type": 2, "name": "Note", "notes": "x", "folderId": n.to_string()})).collect();
+    let file = json!({"encrypted": false, "folders": folders, "items": items});
+    assert_eq!(post.code("import_read", json!({ "data": encode(file.to_string().as_bytes()) })), "invalid");
 }
 
 #[test]

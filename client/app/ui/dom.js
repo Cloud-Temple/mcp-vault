@@ -77,13 +77,25 @@ export function toast(message, bad = false) {
   toastTimer = setTimeout(() => (node.className = ""), bad ? 6000 : 2400);
 }
 
+/** Fige `node` pendant l'action : ce qui y serait saisi entre-temps ne partirait pas et disparaîtrait avec lui. */
+export async function busy(node, action) {
+  const before = document.activeElement;
+  node.inert = true;
+  try {
+    return await action();
+  } finally {
+    node.inert = false;
+    if (document.activeElement === document.body) before?.focus?.();
+  }
+}
+
 /** Ouvre une fenêtre ; rend la fonction de fermeture. */
 export function dialog(title, text, body, buttons = []) {
   const before = document.activeElement;
   const close = () => { veil.remove(); before?.focus?.(); };
   const box = h("div.dialog", { role: "dialog", "aria-modal": "true", "aria-label": title },
     h("h2", title), text && h("p", text), body,
-    h("div.foot", buttons.map(([label, action, kind]) => button(label, async () => { if ((await action?.()) !== false) close(); }, kind))));
+    h("div.foot", buttons.map(([label, action, kind]) => button(label, async () => { if (!box.inert && (await busy(box, async () => action?.())) !== false) close(); }, kind))));
   const veil = h("div.veil", {
     onmousedown: (e) => e.target === veil && close(),
     onkeydown: (e) => {

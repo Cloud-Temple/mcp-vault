@@ -1,5 +1,5 @@
 // Démarrage, ouverture du coffre, cadre et liste.
-import { $, button, confirmDialog, h, icon, iconButton, toast } from "./dom.js";
+import { $, busy, button, confirmDialog, h, icon, iconButton, toast } from "./dom.js";
 import { KINDS, S, attempt, copy, forgetAnswers, invoke, when, whenLocked } from "./state.js";
 import { chooseKind, renderItem, tile } from "./item.js";
 import * as pages from "./pages.js";
@@ -36,16 +36,18 @@ function secretInput(label, props = {}) {
 function step(title, text, fields, label, action) {
   const error = h("p.error", { role: "alert" });
   const submit = h("button.btn.main.wide", { type: "submit" }, label);
-  return h("form", { onsubmit: async (e) => {
+  const form = h("form", { onsubmit: async (e) => {
     e.preventDefault();
+    if (submit.disabled) return;
     submit.disabled = true;
     error.textContent = "";
-    try { await action(); } catch (problem) {
+    try { await busy(form, action); } catch (problem) {
       if (problem.code === "locked") return boot(); // poste mis en veille pendant la création
       error.textContent = problem.message;
     }
     submit.disabled = false;
   } }, h("h2", title), h("p.soft", text), h("br"), fields, error, submit);
+  return form;
 }
 
 function welcome() {
@@ -362,5 +364,23 @@ addEventListener("keydown", (e) => {
     if (next) { e.preventDefault(); select(next.id); }
   }
 });
+
+// Ctrl+C, menu contextuel ou « Couper » sur un texte sélectionné : la même copie suivie que les boutons,
+// sinon la valeur resterait dans le presse-papiers après le délai, et après la fermeture.
+for (const name of ["copy", "cut"]) {
+  addEventListener(name, async (e) => {
+    const field = document.activeElement;
+    const typed = typeof field?.selectionStart === "number";
+    const [start, end] = typed ? [field.selectionStart, field.selectionEnd] : [];
+    const before = typed && field.value;
+    const text = typed ? before.slice(start, end) : String(getSelection());
+    if (!text) return;
+    e.preventDefault();
+    if (typed && field.type === "password") return; // masqué : le système non plus ne le copie pas
+    if (!(await copy("copy_text", { text })) || name !== "cut" || !typed || field.value !== before) return;
+    field.setRangeText("", start, end, "end");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
 
 boot().catch((error) => { app.replaceChildren(h("div.empty", icon("clash"), h("h2", "MCP Vault ne peut pas démarrer"), h("p", error.message))); toast(error.message, true); });

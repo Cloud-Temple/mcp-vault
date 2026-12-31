@@ -63,6 +63,13 @@ fn history<'a>(out: &mut Imported, item: &mut Item, old: impl Iterator<Item = (&
     item.history = all.into_iter().take(HISTORY).map(|(value, until)| Former { value: Zeroizing::new(value.into()), until: written(until) }).collect();
 }
 
+/// Cette application n'a pas d'archive : une étiquette garde la distinction.
+fn mark_archived(item: &mut Item, archived: bool) {
+    if archived {
+        item.tags.push("Archivé".into());
+    }
+}
+
 fn written(date: Option<time::OffsetDateTime>) -> String {
     date.and_then(|d| d.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()).unwrap_or_default()
 }
@@ -108,6 +115,9 @@ fn table(text: &str) -> Result<Imported> {
     let column = |names: &[&str]| headers.iter().position(|h| names.contains(&h.as_str()));
     let title = column(&["title", "name", "titre", "nom"]);
     let url = column(&["url", "urls", "login_uri", "website", "site", "web site"]);
+    // Seules ces colonnes réunissent plusieurs adresses ; ailleurs, une virgule fait partie de l'adresse.
+    let several = url.is_some_and(|i| ["urls", "login_uri"].contains(&headers[i].as_str()));
+    let archived = column(&["archived"]);
     let username = column(&["username", "login_username", "user", "login", "identifiant", "utilisateur"]);
     let password = column(&["password", "login_password", "mot de passe"]);
     let notes = column(&["notes", "note", "extra", "notesplain"]);
@@ -131,8 +141,7 @@ fn table(text: &str) -> Result<Imported> {
         let mut item = Item { title: cell(title).trim().into(), ..Default::default() };
         add(&mut item, "username", "text", "", cell(username));
         add(&mut item, "password", "secret", "", cell(password));
-        // Bitwarden et 1Password mettent plusieurs adresses dans la même colonne.
-        for address in cell(url).split([',', '\n']).take(MAX_PARTS + 1) {
+        for address in cell(url).split(|c| c == '\n' || (several && c == ',')).take(MAX_PARTS + 1) {
             add(&mut item, "url", "url", "", address.trim());
         }
         add(&mut item, "totp", "totp", "", cell(totp));
@@ -146,6 +155,7 @@ fn table(text: &str) -> Result<Imported> {
         item.notes = Zeroizing::new(cell(notes).to_owned());
         item.tags = cell(tags).split([',', ';']).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).take(MAX_PARTS + 1).collect();
         item.favorite = favorite.is_some_and(|i| matches!(record.get(i), Some("1" | "true")));
+        mark_archived(&mut item, matches!(cell(archived), "1" | "true"));
         item.kind = if item.fields.is_empty() { "note" } else { "login" }.into();
         finish(&mut out, item)?;
     }
@@ -168,7 +178,7 @@ fn bitwarden(text: &str) -> Result<Imported> {
             favorite: entry["favorite"] == true,
             notes: Zeroizing::new(str_of(entry, "notes").into()),
             tags: std::iter::once(&entry["folderId"])
-                .chain(list(entry, "collectionIds").take(MAX_PARTS))
+                .chain(list(entry, "collectionIds").take(MAX_PARTS + 1))
                 .filter_map(|id| folders.get(id.as_str()?).map(|name| (*name).to_owned()))
                 .collect(),
             ..Default::default()
@@ -218,6 +228,7 @@ fn bitwarden(text: &str) -> Result<Imported> {
             add(&mut item, "", kind, str_of(field, "name"), str_of(field, "value"));
         }
         out.attachments += entry["attachments"].as_array().map_or(0, Vec::len);
+        mark_archived(&mut item, entry["archivedDate"].is_string());
         let old = list(entry, "passwordHistory");
         history(&mut out, &mut item, old.map(|h| (str_of(h, "password"), time::OffsetDateTime::parse(str_of(h, "lastUsedDate"), &Rfc3339).ok())));
         finish(&mut out, item)?;
@@ -287,10 +298,14 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
     history(out, &mut item, old.map(|h| (str_of(h, "value"), h["time"].as_i64().and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok()))));
     let urls = overview["urls"].as_array().filter(|u| !u.is_empty());
     match urls {
-        Some(urls) => urls.iter().for_each(|u| add(&mut item, "url", "url", "", str_of(u, "url"))),
+        // « website » est le libellé que 1Password met de lui-même.
+        Some(urls) => urls.iter().for_each(|u| add(&mut item, "url", "url", Some(str_of(u, "label")).filter(|l| *l != "website").unwrap_or_default(), str_of(u, "url"))),
         None => add(&mut item, "url", "url", "", str_of(overview, "url")),
     }
+    mark_archived(&mut item, str_of(entry, "state") == "archived");
     for section in details["sections"].as_array().into_iter().flatten() {
+        // Recopié devant chaque champ : un titre démesuré multiplierait la mémoire demandée.
+        let title: String = str_of(section, "title").chars().take(100).collect();
         for field in section["fields"].as_array().into_iter().flatten() {
             let Some((kind, value)) = field["value"].as_object().and_then(|v| v.iter().next()) else { continue };
             let label = str_of(field, "title");
@@ -328,7 +343,13 @@ fn one_password_item(out: &mut Imported, entry: &Value) -> Item {
                 ("string" | "email" | "phone" | "date" | "monthYear" | "address" | "menu" | "gender" | "creditCardType", _) => ("", "text"),
                 _ => ("", "secret"),
             };
-            add(&mut item, name, shape, if name.is_empty() { label } else { "" }, &shown);
+            let label = match (name, title.as_str(), label) {
+                ("", "", label) => label.to_owned(),
+                ("", title, "") => title.to_owned(),
+                ("", title, label) => format!("{title} : {label}"),
+                _ => String::new(),
+            };
+            add(&mut item, name, shape, &label, &shown);
         }
     }
     item
@@ -347,6 +368,9 @@ mod tests {
         assert_eq!(out.items[0].field("password"), Some("a,\"b\""));
         assert_eq!(out.items[1].title, "sans-titre.fr");
         assert_eq!(out.skipped, ["Vide"]);
+        // Une virgule fait partie de l'adresse, sauf dans une colonne qui en réunit plusieurs.
+        let item = &read(b"name,url,username,password,archived\nCarte,\"https://ex.fr/a,b?c=1,2\",u,p,true\n").unwrap().items[0];
+        assert_eq!((item.field("url"), item.fields.len(), item.tags.as_slice()), (Some("https://ex.fr/a,b?c=1,2"), 3, ["Archivé".to_owned()].as_slice()));
         let bitwarden = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\nPro,1,login,Banque,n,code: 12,0,\"https://a.fr,https://b.fr\",u,p,GEZDGNBV\n";
         let item = &read(bitwarden.as_bytes()).unwrap().items[0];
         assert_eq!((item.favorite, item.tags.as_slice(), item.field("totp")), (true, ["Pro".to_owned()].as_slice(), Some("GEZDGNBV")));
@@ -378,29 +402,31 @@ mod tests {
         let text = r#"{"collections":[{"id":"c","name":"Équipe"}],"items":[
           {"type":1,"name":"Site","collectionIds":["c"],"login":{"username":"u","password":"p","fido2Credentials":[{"credentialId":"x"}]},
            "passwordHistory":[{"lastUsedDate":"2023-01-02T03:04:05.000Z","password":"vieux"},{"lastUsedDate":"2024-01-02T05:04:05+02:00","password":"ancien"}]},
-          {"type":3,"name":"Carte","card":{"number":"4","brand":"Visa"}},
+          {"type":3,"name":"Carte","archivedDate":"2025-01-01T00:00:00Z","card":{"number":"4","brand":"Visa"}},
           {"type":9,"name":"Futur","notes":"n"},
           {"type":2,"name":"Seulement un ancien","passwordHistory":[{"lastUsedDate":null,"password":"seul"}]}]}"#;
         let out = read(text.as_bytes()).unwrap();
         assert_eq!(former(&out.items[0]), [pair("ancien", "2024-01-02T03:04:05Z"), pair("vieux", "2023-01-02T03:04:05Z")]);
         assert_eq!((out.items[0].tags.as_slice(), out.items.len()), (["Équipe".to_owned()].as_slice(), 4));
+        assert_eq!(out.items[1].tags, ["Archivé"]);
         assert!(out.items[1].fields.iter().any(|f| f.value.as_str() == "Visa"));
         assert_eq!(former(&out.items[3]), [pair("seul", "")]);
         assert_eq!(out.omitted, 2, "une clé d'accès et une fiche d'un type inconnu");
 
         let old: Vec<String> = (1..=25).map(|n| format!(r#"{{"value":"p{n}","time":{n}}}"#)).collect();
-        let data = format!(r#"{{"accounts":[{{"vaults":[{{"attrs":{{"name":"Privé"}},"items":[{{"categoryUuid":"001","overview":{{"title":"Site"}},"details":{{
+        let data = format!(r#"{{"accounts":[{{"vaults":[{{"attrs":{{"name":"Privé"}},"items":[{{"categoryUuid":"001","state":"archived","overview":{{"title":"Site","urls":[{{"label":"website","url":"https://a.fr"}},{{"label":"secours","url":"https://b.fr"}}]}},"details":{{
             "loginFields":[{{"designation":"password","value":"p"}},{{"name":"code_client","value":"123","fieldType":"T"}},{{"name":"rester","value":"✓","fieldType":"C"}}],
             "passkey":{{"credentialId":"x"}},"passwordHistory":[{}],
-            "sections":[{{"fields":[{{"title":"lien","value":{{"inconnu":{{"a":1}}}}}},{{"title":"scan","value":{{"file":{{"fileName":"a"}}}}}}]}}]}}}}]}},{{"attrs":{{"name":"Travail"}},"items":[]}}]}}]}}"#, old.join(","));
+            "sections":[{{"title":"Accès","fields":[{{"title":"PIN","value":{{"concealed":"12"}}}},{{"title":"lien","value":{{"inconnu":{{"a":1}}}}}},{{"title":"scan","value":{{"file":{{"fileName":"a"}}}}}}]}}]}}}}]}},{{"attrs":{{"name":"Travail"}},"items":[]}}]}}]}}"#, old.join(","));
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         zip.start_file("export.data", zip::write::SimpleFileOptions::default()).unwrap();
         zip.write_all(data.as_bytes()).unwrap();
         let out = read(&zip.finish().unwrap().into_inner()).unwrap();
         let site = &out.items[0];
         assert_eq!((former(site).len(), &former(site)[0]), (20, &pair("p25", "1970-01-01T00:00:25Z")));
-        assert_eq!(site.tags, ["Privé"]);
-        assert_eq!(site.fields.iter().filter(|f| f.name.is_empty()).map(|f| (f.label.as_str(), f.value.as_str(), f.is_secret())).collect::<Vec<_>>(), [("code_client", "123", true)]);
+        assert_eq!(site.tags, ["Archivé", "Privé"]);
+        assert_eq!(site.fields.iter().filter(|f| f.name == "url").map(|f| f.label.as_str()).collect::<Vec<_>>(), ["", "secours"]);
+        assert_eq!(site.fields.iter().filter(|f| f.name.is_empty()).map(|f| (f.label.as_str(), f.value.as_str(), f.is_secret())).collect::<Vec<_>>(), [("code_client", "123", true), ("Accès : PIN", "12", true)]);
         assert_eq!((out.omitted, out.attachments), (5 + 2, 1), "cinq anciens mots de passe, une clé d'accès, un type inconnu");
     }
 
@@ -424,7 +450,7 @@ mod tests {
         assert_eq!(read(json("Perso", 20_000).as_bytes()).unwrap().items.len(), 20_000);
         assert_eq!(read(csv("pin", 10_000).as_bytes()).unwrap().items.len(), 10_000);
         assert!(read(json("Perso", 20_001).as_bytes()).is_err());
-        for wide in [format!("name,url,password\na,\"{}\",p\n", "x,".repeat(2000)), format!("name,password,tags\na,p,\"{}\"\n", "x,".repeat(2000)), format!("name,password\na,p{}\n", ",x".repeat(2000)), format!("name,password{}\na,p\n", ",x".repeat(2000))] {
+        for wide in [format!("name,url,password\na,\"{}\",p\n", "x\n".repeat(2000)), format!("name,password,tags\na,p,\"{}\"\n", "x,".repeat(2000)), format!("name,password\na,p{}\n", ",x".repeat(2000)), format!("name,password{}\na,p\n", ",x".repeat(2000))] {
             assert!(read(wide.as_bytes()).expect_err("fiche démesurée acceptée").to_string().contains(" plus de 1000 "));
         }
     }

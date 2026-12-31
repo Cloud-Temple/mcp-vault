@@ -3,6 +3,7 @@
 process.exitCode = 1;  // Une attente jamais résolue arrête Node sans erreur : l'échec est la règle.
 /* Application de bureau (v0.40.0), exécutée sous Node avec les VRAIS fichiers de client/app/ui.
  *
+ * Copies par le clavier, saisie pendant un enregistrement, aperçu d'import accepté, et surtout :
  * Une réponse arrivée après un verrouillage ne doit rien afficher : ni la fenêtre d'un secret de
  * service, ni une page calculée avant. Le témoin (sans verrouillage) prouve que l'essai regarde
  * au bon endroit. L'écran qui montre la clé de compte à la création se ferme aussi au verrouillage.
@@ -23,14 +24,16 @@ class Node {
     }
     append(...nodes) { for (const n of nodes) { if (n instanceof Node) n.parent = this; this.children.push(n); } }
     prepend(...nodes) { this.children.unshift(...nodes); }
-    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
-    replaceWith(node) { this.parent.children[this.parent.children.indexOf(this)] = node; node.parent = this.parent; }
-    remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); }
+    replaceChildren(...nodes) { for (const c of this.children) if (c instanceof Node) c.parent = null; this.children = []; this.append(...nodes); }
+    replaceWith(node) { this.parent.children[this.parent.children.indexOf(this)] = node; node.parent = this.parent; this.parent = null; }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); this.parent = null; }
     setAttribute(k, v) { this.attributes[k] = v; if (k === 'id') this.id = v; }
     addEventListener(k, fn) { this.listeners[k] = fn; }
     focus() {}
     click() { picked = this; }
     select() {}
+    get isConnected() { return this === root || !!this.parent?.isConnected; }
+    insertBefore(node, next) { node.parent = this; this.children.splice(this.children.indexOf(next), 0, node); }
     get firstChild() { return this.children[0]; }
     get lastChild() { return this.children.at(-1); }
     get textContent() { return this.children.map((c) => (c instanceof Node ? c.textContent : String(c))).join(' '); }
@@ -46,6 +49,7 @@ class Node {
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
+let selected = '';          // texte sélectionné hors d'un champ
 let picked = null;          // sélecteur de fichier ouvert
 const root = new Node('html');
 const body = new Node('body');
@@ -61,7 +65,7 @@ const answers = {
         account: { display_name: 'Dominique', org_name: 'Exemple', email: '', server: 'https://v.test' },
         status: { pending: 0, proposals: 0, notices: [], last_sync: null } }),
     list: () => [], service_vaults: () => [{ id: 'web', description: '' }], service_keys: () => ['acces'],
-    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
+    service_read: () => ({ password: SECRET }), lock: () => { stage = 'locked'; return null; }, copy_text: () => ({ seconds: 30 }), import_run: () => ({ added: 1, refused: [] }), import_read: () => ({ count: 0, duplicates: 0, attachments: 0, skipped: [], kinds: {} }), account_key: () => KEY, devices: () => [],
     enroll: () => ({ exists: false, escrow_checked: true, account: { org_name: 'Exemple', display_name: 'Dominique', escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'x' } }),
     enroll_create: () => { stage = 'unlocked'; return { account_key: KEY }; },
     unlock: () => { stage = 'unlocked'; return null; }, sync: () => null, health: () => ({ weak: [], reused: [], insecure_url: [] }),
@@ -76,12 +80,15 @@ define('Node', Node);
 define('FileReader', class { constructor() { reader = this; } readAsDataURL() {} });
 define('navigator', { platform: 'Linux' });
 define('matchMedia', () => ({ matches: false, addEventListener() {} }));
-define('addEventListener', () => {});
+const heard = {};           // écouteurs de la fenêtre
+define('addEventListener', (name, fn) => { heard[name] = fn; });
+define('getSelection', () => selected);
 define('requestAnimationFrame', () => {});
 define('setInterval', (fn) => { tick = fn; return 0; });
+define('Event', class {});
 define('document', { body, documentElement: root, activeElement: null, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), querySelector: $ });
 define('window', { __TAURI__: { core: { invoke: async (_, { command, args }) => {
-    if (command === 'import_run') sent = args;
+    if (['import_run', 'copy_text', 'save'].includes(command)) sent = args;
     asked.push(command);
     const answer = answers[command]();
     if (command === held) await new Promise((done) => { release = done; });
@@ -187,6 +194,74 @@ const click = async (text) => {
             await settle();
             assert.equal(asked.includes('import_read'), !moment, moment ? `fichier du coffre d'avant importé (${moment})` : 'témoin : le fichier aurait dû être lu');
         }
+
+        // Copie par le clavier ou le menu : toujours celle que le programme efface, jamais celle du système.
+        stage = 'unlocked';
+        await boot();
+        const native = async (name, focused, text = '') => {
+            let kept = true;
+            sent = null;
+            selected = text;
+            document.activeElement = focused;
+            await heard[name]({ preventDefault() { kept = false; } });
+            selected = '';
+            document.activeElement = body;
+            return [kept, sent?.text];
+        };
+        const field = { selectionStart: 2, selectionEnd: 5, value: 'abSECde', type: 'text', events: 0,
+            setRangeText(_, a, b) { this.value = this.value.slice(0, a) + this.value.slice(b); }, dispatchEvent() { this.events += 1; } };
+        assert.deepEqual(await native('copy', body, SECRET), [false, SECRET]);
+        assert.deepEqual(await native('copy', field), [false, 'SEC']);
+        assert.equal(field.value, 'abSECde');
+        assert.deepEqual(await native('copy', { ...field, type: 'password' }), [false, undefined], 'une valeur masquée ne se copie pas');
+        assert.deepEqual(await native('copy', body), [true, undefined], 'sans sélection, rien à faire');
+        const copies = answers.copy_text;
+        answers.copy_text = () => { throw { code: 'invalid', message: 'refus' }; };
+        await native('cut', field);
+        assert.equal(field.value, 'abSECde', 'rien n\'est retiré si la copie a échoué');
+        answers.copy_text = copies;
+        assert.deepEqual([await native('cut', field), field.value, field.events], [[false, 'SEC'], 'abde', 1]);
+
+        // Saisie pendant l'enregistrement : le formulaire est figé, puis rendu si l'enregistrement échoue.
+        const card = { id: 'f', title: 'Forum', kind: 'note', subtitle: '', tags: [], favorite: false, fields: [], history: [], notes: 'v1', updated_at: '' };
+        Object.assign(answers, { list: () => [card], open: () => card, edit: () => ({ item: card, tag: 't', base: null }), save: () => null });
+        const { select } = await import(pathToFileURL(path.join(folder, 'app.js')));
+        const editor = () => root.querySelector('form');
+        const start = async () => { await boot(); await select('f'); await settle(); await click('Modifier'); };
+        await start();
+        held = 'save';
+        const saving = editor().listeners.submit({ preventDefault() {} });
+        await settle();
+        const frozen = editor();
+        assert.equal(frozen.inert, true, 'saisie possible pendant l\'enregistrement');
+        asked.length = 0;
+        await frozen.listeners.submit({ preventDefault() {} });
+        assert(!asked.includes('save'), 'enregistré deux fois');
+        held = null;
+        release();
+        await saving;
+        await settle();
+        assert(!editor(), 'témoin : le formulaire se ferme une fois la fiche enregistrée');
+        await start();
+        answers.save = () => { throw { code: 'invalid', message: 'refus' }; };
+        await editor().listeners.submit({ preventDefault() {} });
+        await settle();
+        assert.equal(editor().inert, false, 'le formulaire doit être rendu après un échec');
+        // Quitté pendant l'enregistrement : la réponse ne ferme pas la saisie suivante.
+        answers.save = () => null;
+        held = 'save';
+        const left = editor().listeners.submit({ preventDefault() {} });
+        await settle();
+        const { S } = await import(pathToFileURL(path.join(folder, 'state.js')));
+        S.dirty = false;
+        await start();
+        held = null;
+        release();
+        await left;
+        await settle();
+        assert(editor(), 'la saisie commencée ensuite a été fermée');
+        S.editing = S.dirty = false;
+        Object.assign(answers, { list: () => [] });
 
         // Deux aperçus ouverts : accepter le premier désigne bien le premier.
         stage = 'unlocked';

@@ -1,5 +1,5 @@
 // Une fiche : lecture, modification, conflit.
-import { $, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
+import { busy, $, button, confirmDialog, dialog, h, icon, iconButton, ring, toast } from "./dom.js";
 import { KINDS, LABELS, S, TEMPLATES, attempt, copy, invoke, labelOf, when } from "./state.js";
 import { leave, refresh, renderDetail, select } from "./app.js";
 
@@ -209,11 +209,14 @@ function form(item, save) {
   item.fields.forEach((f) => add(f));
 
   const submit = async () => {
+    if (page.inert) return;
     if (!title.value.trim()) { title.focus(); return toast("Donnez un titre à cette fiche", true); }
     const next = { ...item, title: title.value.trim(), notes: notes.value, tags: [...new Set(tags.value.split(",").map((t) => t.trim()).filter(Boolean))],
       fields: rows.map(({ field, input, label }) => ({ ...field, value: input.value, label: field.name ? field.label : label.value.trim() })).filter((f) => f.value !== "") };
-    const id = await attempt(() => save(next), "Fiche enregistrée");
+    const id = await busy(page, () => attempt(() => save(next), "Fiche enregistrée"));
     if (id === undefined) return;
+    // Quittée pendant l'enregistrement : ne rien changer à ce que la personne fait maintenant.
+    if (!page.isConnected) return refresh();
     S.editing = S.dirty = false;
     await refresh();
     await select(id);

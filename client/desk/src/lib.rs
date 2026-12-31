@@ -614,31 +614,41 @@ impl Desk {
             let former: std::collections::BTreeSet<&str> = item.history.iter().map(|h| h.value.as_str()).collect();
             value((&item.kind, &item.title, fields, &item.notes, former)).to_string()
         };
-        // Déjà dans le coffre (None), ou à cette place dans la liste gardée.
+        enum Seen {
+            /// Dans le coffre, avec ces étiquettes et ce favori.
+            Known(Vec<String>, bool),
+            /// À cette place dans la liste gardée.
+            Kept(usize),
+        }
         let mut seen = std::collections::HashMap::new();
         for summary in vault.list("")?.iter().filter(|s| !s.trashed) {
-            seen.insert(print(&vault.get(summary.id)?.item), None);
+            seen.insert(print(&vault.get(summary.id)?.item), Seen::Known(summary.tags.clone(), summary.favorite));
         }
         let total = found.items.len();
         let mut kept: Vec<Item> = Vec::new();
         for item in found.items {
             match seen.entry(print(&item)) {
                 Entry::Vacant(place) => {
-                    place.insert(Some(kept.len()));
+                    place.insert(Seen::Kept(kept.len()));
                     kept.push(item);
                 }
-                // La même fiche rangée dans deux dossiers : une seule, avec les deux étiquettes.
-                Entry::Occupied(place) => {
-                    if let Some(first) = place.get().map(|i| &mut kept[i]) {
+                Entry::Occupied(place) => match place.get() {
+                    // La même fiche rangée dans deux dossiers : une seule, avec les deux étiquettes.
+                    Seen::Kept(place) => {
+                        let first = &mut kept[*place];
                         first.favorite |= item.favorite;
-                        // Sans borne, des milliers de doublons compareraient des millions d'étiquettes.
-                        if first.tags.len() > import::MAX_PARTS {
-                            continue;
-                        }
                         let new: Vec<String> = item.tags.into_iter().filter(|t| !first.tags.contains(t)).collect();
                         first.tags.extend(new);
+                        // Sans borne, des milliers de doublons compareraient des millions d'étiquettes.
+                        if first.tags.len() > import::MAX_PARTS {
+                            return Err(Error::invalid(format!("Fichier refusé : une fiche réunit plus de {} étiquettes", import::MAX_PARTS)));
+                        }
                     }
-                }
+                    // La fiche du coffre n'est pas modifiée ; ce que le fichier y ajouterait est annoncé.
+                    Seen::Known(tags, favorite) => {
+                        found.omitted += usize::from((item.favorite && !favorite) || item.tags.iter().any(|t| !tags.contains(t)));
+                    }
+                },
             }
         }
         found.items = kept;

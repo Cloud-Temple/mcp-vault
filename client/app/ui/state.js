@@ -74,4 +74,5 @@ export function when(text) {
 export async function copy(command, args) {
   const done = await attempt(() => invoke(command, args));
   if (done) toast(`Copié, effacé dans ${done.seconds} s`);
+  return !!done;
 }
