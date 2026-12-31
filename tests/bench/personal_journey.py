@@ -59,7 +59,7 @@ class Post:
                 time.sleep(0.1)
         raise AssertionError("application non démarrée")
 
-    def __call__(self, command, refused=False, **args):
+    def __call__(self, command, refused="", **args):
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}/invoke", data=json.dumps({"command": command, "args": args}).encode(),
                                          headers={"X-Essai": "1"})
         try:
@@ -67,7 +67,8 @@ class Post:
                 answer, ok = json.load(reply), True
         except urllib.error.HTTPError as error:
             answer, ok = json.load(error), False
-        assert ok != refused, (command, answer)
+        # Un refus ne prouve rien s'il a une autre cause que celle attendue.
+        assert (not ok and refused in answer["message"]) if refused else ok, (command, answer)
         return answer
 
 
@@ -140,10 +141,11 @@ def main():
     assert isinstance(raw, str), sorted(token)
     assert [v["id"] for v in first("service_connect", token=raw)] == ["equipe"]
     fiche = first("add", item={**item("Compte de service", username="robot", password="pour-l-equipe"), "notes": ""})["id"]
-    first("service_copy_item", vault="equipe", path="web/robot", id=fiche, tag=first("open", id=fiche)["tag"])
+    version = first("open", id=fiche)["tag"]
+    first("service_copy_item", vault="equipe", path="web/robot", id=fiche, tag=version)
     assert "pour-l-equipe" in json.dumps(first("service_read", vault="equipe", path="web/robot"))
-    first("service_copy_item", refused=True, vault="equipe", path="web/robot", id=fiche)
-    first("service_read", refused=True, vault="metadonnees", path="sql/app")
+    first("service_copy_item", refused="Secret déjà présent", vault="equipe", path="web/robot", id=fiche, tag=version)
+    first("service_read", refused="Accès au coffre refusé", vault="metadonnees", path="sql/app")
     say("coffre de service relié, copie sans remplacement, connexions SQL refusées")
 
     # Récupération : trois administrateurs distincts, puis trois porteurs.
