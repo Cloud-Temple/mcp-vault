@@ -277,6 +277,24 @@ pub struct Bundle {
     pub format: u32,
     pub kdf: KdfParameters,
     pub sealed: String,
+    /// Augmente à chaque changement de mot de passe. Signé avec le reste : sans cela, le serveur
+    /// ferait passer une ancienne enveloppe pour la dernière, et l'ancien mot de passe reviendrait.
+    pub rank: u32,
+    pub signature: String,
+}
+
+impl Bundle {
+    /// Laquelle de deux enveloppes signées garder. Après une restauration du serveur, deux postes
+    /// ont pu signer le même rang : la signature les départage, de la même façon partout.
+    pub fn order(&self) -> (u32, &str) {
+        (self.rank, &self.signature)
+    }
+
+    fn signed(&self, owner: &Owner) -> Result<Vec<u8>> {
+        let [org, principal, vault] = owner.fields();
+        let sealed = decode(&self.sealed)?;
+        Ok(context("identity/record", &[org, principal, vault, &self.rank.to_be_bytes(), self.kdf.canonical().as_bytes(), &sealed]))
+    }
 }
 
 impl Identity {
@@ -289,10 +307,22 @@ impl Identity {
         context("identity", &[org, principal, vault, kdf.canonical().as_bytes()])
     }
 
-    pub fn seal(&self, key: &Secret, owner: &Owner, kdf: &KdfParameters) -> Result<Bundle> {
+    pub fn seal(&self, key: &Secret, owner: &Owner, kdf: &KdfParameters, rank: u32) -> Result<Bundle> {
         let plain = Zeroizing::new([self.exchange, self.signing].concat());
         let sealed = key.seal(&plain, &Self::context(owner, kdf))?;
-        Ok(Bundle { format: FORMAT, kdf: kdf.clone(), sealed: encode(&sealed) })
+        let mut bundle = Bundle { format: FORMAT, kdf: kdf.clone(), sealed: encode(&sealed), rank, signature: String::new() };
+        bundle.signature = encode(&self.signer().sign(&bundle.signed(owner)?).to_bytes());
+        Ok(bundle)
+    }
+
+    /// Cette enveloppe a-t-elle été faite par cette personne, à ce rang ? Sans mot de passe.
+    pub fn check(&self, bundle: &Bundle, owner: &Owner) -> Result<()> {
+        if bundle.format != FORMAT {
+            return Err(CryptoError::Malformed);
+        }
+        VerifyingKey::from(&self.signer())
+            .verify_strict(&bundle.signed(owner)?, &Signature::from_bytes(&decode_array(&bundle.signature)?))
+            .map_err(|_| CryptoError::Signature)
     }
 
     pub fn open(bundle: &Bundle, key: &Secret, owner: &Owner) -> Result<Self> {
@@ -301,10 +331,12 @@ impl Identity {
         }
         let plain = key.open(&decode(&bundle.sealed)?, &Self::context(owner, &bundle.kdf))?;
         let (exchange, signing) = plain.split_at_checked(32).ok_or(CryptoError::Malformed)?;
-        Ok(Self {
+        let identity = Self {
             exchange: exchange.try_into().map_err(|_| CryptoError::Malformed)?,
             signing: signing.try_into().map_err(|_| CryptoError::Malformed)?,
-        })
+        };
+        identity.check(bundle, owner)?;
+        Ok(identity)
     }
 
     fn signer(&self) -> SigningKey {

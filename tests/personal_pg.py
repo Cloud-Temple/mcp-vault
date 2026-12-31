@@ -94,7 +94,7 @@ def b64(size):
 
 
 def bundle():
-    return {"format": 1, "sealed": b64(200), "kdf": {"name": "argon2id-1.3", "salt": b64(16), "memory_kib": 65536,
+    return {"format": 1, "sealed": b64(200), "rank": 1, "signature": b64(64), "kdf": {"name": "argon2id-1.3", "salt": b64(16), "memory_kib": 65536,
                                                      "iterations": 3, "parallelism": 4}}
 
 

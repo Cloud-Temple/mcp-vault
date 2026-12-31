@@ -304,6 +304,10 @@ async def test_cles_deposees_une_seule_fois(banc, person):
     stored = await device.sync()
     assert stored["key_record"] == winner["key_record"] and stored["bundle"] == winner["bundle"]
     change = bundle()
+    # Sans rang ni signature, aucun poste ne pourrait l'accepter ensuite : refusé dès le dépôt.
+    for wrong in ({k: change[k] for k in change if k != "signature"}, {k: change[k] for k in change if k != "rank"},
+                  {**change, "rank": 0}, {**change, "signature": b64(63)}):
+        assert (await device("PUT", API + "keys", {"expected_version": 1, "bundle": wrong})).status == 400
     assert (await device("PUT", API + "keys", {"expected_version": 1, "bundle": change})).json["bundle_version"] == 2
     # Un changement de mot de passe ne peut pas glisser une autre clé de coffre.
     sneaky = await device("PUT", API + "keys", {"expected_version": 2, "bundle": bundle(), "key_record": record(1)})

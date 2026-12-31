@@ -214,7 +214,7 @@ impl Enrollment {
         let (account, _) = self.welcome.clone().ok_or_else(|| Error::invalid("Enrôlement non terminé"))?;
         if self.created.is_none() {
             let (key, identity) = (AccountKey::generate()?, Identity::generate()?);
-            let bundle = identity.seal(&unlock_key(master, &key, &account.owner(), &kdf)?, &account.owner(), &kdf)?;
+            let bundle = identity.seal(&unlock_key(master, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, 1)?;
             let record = VaultKey::generate(1)?.publish(&identity, &account.owner(), &account.escrow()?)?;
             self.created = Some((key, bundle, record));
         }

@@ -115,6 +115,10 @@ clé publique du séquestre ─ chiffre aussi la clé du coffre
 - La clé du coffre et le trousseau chiffré de la personne portent un numéro de format. Les algorithmes sont
   fixés par ce format et par l'étiquette `mcp-vault/personal/1/` de chaque contexte : en changer demande un
   nouveau numéro.
+- Le trousseau chiffré porte un **rang**, augmenté à chaque changement de mot de passe et signé par la personne
+  avec le reste. Un poste garde toujours le rang le plus haut qu'il a vu, même si le serveur annonce une
+  restauration, et le lui rend : un ancien mot de passe ne peut pas redevenir valide. À rang égal, possible
+  seulement après une restauration, la signature départage les deux, de la même façon sur tous les postes.
 - **Algorithmes à faire valider par un cryptologue** au regard du guide ANSSI. Point de départ : AES-256-GCM,
   Argon2id, HPKE (RFC 9180), Ed25519. Hybridation post-quantique à examiner : un coffre volé aujourd'hui
   peut être conservé des années.

@@ -23,7 +23,7 @@ fn person() -> Person {
     let identity = Identity::generate().unwrap();
     let kdf = KdfParameters::with_cost(65_536, 2, 1).unwrap();
     let unlock = unlock_key(MASTER, &account, &owner, &kdf).unwrap();
-    let bundle = identity.seal(&unlock, &owner, &kdf).unwrap();
+    let bundle = identity.seal(&unlock, &owner, &kdf, 1).unwrap();
     let escrow_private: [u8; 32] = random().unwrap();
     let escrow = public_key(&escrow_private).unwrap();
     let key = VaultKey::generate(1).unwrap();
@@ -52,7 +52,7 @@ fn le_meme_mot_de_passe_saisi_sur_deux_systemes_ouvre() {
     let mut p = person();
     let composed = "caf\u{e9} \u{fb01}n"; // « é » d'un seul tenant, ligature « fi »
     let key = unlock_key(composed, &p.account, &p.owner, &p.bundle.kdf).unwrap();
-    p.bundle = p.identity.seal(&key, &p.owner, &p.bundle.kdf).unwrap();
+    p.bundle = p.identity.seal(&key, &p.owner, &p.bundle.kdf, 1).unwrap();
     assert!(open_identity(&p, "cafe\u{301} fin", &p.account).is_ok());
 }
 
@@ -67,6 +67,29 @@ fn derivation_affaiblie_par_le_serveur_refusee() {
     let mut other = p.bundle.kdf.clone();
     other.name = "argon2i".into();
     assert!(unlock_key(MASTER, &p.account, &p.owner, &other).is_err());
+}
+
+/// Le rang décide de l'enveloppe à garder : personne d'autre ne doit pouvoir le changer.
+#[test]
+fn enveloppe_alteree_ou_signee_par_un_autre_refusee() {
+    let p = person();
+    let key = unlock_key(MASTER, &p.account, &p.owner, &p.bundle.kdf).unwrap();
+    assert_eq!(p.identity.check(&p.bundle, &p.owner), Ok(()));
+    let again = p.identity.seal(&key, &p.owner, &p.bundle.kdf, 2).unwrap();
+    let rogue = Identity::generate().unwrap().seal(&key, &p.owner, &p.bundle.kdf, 2).unwrap();
+    let kdf = KdfParameters { iterations: p.bundle.kdf.iterations + 1, ..p.bundle.kdf.clone() };
+    for change in [
+        Bundle { rank: 9, ..p.bundle.clone() },
+        Bundle { sealed: again.sealed.clone(), ..p.bundle.clone() },
+        Bundle { signature: again.signature.clone(), ..p.bundle.clone() },
+        Bundle { kdf, ..p.bundle.clone() },
+        rogue,
+    ] {
+        assert_eq!(p.identity.check(&change, &p.owner), Err(CryptoError::Signature));
+    }
+    assert_eq!(p.identity.check(&p.bundle, &person().owner), Err(CryptoError::Signature));
+    // Un nouveau poste, qui n'a rien à comparer, refuse aussi un rang réécrit.
+    assert_eq!(Identity::open(&Bundle { rank: 9, ..p.bundle.clone() }, &key, &p.owner).err(), Some(CryptoError::Signature));
 }
 
 #[test]

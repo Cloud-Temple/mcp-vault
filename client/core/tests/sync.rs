@@ -674,36 +674,126 @@ fn reponse_empoisonnee_au_changement_de_mot_de_passe() {
     a.clean();
 }
 
+/// Ce que le serveur rend à la prochaine lecture, enveloppe comprise.
+fn serve_bundle(post: &Post, bundle: Value, version: u32, epoch: Option<Uuid>) {
+    post.line.on(move |method, path, answer| {
+        answer.map(|mut answer| {
+            if method == "GET" && path.contains("sync") {
+                (answer.body["bundle"], answer.body["bundle_version"]) = (bundle.clone(), json!(version));
+                if let Some(epoch) = epoch {
+                    answer.body["epoch"] = json!(epoch);
+                }
+            }
+            answer
+        })
+    });
+}
+
+fn stored_bundle() -> Value {
+    serde_json::from_str(sql("SELECT bundle::text FROM vault_personal.principals")[0][0].as_str().unwrap()).unwrap()
+}
+
+/// Seul `good` ouvre, sans réseau et après redémarrage.
+fn only_opens_with(a: Post, good: &str, bad: &str) -> Post {
+    a.line.cut(true);
+    a.lock();
+    assert_eq!(a.unlock(bad).unwrap_err().code(), "wrong_password");
+    let a = a.restart_with(good);
+    a.lock();
+    assert_eq!(a.unlock(bad).unwrap_err().code(), "wrong_password");
+    a.unlock(good).unwrap();
+    a.line.cut(false);
+    a
+}
+
 #[test]
-fn enveloppe_inconnue_puis_restauration_ne_ferme_pas_le_coffre() {
+fn enveloppe_inconnue_refusee_sans_fermer_le_coffre() {
     let a = first(&world());
     a.add(login("Banque", "un")).unwrap();
     a.clean();
-    // Le serveur présente une enveloppe que personne ne peut ouvrir, puis feint une restauration
-    // pour que le poste la lui rende et oublie la bonne.
-    for (epoch, forged) in [(None, true), (Some(Uuid::new_v4()), false)] {
-        a.line.on(move |method, path, answer| {
-            answer.map(|mut answer| {
-                if method == "GET" && path.contains("sync") {
-                    if forged {
-                        let size = decode(answer.body["bundle"]["sealed"].as_str().unwrap()).unwrap().len();
-                        answer.body["bundle"]["sealed"] = json!(encode(&vec![7; size]));
-                        answer.body["bundle_version"] = json!(9);
-                    }
-                    if let Some(epoch) = epoch {
-                        answer.body["epoch"] = json!(epoch);
-                    }
-                }
-                answer
-            })
-        });
-        a.sync().unwrap();
+    let good = stored_bundle();
+    let size = decode(good["sealed"].as_str().unwrap()).unwrap().len();
+    let mut forged = good.clone();
+    forged["sealed"] = json!(encode(&vec![7; size]));
+    let mut ranked = good.clone();
+    ranked["rank"] = json!(9);
+    for (bundle, epoch) in [(forged.clone(), None), (forged, Some(Uuid::new_v4())), (ranked, None)] {
+        serve_bundle(&a, bundle, 9, epoch);
+        assert_eq!(a.sync().unwrap_err().code(), "alert");
         a.line.off();
     }
-    assert_eq!(sql("SELECT bundle_version FROM vault_personal.principals"), json!([["2"]]), "témoin : l'enveloppe a bien été rendue");
+    // Un compteur gonflé une fois ne doit pas bloquer le poste pour toujours.
+    serve_bundle(&a, good, 9, None);
+    a.sync().unwrap();
+    a.line.off();
     a.lock();
     a.unlock(MASTER).expect("la personne ne doit pas être enfermée dehors");
+    a.clean();
     assert_eq!(a.passwords(), ["un"]);
+}
+
+#[test]
+fn ancien_mot_de_passe_rejoue_par_le_serveur() {
+    let new = "nouveau maître";
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    let b = other(&a);
+    let old = stored_bundle();
+    a.change_password(MASTER, new, cheap()).unwrap();
+    b.clean();
+    b.lock();
+    b.unlock(new).unwrap();
+    // Celui qui a changé le mot de passe, et celui qui l'a appris : aucun ne revient en arrière.
+    for mut post in [a, b] {
+        // 2 : le vrai numéro, sinon c'est la réponse au dépôt suivant qui serait refusée.
+        serve_bundle(&post, old.clone(), 2, None);
+        assert_eq!(post.sync().unwrap_err().code(), "alert");
+        post = only_opens_with(post, new, MASTER);
+        // Même en feignant une restauration, plusieurs fois.
+        for _ in 0..2 {
+            serve_bundle(&post, old.clone(), 9, Some(Uuid::new_v4()));
+            let _ = post.sync();
+            post = only_opens_with(post, new, MASTER);
+        }
+        post.line.off();
+        post.clean();
+        assert_eq!(only_opens_with(post, new, MASTER).passwords(), ["un"]);
+    }
+}
+
+#[test]
+fn accumulation_par_synchronisations_successives_refusee() {
+    let mut a = first(&world());
+    let id = a.add(login("Banque", "v1")).unwrap();
+    a.clean();
+    a.vault = Vault::load(&a.path, wire(&a.line), Box::new(a.keychain.clone())).unwrap().with_pull_limits(std::time::Duration::from_secs(60), 100_000);
+    a.unlock(MASTER).unwrap();
+    // Chaque lecture reste très en dessous de la limite ; c'est leur somme qui la dépasse.
+    let row = json!({"epoch": Uuid::new_v4(), "revision": 1, "change_seq": 1, "state": "live",
+        "current": {"mutation_id": Uuid::new_v4(), "parent_epoch": null, "parent_revision": null, "state": "live", "generation": 1,
+                    "wrapped_key": "A".repeat(80), "content": "A".repeat(20_000), "created_at": "", "device_id": Uuid::new_v4()}, "branches": []});
+    let mut cursor = 1_000_000;
+    a.line.on(move |method, path, answer| {
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                cursor += 1;
+                let mut row = row.clone();
+                row["item_id"] = json!(Uuid::new_v4());
+                (page.body["items"], page.body["cursor"], page.body["reset"]) = (json!([row]), cursor.into(), false.into());
+            }
+            page
+        })
+    });
+    let accepted = (0..12).take_while(|_| a.sync().is_ok()).count();
+    assert!((2..=4).contains(&accepted), "{accepted} lectures acceptées");
+    assert_eq!(a.sync().unwrap_err().code(), "alert");
+    let db = rusqlite::Connection::open(&a.path).unwrap();
+    let kept: i64 = db.query_row("SELECT count(*) FROM items", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept as usize, 1 + accepted, "le lot refusé n'a rien laissé");
+    a.line.off();
+    // La copie d'avant reste entière et utilisable.
+    assert_eq!(password(&a.get(id).unwrap().item), "v1");
 }
 
 // ── Restauration du serveur ──────────────────────────────────────────────────
@@ -787,6 +877,60 @@ fn restauration_d_avant_un_changement_de_mot_de_passe() {
     a.unlock("nouveau maître").expect("la personne ne doit pas être enfermée dehors");
     a.lock();
     assert_eq!(a.unlock(MASTER).unwrap_err().code(), "wrong_password", "l'ancien mot de passe ne revient pas");
+}
+
+/// Le poste n'a pas pu rendre son enveloppe tout de suite : ce n'est pas une anomalie du serveur.
+#[test]
+fn restauration_puis_panne_avant_de_rendre_l_enveloppe() {
+    let a = first(&world());
+    banc("snapshot", json!({}));
+    a.change_password(MASTER, "nouveau maître", cheap()).unwrap();
+    a.clean();
+    let newer = stored_bundle();
+    banc("restore", json!({}));
+    let older = stored_bundle();
+    a.line.on(|method, path, answer| if method == "PUT" && path.contains("keys") { Err(Error::Offline("coupé".into())) } else { answer });
+    assert_eq!(a.sync().unwrap_err().code(), "offline");
+    // La restauration est déjà connue du poste : le serveur ne l'annonce plus.
+    serve_bundle(&a, older, 1, None);
+    a.sync().unwrap();
+    a.line.off();
+    a.clean();
+    assert_eq!(stored_bundle(), newer);
+    only_opens_with(a, "nouveau maître", MASTER);
+}
+
+/// Deux changements signés au même rang, de part et d'autre d'une restauration.
+#[test]
+fn deux_mots_de_passe_apres_une_restauration_les_postes_s_accordent() {
+    let a = first(&world());
+    let b = other(&a);
+    banc("snapshot", json!({}));
+    a.change_password(MASTER, "choix de A", cheap()).unwrap();
+    let of_a = stored_bundle();
+    banc("restore", json!({}));
+    b.change_password(MASTER, "choix de B", cheap()).unwrap();
+    let of_b = stored_bundle();
+    assert_eq!((&of_a["rank"], &of_b["rank"]), (&json!(2), &json!(2)), "témoin : même rang");
+    for _ in 0..2 {
+        a.clean();
+        b.clean();
+    }
+    let kept = stored_bundle();
+    assert!(kept == of_a || kept == of_b);
+    let (good, bad, loser) = if kept == of_a { ("choix de A", "choix de B", of_b) } else { ("choix de B", "choix de A", of_a) };
+    for mut post in [a, b] {
+        post.lock();
+        post.unlock(good).expect("le même mot de passe ouvre les deux postes");
+        post.clean();
+        // Le serveur a les deux enveloppes signées : il ne doit pas pouvoir passer de l'une à l'autre.
+        serve_bundle(&post, loser.clone(), 9, None);
+        assert_eq!(post.sync().unwrap_err().code(), "alert");
+        post = only_opens_with(post, good, bad);
+        post.line.off();
+        post.clean();
+    }
+    assert_eq!(stored_bundle(), kept, "plus rien ne bouge");
 }
 
 // ── Serveur malveillant ──────────────────────────────────────────────────────

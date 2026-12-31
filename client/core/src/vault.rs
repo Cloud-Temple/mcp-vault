@@ -208,8 +208,8 @@ pub struct Vault {
     pull_weight: usize,
 }
 
-/// Un coffre plein (64 Mio, 60 000 versions) et ses marqueurs, avec de la marge : rien n'est
-/// appliqué avant la dernière page, tout est donc en mémoire.
+/// Un coffre plein (64 Mio, 60 000 versions) et ses marqueurs, avec de la marge. Vaut pour un
+/// transfert, gardé en mémoire jusqu'à la dernière page, et pour toute la copie locale.
 const PULL_WEIGHT: usize = 256 * 1024 * 1024;
 
 /// Le serveur annonce au plus 50 récupérations ; au-delà de cent avis en attente, il ment.
@@ -768,9 +768,22 @@ impl Vault {
         let restored = known_epoch.is_some() && known_epoch != cursor.0;
 
         // Clés : vérifiées avant d'écrire quoi que ce soit.
-        let keys = Keys::read(page)?.ok_or_else(|| Error::Alert("le serveur ne connaît plus ce coffre".into()))?;
-        if !restored && (keys.bundle_version < known_keys.bundle_version || keys.key_generation < known_keys.key_generation) {
+        let mut keys = Keys::read(page)?.ok_or_else(|| Error::Alert("le serveur ne connaît plus ce coffre".into()))?;
+        if !restored && keys.key_generation < known_keys.key_generation {
             return Err(Error::Alert("le serveur présente d'anciennes clés sans annoncer de restauration".into()));
+        }
+        // L'enveloppe la plus récente que la personne a signée l'emporte, quoi que dise le serveur.
+        if keys.bundle != known_keys.bundle {
+            open.identity.check(&keys.bundle, &account.owner())
+                .map_err(|_| Error::Alert("le serveur présente des clés chiffrées que vous n'avez pas signées".into()))?;
+        }
+        let older = keys.bundle.order() < known_keys.bundle.order();
+        if older {
+            // Attendu après une restauration, et tant que la nôtre n'a pas pu lui être rendue.
+            if !restored && !get::<bool>(db, "bundle_to_restore")?.unwrap_or(false) {
+                return Err(Error::Alert("le serveur présente d'anciennes clés sans annoncer de restauration".into()));
+            }
+            keys.bundle = known_keys.bundle.clone();
         }
         // `open.key` ouvre les fiches connues ; elle n'est remplacée qu'une fois la page validée.
         let new_key = if keys.key_record == known_keys.key_record {
@@ -827,6 +840,11 @@ impl Vault {
                 touched.insert(known.item_id);
             }
         }
+        // La borne d'un transfert ne suffit pas : le serveur pourrait remplir le disque peu à peu.
+        let kept: i64 = tx.query_row("SELECT COALESCE(SUM(octet_length(body)+1024),0) FROM items", [], |r| r.get(0))?;
+        if kept as usize > self.pull_weight {
+            return Err(Error::Alert("le serveur envoie plus que ce qu'un coffre peut contenir".into()));
+        }
         if keys.key_record != known_keys.key_record {
             // L'ancienne clé va disparaître d'ici : rien ne doit plus en dépendre.
             for row in rows(&tx)?.iter().filter(|r| !found.contains_key(&r.item_id)) {
@@ -867,9 +885,7 @@ impl Vault {
         if keys.bundle != known_keys.bundle && get::<Keys>(&tx, "previous_keys")?.is_none() {
             put(&tx, "previous_keys", &known_keys)?;
         }
-        if restored && keys.bundle_version < known_keys.bundle_version {
-            put(&tx, "bundle_to_restore", &known_keys)?;
-        }
+        put(&tx, "bundle_to_restore", &older)?;
         put(&tx, "keys", &keys)?;
         put(&tx, "rekey_wanted", &page["rekey_wanted"].as_bool().unwrap_or(false))?;
         put(&tx, "cursor", &cursor)?;
@@ -1013,28 +1029,23 @@ impl Vault {
 
     /// Le serveur a été restauré avant le dernier changement de mot de passe : le lui rendre.
     fn restore_bundle(&self, token: &str) -> Result<()> {
-        let (newer, body) = {
+        let keys = {
             let inner = self.lock_inner();
-            let Some(newer) = get::<Keys>(&inner.db, "bundle_to_restore")? else { return Ok(()) };
-            let body = json!({"expected_version": inner.keys()?.bundle_version, "bundle": newer.bundle}).to_string();
-            (newer, body)
+            if !get::<bool>(&inner.db, "bundle_to_restore")?.unwrap_or(false) {
+                return Ok(());
+            }
+            inner.keys()?
         };
-        let updated = match call(&*self.remote, "PUT", "keys", Some(token), Some(&body)) {
-            Ok(answer) => Some(answer),
-            // Un autre poste l'a déjà fait, ou a changé le mot de passe depuis.
-            Err(Error::Refused { .. }) => None,
+        let body = json!({"expected_version": keys.bundle_version, "bundle": keys.bundle}).to_string();
+        let answer = match call(&*self.remote, "PUT", "keys", Some(token), Some(&body)) {
+            Ok(answer) => answer,
+            // Un autre poste a écrit entre-temps : la prochaine lecture dira s'il faut recommencer.
+            Err(Error::Refused { .. }) => return Ok(()),
             Err(other) => return Err(other),
         };
         let inner = self.lock_inner();
-        if let Some(answer) = updated {
-            Self::keep_bundle(&inner, &answer, newer.bundle.clone())?;
-            // L'enveloppe rendue n'a peut-être jamais été ouverte ici : une autre, qui l'a été, reste.
-            if get::<Keys>(&inner.db, "previous_keys")?.is_some_and(|p| p.bundle == newer.bundle) {
-                inner.db.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
-            }
-        }
-        inner.db.execute("DELETE FROM kv WHERE name='bundle_to_restore'", [])?;
-        Ok(())
+        Self::keep_bundle(&inner, &answer, keys.bundle)?;
+        put(&inner.db, "bundle_to_restore", &false)
     }
 
     // ── Clés et appareils ────────────────────────────────────────────────────
@@ -1112,7 +1123,7 @@ impl Vault {
         };
         let identity = Identity::open(&keys.bundle, &unlock_key(old, &key, &account.owner(), &keys.bundle.kdf)?, &account.owner())
             .map_err(|_| Error::WrongPassword)?;
-        let bundle = identity.seal(&unlock_key(new, &key, &account.owner(), &kdf)?, &account.owner(), &kdf)?;
+        let bundle = identity.seal(&unlock_key(new, &key, &account.owner(), &kdf)?, &account.owner(), &kdf, keys.bundle.rank + 1)?;
         let body = json!({"expected_version": keys.bundle_version, "bundle": bundle}).to_string();
         // Réponse perdue : la relecture dira si le changement a eu lieu.
         let answer = match call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body)) {
@@ -1121,7 +1132,7 @@ impl Vault {
         }?;
         let inner = self.lock_inner();
         Self::keep_bundle(&inner, &answer, bundle)?;
-        inner.db.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
+        inner.db.execute("DELETE FROM kv WHERE name IN ('previous_keys','bundle_to_restore')", [])?;
         Ok(())
     }
 

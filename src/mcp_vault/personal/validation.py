@@ -73,11 +73,13 @@ def kdf(value):
 
 
 def bundle(value):
-    exact(value, ("format", "kdf", "sealed"))
+    exact(value, ("format", "kdf", "sealed", "rank", "signature"))
     if value["format"] != 1:
         invalid("Format de clés inconnu")
     kdf(value["kdf"])
     binary(value["sealed"], "sealed", 1024, minimum=60)
+    integer(value["rank"], "rank", 1, 2**31 - 1)
+    binary(value["signature"], "signature", 64, exact_size=64)
     return value
 
 

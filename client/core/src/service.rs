@@ -92,14 +92,18 @@ fn convert(item: &Item) -> (&'static str, Map<String, Value>) {
         "login" => &[("username", "username"), ("password", "password"), ("url", "url"), ("totp", "totp_secret")],
         _ => &[],
     };
+    let notes = !item.notes.trim().is_empty();
     for field in item.fields.iter().filter(|f| !f.value.is_empty()) {
         let known = names.iter().find(|(from, _)| *from == field.name).map(|(_, to)| (*to).to_owned());
+        // Un champ libre ne prend ni la place d'un champ du type, ni celle des notes.
+        let free = known.is_none();
+        let reserved = |key: &str| free && (names.iter().any(|(_, to)| *to == key) || (notes && key == "notes"));
         let mut key = known.unwrap_or_else(|| if field.label.is_empty() { "champ".into() } else { field.label.clone() });
         // `_type` et les autres noms réservés du serveur commencent par un trait bas.
         key = key.trim_start_matches('_').to_owned();
         let base = key.clone();
         let mut n = 2;
-        while data.contains_key(&key) {
+        while data.contains_key(&key) || reserved(&key) {
             key = format!("{base} {n}");
             n += 1;
         }
@@ -114,7 +118,7 @@ fn convert(item: &Item) -> (&'static str, Map<String, Value>) {
         "note" if data.is_empty() => "secure_note",
         _ => "custom",
     };
-    if !item.notes.trim().is_empty() {
+    if notes {
         data.insert(if kind == "secure_note" { "content" } else { "notes" }.into(), Value::String(item.notes.to_string()));
     }
     (kind, data)
@@ -134,6 +138,12 @@ mod tests {
         assert_eq!(convert(&item("card", vec![Field::new("number", "secret", "4")])).0, "custom");
         let free = Field { label: "_type".into(), ..Field::new("", "secret", "x") };
         assert!(!convert(&item("note", vec![free])).1.contains_key("_type"));
+        // Des champs libres portant un nom déjà pris : rien n'est écrasé, rien ne change de rôle.
+        let free = |label: &str| Field { label: label.into(), ..Field::new("", "text", "libre") };
+        let mut login = item("login", vec![free("notes"), free("password"), Field::new("password", "secret", "vrai")]);
+        login.notes = "texte".to_owned().into();
+        let (_, data) = convert(&login);
+        assert_eq!(Value::Object(data), json!({"notes": "texte", "notes 2": "libre", "password": "vrai", "password 2": "libre"}));
     }
 
     #[test]
