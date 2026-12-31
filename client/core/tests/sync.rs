@@ -173,9 +173,13 @@ fn other(from: &Post) -> Post {
 
 impl Post {
     /// Ferme et rouvre l'application : rien ne doit dépendre de la mémoire.
-    fn restart(mut self) -> Self {
+    fn restart(self) -> Self {
+        self.restart_with(MASTER)
+    }
+
+    fn restart_with(mut self, master: &str) -> Self {
         self.vault = Vault::load(&self.path, wire(&self.line), Box::new(self.keychain.clone())).unwrap();
-        self.vault.unlock(MASTER).unwrap();
+        self.vault.unlock(master).unwrap();
         self
     }
 
@@ -648,6 +652,60 @@ fn mot_de_passe_change_sur_un_autre_poste() {
     assert_eq!(b.unlock(MASTER).unwrap_err().code(), "wrong_password");
 }
 
+#[test]
+fn reponse_empoisonnee_au_changement_de_mot_de_passe() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    a.line.on(|method, path, answer| {
+        answer.map(|mut answer| {
+            if method == "PUT" && path.contains("keys") {
+                answer.body["key_record"]["signature"] = json!(encode(&[7; 64]));
+            }
+            answer
+        })
+    });
+    a.change_password(MASTER, "nouveau maître", cheap()).unwrap();
+    a.line.off();
+    a.line.cut(true);
+    let a = a.restart_with("nouveau maître");
+    assert_eq!(a.passwords(), ["un"], "la copie locale s'ouvre sans le serveur");
+    a.line.cut(false);
+    a.clean();
+}
+
+#[test]
+fn enveloppe_inconnue_puis_restauration_ne_ferme_pas_le_coffre() {
+    let a = first(&world());
+    a.add(login("Banque", "un")).unwrap();
+    a.clean();
+    // Le serveur présente une enveloppe que personne ne peut ouvrir, puis feint une restauration
+    // pour que le poste la lui rende et oublie la bonne.
+    for (epoch, forged) in [(None, true), (Some(Uuid::new_v4()), false)] {
+        a.line.on(move |method, path, answer| {
+            answer.map(|mut answer| {
+                if method == "GET" && path.contains("sync") {
+                    if forged {
+                        let size = decode(answer.body["bundle"]["sealed"].as_str().unwrap()).unwrap().len();
+                        answer.body["bundle"]["sealed"] = json!(encode(&vec![7; size]));
+                        answer.body["bundle_version"] = json!(9);
+                    }
+                    if let Some(epoch) = epoch {
+                        answer.body["epoch"] = json!(epoch);
+                    }
+                }
+                answer
+            })
+        });
+        a.sync().unwrap();
+        a.line.off();
+    }
+    assert_eq!(sql("SELECT bundle_version FROM vault_personal.principals"), json!([["2"]]), "témoin : l'enveloppe a bien été rendue");
+    a.lock();
+    a.unlock(MASTER).expect("la personne ne doit pas être enfermée dehors");
+    assert_eq!(a.passwords(), ["un"]);
+}
+
 // ── Restauration du serveur ──────────────────────────────────────────────────
 
 #[test]
@@ -935,6 +993,65 @@ fn cle_de_coffre_imposee_par_le_serveur_refusee() {
     a.add(login("Suite", "v2")).unwrap();
     a.clean();
     assert_eq!(a.restart().passwords(), ["v1", "v2"]);
+}
+
+#[test]
+fn fiche_neuve_relue_illisible_le_brouillon_reste() {
+    for later in [0, 5] {
+        let a = first(&world());
+        let id = a.add(login("Unique", "seul exemplaire")).unwrap();
+        a.line.on(move |method, path, answer| {
+            answer.map(|mut page| {
+                if method == "GET" && path.contains("sync") {
+                    for item in page.body["items"].as_array_mut().unwrap() {
+                        let size = decode(item["current"]["content"].as_str().unwrap()).unwrap().len();
+                        item["current"]["content"] = json!(encode(&vec![7; size]));
+                        item["change_seq"] = json!(item["change_seq"].as_u64().unwrap() + later);
+                    }
+                    page.body["cursor"] = json!(page.body["cursor"].as_u64().unwrap() + later);
+                }
+                page
+            })
+        });
+        let status = a.sync().unwrap();
+        a.line.off();
+        assert_eq!((status.pending, status.proposals), (0, 1));
+        let kept = a.proposals().unwrap();
+        assert_eq!((kept[0].reason.as_str(), password(kept[0].item.as_ref().unwrap()).as_str()), ("unreadable", "seul exemplaire"));
+        assert_eq!(a.accept_proposal(kept[0].id).unwrap(), id);
+        a.clean();
+        assert_eq!(other(&a).passwords(), ["seul exemplaire"]);
+    }
+}
+
+#[test]
+fn version_connue_rendue_illisible_dans_un_conflit() {
+    let a = first(&world());
+    let id = a.add(login("Banque", "origine")).unwrap();
+    a.clean();
+    let b = other(&a);
+    a.edit(id, "de A");
+    a.clean();
+    b.edit(id, "de B");
+    b.clean();
+    // Le serveur met en avant la version de B et abîme celle de A, la seule que A connaisse.
+    a.line.on(|method, path, answer| {
+        answer.map(|mut page| {
+            if method == "GET" && path.contains("sync") {
+                for item in page.body["items"].as_array_mut().unwrap() {
+                    let branch = item["branches"][0].take();
+                    let mut known = std::mem::replace(&mut item["current"], branch);
+                    let size = decode(known["content"].as_str().unwrap()).unwrap().len();
+                    known["content"] = json!(encode(&vec![7; size]));
+                    item["branches"] = json!([known]);
+                }
+            }
+            page
+        })
+    });
+    assert_eq!(a.sync().unwrap().proposals, 1);
+    a.line.off();
+    assert_eq!(password(a.proposals().unwrap()[0].item.as_ref().unwrap()), "de A");
 }
 
 #[test]

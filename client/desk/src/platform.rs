@@ -76,7 +76,12 @@ pub trait Clipboard: Send + Sync {
     fn clear_if(&self, text: &str);
 }
 
-pub struct SystemClipboard;
+#[derive(Default)]
+pub struct SystemClipboard {
+    /// Sous Linux, le contenu vit dans le programme qui l'a copié : il disparaîtrait avec cet objet.
+    #[cfg(target_os = "linux")]
+    kept: std::sync::Mutex<Option<arboard::Clipboard>>,
+}
 
 fn no_clipboard(error: arboard::Error) -> Error {
     Error::invalid(format!("Presse-papiers indisponible : {error}"))
@@ -84,24 +89,32 @@ fn no_clipboard(error: arboard::Error) -> Error {
 
 impl Clipboard for SystemClipboard {
     /// Marqué confidentiel : ni historique, ni synchronisation entre appareils.
+    #[cfg(not(target_os = "linux"))]
     fn copy(&self, text: &str) -> Result<()> {
         let mut board = arboard::Clipboard::new().map_err(no_clipboard)?;
         #[cfg(target_os = "macos")]
         let set = arboard::SetExtApple::exclude_from_history(board.set());
         #[cfg(windows)]
         let set = arboard::SetExtWindows::exclude_from_monitoring(board.set());
-        #[cfg(target_os = "linux")]
-        {
-            // Sous Linux, le contenu vit dans le programme qui l'a copié : il est servi par un
-            // fil qui s'arrête dès qu'un autre programme copie autre chose.
-            use arboard::SetExtLinux;
-            let text = Zeroizing::new(text.to_owned());
-            std::thread::spawn(move || drop(board.set().exclude_from_history().wait().text(text.as_str())));
-            std::thread::sleep(Duration::from_millis(50));
-            Ok(())
-        }
-        #[cfg(not(target_os = "linux"))]
         set.text(text).map_err(no_clipboard)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn copy(&self, text: &str) -> Result<()> {
+        let mut kept = crate::hold(&self.kept);
+        let mut board = kept.take().map_or_else(arboard::Clipboard::new, Ok).map_err(no_clipboard)?;
+        arboard::SetExtLinux::exclude_from_history(board.set()).text(text).map_err(no_clipboard)?;
+        // Sous Wayland, la pose finit sur un autre fil : seule une relecture prouve qu'elle a eu
+        // lieu. Rendre la main avant laisserait cette copie recouvrir la suivante.
+        for _ in 0..100 {
+            if board.get_text().is_ok_and(|now| Zeroizing::new(now).as_str() == text) {
+                *kept = Some(board);
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = board.clear();
+        Err(Error::invalid("Presse-papiers indisponible : copie non confirmée"))
     }
 
     fn clear_if(&self, text: &str) {

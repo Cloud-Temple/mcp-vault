@@ -36,7 +36,7 @@ fn main() {
         }))
         .setup(|app| {
             let folder = app.path().app_local_data_dir()?;
-            let desk = Desk::new(folder, Arc::new(SystemKeychain), Arc::new(SystemClipboard))
+            let desk = Desk::new(folder, Arc::new(SystemKeychain), Arc::new(SystemClipboard::default()))
                 .map(Arc::new)
                 .map_err(|e| json!({"code": e.code(), "message": e.to_string()}));
             if let Ok(desk) = desk.clone() {

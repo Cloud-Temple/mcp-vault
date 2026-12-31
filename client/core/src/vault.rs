@@ -18,7 +18,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::crypto::{AccountKey, Identity, ItemContext, KdfParameters, SealedItem, Secret, VaultKey, decode, encode, unlock_key};
+use crate::crypto::{AccountKey, Bundle, Identity, ItemContext, KdfParameters, SealedItem, Secret, VaultKey, decode, encode, unlock_key};
 use crate::enroll::{Account, Invitation, Keys, call};
 use crate::error::{Error, Result};
 use crate::generator::strength;
@@ -825,21 +825,28 @@ impl Vault {
             // Accepté et maintenant relu : l'état du serveur prend le relais. Après une
             // restauration, l'accusé ne vaut plus si la version n'y est pas.
             let present = row(&tx, waiting.item_id)?;
-            let shown = present.as_ref().is_some_and(|r| r.versions().any(|v| v.mutation_id == waiting.mutation_id));
+            let shown = present.as_ref().and_then(|r| r.versions().find(|v| v.mutation_id == waiting.mutation_id));
+            // Relue veut dire ouverte : le brouillon est peut-être le seul exemplaire lisible.
+            let readable = shown.map(|v| v.open(&new_key, account.vault_id, waiting.item_id).is_some());
             if let Some(seq) = waiting.done_seq {
-                // Remplacée par une écriture plus récente, la fiche a un numéro plus grand. Sinon le
-                // serveur a accusé réception d'une version qu'il ne présente pas.
-                let lost = restored || (seq <= cursor.1 && present.is_none_or(|r| r.change_seq <= seq));
-                if lost
-                    && !shown
+                if !restored && seq > cursor.1 {
+                    touched.insert(waiting.item_id);
+                    continue;
+                }
+                let reason = match readable {
+                    Some(true) => None,
+                    Some(false) => Some("unreadable"),
+                    None if restored => Some("server_restored"),
+                    // Remplacée par une écriture plus récente, la fiche a un numéro plus grand. Sinon le
+                    // serveur a accusé réception d'une version qu'il ne présente pas.
+                    None => present.as_ref().is_none_or(|r| r.change_seq <= seq).then_some("missing"),
+                };
+                if let Some(reason) = reason
                     && let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed)
                 {
-                    let reason = if restored { "server_restored" } else { "missing" };
                     open.propose(&tx, waiting.item_id, waiting.mutation_id, &item, reason)?;
                 }
-                if restored || seq <= cursor.1 {
-                    tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
-                }
+                tx.execute("DELETE FROM outbox WHERE id=?1", [waiting.id])?;
             } else if waiting.base.is_some() && row(&tx, waiting.item_id)?.is_none() {
                 // Modification d'une fiche qui n'existe plus : elle ne revient que sur demande.
                 if let Some(item) = open.open_draft(waiting.item_id, &waiting.draft).filter(|_| !waiting.trashed) {
@@ -890,13 +897,13 @@ impl Vault {
             None => "missing",
             Some(next) if next.state == "purged" => "deleted_elsewhere",
             Some(next) => {
-                let kept = next.versions().any(|v| v.mutation_id == current.mutation_id);
+                let opens = |v: &Version| v.open(new_key, account.vault_id, known.item_id).is_some();
+                let kept = next.versions().find(|v| v.mutation_id == current.mutation_id).map(opens);
                 let ahead = next.epoch == known.epoch && next.revision >= known.revision;
                 let child = next.versions().any(|v| (v.parent_epoch, v.parent_revision) == (Some(known.epoch), Some(known.revision)));
-                let readable = next.current.as_ref().is_some_and(|v| v.open(new_key, account.vault_id, known.item_id).is_some());
-                if !readable {
+                if !next.current.as_ref().is_some_and(opens) || kept == Some(false) {
                     "unreadable"
-                } else if kept || ahead || child || !restored {
+                } else if kept.is_some() || ahead || child || !restored {
                     return Ok(());
                 } else {
                     "server_restored"
@@ -1015,15 +1022,18 @@ impl Vault {
             (newer, body)
         };
         let updated = match call(&*self.remote, "PUT", "keys", Some(token), Some(&body)) {
-            Ok(answer) => Keys::read(&answer)?.filter(|k| k.bundle == newer.bundle),
+            Ok(answer) => Some(answer),
             // Un autre poste l'a déjà fait, ou a changé le mot de passe depuis.
             Err(Error::Refused { .. }) => None,
             Err(other) => return Err(other),
         };
         let inner = self.lock_inner();
-        if let Some(updated) = updated {
-            put(&inner.db, "keys", &updated)?;
-            inner.db.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
+        if let Some(answer) = updated {
+            Self::keep_bundle(&inner, &answer, newer.bundle.clone())?;
+            // L'enveloppe rendue n'a peut-être jamais été ouverte ici : une autre, qui l'a été, reste.
+            if get::<Keys>(&inner.db, "previous_keys")?.is_some_and(|p| p.bundle == newer.bundle) {
+                inner.db.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
+            }
         }
         inner.db.execute("DELETE FROM kv WHERE name='bundle_to_restore'", [])?;
         Ok(())
@@ -1080,6 +1090,18 @@ impl Vault {
         Ok(self.lock_inner().keys()?.key_generation)
     }
 
+    /// Après un dépôt accepté : seule l'enveloppe que CE poste a envoyée change. La clé de coffre
+    /// jointe à la réponse n'est pas vérifiée ici ; `apply` le fera avant de la retenir.
+    fn keep_bundle(inner: &Inner, answer: &Value, bundle: Bundle) -> Result<()> {
+        let mut keys = inner.keys()?;
+        keys.bundle_version += 1;
+        if answer["bundle"] != json!(bundle) || answer["bundle_version"] != keys.bundle_version {
+            return Err(Error::Alert("le serveur n'a pas gardé les nouvelles clés".into()));
+        }
+        keys.bundle = bundle;
+        put(&inner.db, "keys", &keys)
+    }
+
     pub fn change_password(&self, old: &str, new: &str, kdf: KdfParameters) -> Result<()> {
         let _single = self.syncing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let secrets = self.secrets()?;
@@ -1099,9 +1121,8 @@ impl Vault {
             Err(Error::Offline(_)) => call(&*self.remote, "PUT", "keys", Some(&secrets.token), Some(&body)),
             other => other,
         }?;
-        let updated = Keys::read(&answer)?.filter(|k| k.bundle == bundle).ok_or_else(|| Error::Alert("le serveur n'a pas gardé les nouvelles clés".into()))?;
         let inner = self.lock_inner();
-        put(&inner.db, "keys", &updated)?;
+        Self::keep_bundle(&inner, &answer, bundle)?;
         inner.db.execute("DELETE FROM kv WHERE name='previous_keys'", [])?;
         Ok(())
     }
