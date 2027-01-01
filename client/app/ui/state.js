@@ -55,12 +55,12 @@ export async function attempt(action, success) {
 
 /** Types de fiche. `main` : le champ que copient Cmd+C et le double-clic, à défaut le mot de passe. */
 export const KINDS = {
-  login: { one: "Identifiant", many: "Identifiants", icon: "login", hint: "Site, application, compte" },
+  login: { one: "Identifiant", many: "Identifiants", icon: "globe", hint: "Site, application, compte" },
   card: { one: "Carte bancaire", many: "Cartes bancaires", icon: "card", hint: "Numéro, date, code", main: "number" },
   note: { one: "Note", many: "Notes", icon: "note", hint: "Texte confidentiel" },
   identity: { one: "Identité", many: "Identités", icon: "person", hint: "Coordonnées à recopier", main: "email" },
   code: { one: "Code d'accès", many: "Codes d'accès", icon: "code", hint: "Digicode, alarme, téléphone", main: "pin" },
-  membership: { one: "Adhésion", many: "Adhésions", icon: "badge", hint: "Club, fidélité, abonnement", main: "member_number" },
+  membership: { one: "Adhésion", many: "Adhésions", icon: "ticket", hint: "Club, fidélité, abonnement", main: "member_number" },
   bank: { one: "Compte bancaire", many: "Banque", icon: "bank", hint: "IBAN, BIC, titulaire", main: "iban" },
   passport: { one: "Passeport", many: "Passeports", icon: "passport", hint: "Numéro, dates, autorité", main: "number" },
   id_card: { one: "Carte d'identité", many: "Cartes d'identité", icon: "badge", hint: "Carte, titre de séjour", main: "number" },

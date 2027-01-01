@@ -29,6 +29,8 @@ const titles = [...app.matchAll(/entry\("\w+", "([^"]+)"/g)].map((m) => m[1]).co
 assert.strictEqual(new Set(titles).size, titles.length, titles.join(', '));
 const reserved = [...app.matchAll(/entry\("(\w+)"/g)].map((m) => m[1]).concat('all', 'star', 'tag', 'settings');
 assert.ok(reserved.includes('health') && reserved.includes('trash'), 'témoin : les pages sont bien lues');
+// La barre et la fenêtre de création se lisent à l'icône.
+assert.strictEqual(new Set(kinds.map((k) => KINDS[k].icon)).size, kinds.length, 'deux types portent la même icône');
 for (const kind of kinds) {
     const { one, many, hint, icon, main } = KINDS[kind];
     assert.ok(one && many && hint, kind);
