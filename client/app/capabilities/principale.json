@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "principale",
+  "description": "La fenêtre du coffre : la commande de l'application et le déplacement de la fenêtre, rien d'autre.",
+  "windows": ["main"],
+  "permissions": ["allow-desk", "core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
+}

@@ -11,11 +11,15 @@ Usage :
 """
 
 import asyncio
+import json
+
 import click
+from rich.markup import escape
+from rich.table import Table
 from . import BASE_URL, TOKEN
 from .client import MCPClient
 from .display import (
-    console, show_error, show_json,
+    console, show_error, show_json, show_success, show_warning,
     show_health_result, show_about_result, show_whoami_result,
     show_vault_result, show_secret_result,
     show_types_result, show_password_result,
@@ -39,7 +43,7 @@ def cli(ctx, url, token):
       3. Path-level    — restriction par chemin via allowed_paths dans les policies
     """
     ctx.ensure_object(dict)
-    ctx.obj["url"] = url
+    ctx.obj["url"] = url.rstrip("/")
     ctx.obj["token"] = token
 
 
@@ -1016,7 +1020,8 @@ def pki_sign_csr_cmd(ctx, csr_file, cert_out, chain_out, usage, output_json):
     \b
     CSR_FILE : fichier PEM, ou « - » pour l'entrée standard.
     La clé privée reste chez vous : seule la CSR est envoyée.
-    Un seul nom DNS, sous le domaine configuré sur l'instance (PKI_CSR_DOMAIN).
+    Un seul nom DNS, sous un domaine configuré sur l'instance (PKI_CSR_DOMAIN)
+    et ouvert à votre policy (pki_rules).
     Rendu : certificat + chaîne intermédiaire (sans la racine).
     Même autorisation que l'outil MCP pki_sign_csr ; client et peer exigent
     en plus pki_sign_csr:client / pki_sign_csr:peer dans la policy.
@@ -1093,9 +1098,10 @@ def policy_group(ctx):
     Sous-commandes : create, list, get, delete.
 
     \b
-    Une policy contrôle 3 niveaux d'accès :
+    Une policy contrôle 4 niveaux d'accès :
       - allowed_tools / denied_tools : quels outils MCP (wildcards: ssh_*)
       - path_rules  : quels vaults et quels chemins de secrets
+      - pki_rules   : quels domaines et usages pour pki_sign_csr
     Les denied_tools sont TOUJOURS prioritaires sur les allowed_tools.
     """
     pass
@@ -1108,9 +1114,12 @@ def policy_group(ctx):
 @click.option("--denied", "-D", default="", help="Outils refusés (virgule, PRIORITAIRE, ex: 'vault_delete')")
 @click.option("--path-rules", "-R", "path_rules_json", default="",
               help="Règles par chemin JSON (ex: '[{\"vault_pattern\":\"shared-*\",\"permissions\":[\"read\"],\"allowed_paths\":[\"shared/*\"]}]')")
+@click.option("--pki-rules", "pki_rules_json", default=None,
+              help="Domaines de signature JSON (ex: '[{\"domain\":\"prod.exemple.fr\",\"usages\":[\"server\"]}]') ; "
+                   "omis : premier domaine de l'instance ; '[]' : aucun. Serveur ≥ 0.40.0.")
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
 @click.pass_context
-def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_json, output_json):
+def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_json, pki_rules_json, output_json):
     """Créer une policy MCP (contrôle d'accès outils + chemins).
 
     \b
@@ -1131,6 +1140,11 @@ def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_j
       permissions    — ["read"], ["read","write"], ou ["read","write","admin"]
       allowed_paths  — patterns de chemins autorisés (ex: ["shared/*", "db/*"])
                        vide = tous les chemins du vault sont accessibles
+
+    \b
+    Exemple PKI (deux domaines ; client exige aussi pki_sign_csr:client) :
+      policy create etcd-prod --allowed "pki_sign_csr,pki_sign_csr:client" \\
+        --pki-rules '[{"domain":"prod.exemple.fr","usages":["server","client"]}]'
     """
     import json as json_module
     async def _run():
@@ -1147,11 +1161,24 @@ def policy_create_cmd(ctx, policy_id, description, allowed, denied, path_rules_j
             except json_module.JSONDecodeError as e:
                 show_error(f"JSON invalide dans --path-rules : {e}")
                 return
-        result = await client.call_tool("policy_create", {
-            "policy_id": policy_id, "description": description,
-            "allowed_tools": at, "denied_tools": dt,
-            "path_rules": pr,
-        })
+        args = {"policy_id": policy_id, "description": description,
+                "allowed_tools": at, "denied_tools": dt, "path_rules": pr}
+        if pki_rules_json is not None:
+            try:
+                args["pki_rules"] = json_module.loads(pki_rules_json)
+            except json_module.JSONDecodeError as e:
+                show_error(f"JSON invalide dans --pki-rules : {e}")
+                raise SystemExit(1)
+            if not isinstance(args["pki_rules"], list):
+                show_error("--pki-rules doit être un tableau JSON (ex: '[{...}]')")
+                raise SystemExit(1)
+        result = await client.call_tool("policy_create", args)
+        # Un serveur antérieur à 0.40.0 ignore `pki_rules` : la policy créée ouvre
+        # alors tout son domaine. Ne pas l'annoncer comme restreinte.
+        if "pki_rules" in args and result.get("status") == "created" and "pki_rules" not in result:
+            show_error(f"Policy '{policy_id}' créée SANS ses pki_rules : serveur antérieur à 0.40.0. "
+                       "Supprimez-la avant de l'affecter à un jeton.")
+            raise SystemExit(1)
         if output_json:
             show_json(result)
         else:
@@ -1179,7 +1206,7 @@ def policy_list_cmd(ctx, output_json):
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
 @click.pass_context
 def policy_get_cmd(ctx, policy_id, output_json):
-    """Détails complets d'une policy (allowed/denied tools, path rules)."""
+    """Détails complets d'une policy (allowed/denied tools, path rules, pki rules)."""
     async def _run():
         client = MCPClient(ctx.obj["url"], ctx.obj["token"])
         result = await client.call_tool("policy_get", {"policy_id": policy_id})
@@ -1643,7 +1670,7 @@ def mission_binding_purge_cmd(ctx, older_than, dry_run, yes, output_json):
 @click.option("--client", "-c", default="", help="Filtrer par client")
 @click.option("--vault", "-v", default="", help="Filtrer par vault")
 @click.option("--tool", default="", help="Filtrer par outil (wildcards: secret_*)")
-@click.option("--category", default="", help="Filtrer: system|vault|secret|ssh|policy|token")
+@click.option("--category", default="", help="Filtrer: system|vault|secret|ssh|pki|policy|token|audit|personal")
 @click.option("--status", "-s", default="", help="Filtrer: ok|error|created|deleted|denied")
 @click.option("--since", default="", help="Après cette date ISO 8601 (ex: 2026-03-18T10:00:00)")
 @click.option("--json", "-j", "output_json", is_flag=True, help="Sortie JSON brute")
@@ -1712,6 +1739,133 @@ def vault_metadata_batch_cmd(ctx,vault_ids,limit,cursor):
     asyncio.run(run())
 
 
+# ── Coffres personnels ───────────────────────────────────────────────────────
+
+@cli.group("person")
+def person_group():
+    """Coffres personnels : organisations, personnes, invitations (admin).
+
+    \b
+    Passe par l'API d'administration : ces actions ne sont pas des outils MCP, aucun
+    agent n'y a accès. La récupération d'un coffre se fait dans la console.
+    """
+
+
+def _person_call(ctx, method, path, body=None):
+    import httpx
+    try:
+        reply = httpx.request(method, f"{ctx.obj['url']}/admin/api/personal/{path}", json=body, timeout=30,
+                              headers={"Authorization": f"Bearer {ctx.obj['token']}"})
+        result = reply.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        result = {"status": "error", "message": str(exc)}
+    if result.get("status") != "ok":
+        show_error(result.get("message") or "Réponse inattendue du serveur")
+        raise SystemExit(1)
+    return result
+
+
+def _person_table(title, columns, rows):
+    table = Table(title=title)
+    for column in columns:
+        table.add_column(column)
+    for row in rows:
+        # Noms choisis par des personnes : jamais interprétés comme du balisage.
+        table.add_row(*(escape(str(value if value is not None else "—")) for value in row))
+    console.print(table)
+
+
+@person_group.command("orgs")
+@click.pass_context
+def person_orgs_cmd(ctx):
+    """Organisations et empreinte de leur clé de récupération."""
+    _person_table("Organisations", ("Identifiant", "Nom", "Personnes", "Porteurs", "Empreinte"),
+                  [(o["org_id"], o["name"], o["people"], f"{o['escrow_threshold']} sur {o['escrow_shares']}", o["escrow_fingerprint"])
+                   for o in _person_call(ctx, "GET", "orgs")["orgs"]])
+
+
+@person_group.command("org-create")
+@click.argument("name")
+@click.option("--ceremony", required=True, type=click.File("r", encoding="utf-8"), help="cle-publique.json produit par mcp-vault-sequestre")
+@click.pass_context
+def person_org_create_cmd(ctx, name, ceremony):
+    """Crée une organisation avec sa clé publique de récupération."""
+    try:
+        key = json.load(ceremony)
+        body = {"name": name, "escrow_public": key["escrow_public"], "threshold": key["threshold"], "shares": key["shares"]}
+        expected = key["fingerprint"]
+    except (ValueError, KeyError, TypeError):
+        raise click.ClickException("Ce n'est pas le fichier cle-publique.json de la cérémonie")
+    result = _person_call(ctx, "POST", "orgs", body)
+    if result["escrow_fingerprint"] != expected:
+        raise click.ClickException(f"Le serveur annonce l'empreinte {result['escrow_fingerprint']} au lieu de {expected} : n'invitez personne")
+    show_success(f"Organisation {result['org_id']} créée, clé de récupération {expected}")
+
+
+@person_group.command("list")
+@click.pass_context
+def person_list_cmd(ctx):
+    """Personnes, état et nombre de postes."""
+    _person_table("Personnes", ("Identifiant", "Nom", "Courriel", "État", "Postes", "Vu le"),
+                  [(p["principal_id"], p["display_name"], p["email"], p["status"], p["devices"], p["last_seen_at"])
+                   for p in _person_call(ctx, "GET", "people")["people"]])
+
+
+@person_group.command("add")
+@click.argument("org_id")
+@click.argument("name")
+@click.option("--email", default="")
+@click.pass_context
+def person_add_cmd(ctx, org_id, name, email):
+    """Ajoute une personne ; l'inviter ensuite avec `person invite`."""
+    result = _person_call(ctx, "POST", "people", {"org_id": org_id, "display_name": name, "email": email})
+    show_success(f"Personne {result['principal_id']} ajoutée")
+
+
+@person_group.command("invite")
+@click.argument("principal_id")
+@click.pass_context
+def person_invite_cmd(ctx, principal_id):
+    """Crée un lien d'invitation, valable 24 heures et une seule fois."""
+    from urllib.parse import urlencode
+    result = _person_call(ctx, "POST", f"people/{_person_id(principal_id)}/invitation")
+    # `echo` et non rich : le lien doit rester copiable d'un seul tenant.
+    click.echo("mcpvault://rejoindre?" + urlencode({
+        "serveur": ctx.obj["url"], "code": result["code"], "sequestre": result["escrow_fingerprint"]}))
+    click.echo(f"Expire le {result['expires_at']}. Empreinte de récupération à vérifier : {result['escrow_fingerprint']}", err=True)
+
+
+def _person_id(value):
+    """Un identifiant et rien d'autre : il entre dans l'adresse appelée."""
+    import uuid
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        raise click.BadParameter("identifiant de personne attendu (voir `person list`)")
+
+
+def _person_action(name, help_text, question=None):
+    @person_group.command(name, help=help_text)
+    @click.argument("principal_id")
+    @click.option("--yes", "-y", is_flag=True, help="Ne pas demander de confirmation")
+    @click.pass_context
+    def command(ctx, principal_id, yes):
+        path = f"people/{_person_id(principal_id)}/{name}"
+        if question and not yes:
+            click.confirm(question, abort=True)
+        result = _person_call(ctx, "POST", path)
+        show_success(f"État : {result['person_status']}")
+        if not result["confirmed"]:
+            show_warning("Copie de sécurité hors de la base en attente : vérifier l'état d'OpenBao")
+
+
+_person_action("suspend", "Coupe tous les postes d'une personne. Son coffre est effacé 90 jours plus tard, sauf rétablissement ou gel.",
+               "Retirer immédiatement tous les postes de cette personne ?")
+_person_action("resume", "Rétablit une personne suspendue. Ses postes restent retirés : l'inviter de nouveau.")
+_person_action("close", "Efface définitivement le coffre d'une personne suspendue depuis 90 jours.",
+               "Effacer définitivement ce coffre, sans récupération possible ?")
+
+
 @cli.group("metadata")
 def metadata_group():
     """Voie opérateur finie ; clé bootstrap, jamais un bearer métier."""
@@ -1748,6 +1902,21 @@ def _metadata_simple(name):
 for _command,_action in (("status","status"),("install-vault","vault"),
         ("verify-connections","verify-connections"),("schema-init","schema-init")):
     metadata_group.command(_command)(_metadata_simple(_action))
+
+
+def _metadata_personal(name, help_text):
+    @metadata_group.command(name, help=help_text)
+    @click.confirmation_option(prompt="Confirmer cette action sur les coffres personnels ?")
+    @click.pass_context
+    def command(ctx):
+        if _metadata_request(ctx, name, {"confirm": name}).get("status") != "ok":
+            raise click.ClickException("Action non confirmée")
+
+
+_metadata_personal("personal-schema-init", "Créer une fois le schéma des coffres personnels (v0.40.0).")
+_metadata_personal("personal-reopen", "Rouvrir les coffres personnels après restauration, en rejouant les retraits d'accès.")
+_metadata_personal("personal-reopen-without-proof",
+                   "Rouvrir sans la preuve des retraits : retire TOUS les postes, chaque personne devra être invitée.")
 
 
 @metadata_group.command("install-connections")

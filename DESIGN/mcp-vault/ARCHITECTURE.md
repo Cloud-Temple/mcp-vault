@@ -1,6 +1,6 @@
 # Architecture — MCP Vault
 
-> **Version** : 0.31.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
+> **Version** : 0.40.0 | **Date** : 2026-12-30 | **Auteur** : Cloud Temple
 > **Projet** : mcp-vault | **Licence** : Apache 2.0  
 > **Statut** : ✅ Implémenté — Production-ready (PKI interne v0.5.x + C18 v0.6.x)
 
@@ -957,7 +957,7 @@ via un champ `policy_id` (Phase 8b).
 
 | Outil                                                                                | Perm  | Description                                                  |
 | ------------------------------------------------------------------------------------ | ----- | ------------------------------------------------------------ |
-| `policy_create(policy_id, description?, allowed_tools?, denied_tools?, path_rules?)` | admin | Crée une policy avec règles d'accès aux outils et aux vaults |
+| `policy_create(policy_id, description?, allowed_tools?, denied_tools?, path_rules?, pki_rules?)` | admin | Crée une policy avec règles d'accès aux outils, aux vaults et aux domaines PKI |
 | `policy_list()`                                                                      | admin | Liste les policies avec compteurs résumés                    |
 | `policy_get(policy_id)`                                                              | admin | Détails complets d'une policy (rules, allowed/denied tools)  |
 | `policy_delete(policy_id, confirm)`                                                  | admin | Supprime une policy (irréversible, confirm=True requis)      |

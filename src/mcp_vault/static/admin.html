@@ -16,6 +16,7 @@
   <script src="/admin/static/js/activity.js" defer></script>
   <script src="/admin/static/js/policies.js" defer></script>
   <script src="/admin/static/js/pki.js" defer></script>
+  <script src="/admin/static/js/people.js" defer></script>
   <script src="/admin/static/js/app.js" defer></script>
 </head>
 <body>
@@ -59,10 +60,68 @@
         <div id="page-pki" data-page hidden></div>
         <div id="page-tokens" data-page hidden></div>
         <div id="page-policies" data-page hidden></div>
+        <div id="page-people" data-page hidden></div>
         <div id="page-activity" data-page hidden></div>
       </div>
     </main>
   </div>
+
+  <dialog id="modalCreateOrg" class="modal modal-lg" aria-labelledby="modalCreateOrgTitle">
+    <form>
+      <h2 id="modalCreateOrgTitle">Nouvelle organisation</h2>
+      <div class="form-group">
+        <label for="noName">Nom <span class="field-required">*</span></label>
+        <input type="text" id="noName" autocomplete="off" maxlength="120">
+      </div>
+      <div class="form-group">
+        <label for="noCeremony">Contenu de cle-publique.json <span class="field-required">*</span></label>
+        <textarea id="noCeremony" class="mono-textarea" rows="7" spellcheck="false"></textarea>
+        <p class="help-text">Fichier produit par la cérémonie. Ne collez jamais une part ici.</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalCreateOrg"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doCreateOrg">Créer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modalCreatePerson" class="modal" aria-labelledby="modalCreatePersonTitle">
+    <form>
+      <h2 id="modalCreatePersonTitle">Ajouter une personne</h2>
+      <div class="form-group">
+        <label for="npOrg">Organisation</label>
+        <select id="npOrg"></select>
+      </div>
+      <div class="form-group">
+        <label for="npName">Nom <span class="field-required">*</span></label>
+        <input type="text" id="npName" autocomplete="off" maxlength="120">
+      </div>
+      <div class="form-group">
+        <label for="npEmail">Courriel</label>
+        <input type="email" id="npEmail" autocomplete="off" maxlength="254">
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalCreatePerson"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doCreatePerson">Ajouter</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="modalRecovery" class="modal" aria-labelledby="modalRecoveryTitle">
+    <form>
+      <h2 id="modalRecoveryTitle">Demander une récupération</h2>
+      <input type="hidden" id="rcPerson">
+      <div class="form-group">
+        <label for="rcReason">Motif <span class="field-required">*</span></label>
+        <textarea id="rcReason" rows="3" maxlength="500"></textarea>
+        <p class="help-text">Le motif est conservé. La personne est avertie à sa prochaine ouverture.</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" data-action="closeModal" data-args='["modalRecovery"]'>Annuler</button>
+        <button type="button" class="primary" data-submit data-action="doRequestRecovery">Demander</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="modalCreateVault" class="modal" aria-labelledby="modalCreateVaultTitle">
     <form>
@@ -238,6 +297,17 @@
         <div id="cpPathRulesContainer"></div>
         <button type="button" data-action="addPathRule">Ajouter une règle</button>
       </div>
+      <div class="form-group">
+        <label for="cpPkiMode">Domaines de signature PKI</label>
+        <select id="cpPkiMode" data-change="pkiRulesMode">
+          <option value="historic">Premier domaine de l’instance seulement</option>
+          <option value="rules">Seulement les domaines ci-dessous</option></select>
+        <div id="cpPkiRules" hidden>
+          <p class="help-text">Sans domaine ajouté : aucune signature. S’ajoute aux droits <code>pki_sign_csr</code> cochés plus haut, sans les remplacer.</p>
+          <div id="cpPkiRulesContainer"></div>
+          <button type="button" data-action="addPkiRule">Ajouter un domaine</button>
+        </div>
+      </div>
       <div class="modal-actions">
         <button type="button" data-action="closeModal" data-args='["modalCreatePolicy"]'>Annuler</button>
         <button type="button" class="primary" data-submit data-action="doCreatePolicy">Créer la policy</button>
@@ -309,7 +379,7 @@
   <dialog id="modalPkiSignCsr" class="modal modal-lg" aria-labelledby="modalPkiSignCsrTitle">
     <form>
       <h2 id="modalPkiSignCsrTitle">Signer une CSR</h2>
-      <p class="help-text">La clé privée reste chez vous : seule la demande est envoyée. Un seul nom DNS, sous le domaine <code id="pkiSignCsrDomain">—</code>.</p>
+      <p class="help-text">La clé privée reste chez vous : seule la demande est envoyée. Un seul nom DNS, sous l’un des domaines de l’instance : <code id="pkiSignCsrDomain">—</code>.</p>
       <div class="form-group">
         <label for="pkiSignCsrUsage">Usage du certificat</label>
         <select id="pkiSignCsrUsage">

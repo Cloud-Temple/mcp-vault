@@ -552,6 +552,8 @@ async def vault_startup() -> bool:
     # n'est donc prêt qu'après cette lecture (storage/pg_login.py).
     if getattr(settings, "metadata_backend", "s3") == "postgres":
         await _start_metadata_login()
+        from .personal import api as personal_api
+        personal_api.start()
 
     # ── 7. Démarrer le sync S3 périodique ─────────────────────────
     try:
@@ -663,6 +665,11 @@ async def _vault_shutdown_sequence(skip_upload: bool = False):
     # sauvegarde réelle du coffre pour couvrir un risque inexistant.
 
     # ── 1c. Arrêter la relecture du login PG et l'oublier ─────────
+    try:
+        from .personal import api as personal_api
+        await personal_api.stop()
+    except Exception as e:
+        logger.warning("⚠️ Arrêt de l'entretien des coffres personnels : %s", type(e).__name__)
     try:
         from .async_offload import run_blocking
         from .storage import pg_login

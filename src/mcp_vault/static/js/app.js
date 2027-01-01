@@ -8,11 +8,12 @@ const PAGES = {
     pki: { title: 'PKI et certificats', icon: '◈', load: () => loadPki(), admin: true },
     tokens: { title: 'Jetons d’accès', icon: '⚿', load: () => loadTokens(), admin: true },
     policies: { title: 'Policies', icon: '☷', load: () => loadPolicies(), admin: true },
+    people: { title: 'Personnes', icon: '☺', load: () => loadPeople(), admin: true },
     activity: { title: 'Journal d’audit', icon: '≋', load: () => loadActivity() },
 };
 const NAV_SECTIONS = [
     ['Exploitation', ['dashboard', 'vaults', 'pki']],
-    ['Administration', ['tokens', 'policies', 'activity']],
+    ['Administration', ['people', 'tokens', 'policies', 'activity']],
 ];
 
 /* LISTE FERMÉE des actions qu'un élément de la page peut déclencher. */
@@ -26,13 +27,17 @@ const ACTIONS = {
     promptOperatorSshAccess, doOperatorSshAccess,
     openCreateTokenModal, doCreateToken, openEditTokenAt, doUpdateToken, revokeToken, purgeRevokedTokens,
     openPolicy, selectPolicy, backToPolicies, openCreatePolicyModal, doCreatePolicy, deletePolicy, addPathRule, removePathRule,
+    addPkiRule, removePkiRule,
     filterAuditVault, filterAuditSince, filterAuditAlerts, clearAuditFilters, toggleAuditRefresh,
     openPkiSetup, openPkiReplay, doPkiSetup, openPkiRotate, doPkiRotate, openPkiSignCsr, doPkiSignCsr,
+    selectPerson, backToPeople, openCreatePerson, doCreatePerson, openCreateOrg, doCreateOrg, invitePerson, suspendPerson,
+    resumePerson, holdPerson, closePerson, revokePersonDevice, openRecovery, doRequestRecovery, approveRecovery, cancelRecovery, exportRecovery,
     doPkiIssue, pkiRevokeAt, pkiCopyUrl, pkiPage,
 };
 const CHANGES = {
     secretType: value => renderSecretFields(value),
     policyMode: () => _updateToolModeVisibility(),
+    pkiRulesMode: () => _updatePkiRulesVisibility(),
     auditCategory: value => setAuditFilter('category', value),
     auditStatus: value => setAuditFilter('status', value),
 };
@@ -87,6 +92,7 @@ function refresh() {
 function resetViews() {
     resetVaultsView();
     resetPoliciesView();
+    resetPeopleView();
 }
 
 function onClick(event) {

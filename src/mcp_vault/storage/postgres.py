@@ -125,11 +125,12 @@ def credentials(*, provisioner=False, login_refresh=False):
 
 
 @contextmanager
-def connection(*, provisioner=False, schema=True):
+def connection(*, provisioner=False, schema=True, admission=None):
+    """`admission` : places propres à l'appelant, au lieu de celles des métadonnées."""
     import psycopg
     from psycopg.rows import dict_row
     s = get_settings()
-    admission_slots = slots()
+    admission_slots = admission or slots()
     if not admission_slots.acquire(timeout=1):
         raise MetadataUnavailable("admission_timeout")
     conn = None

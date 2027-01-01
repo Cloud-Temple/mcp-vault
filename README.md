@@ -8,7 +8,7 @@ Profil PostgreSQL standalone : [installation, quatre parcours et retour contrôl
 
 MCP Vault centralise les secrets, les politiques d’accès et les accès temporaires dont ont besoin des agents IA. Il embarque [OpenBao](https://openbao.org/) pour le chiffrement et le stockage, ajoute une API MCP protégée par authentification et politiques, puis fournit une console d’administration et une CLI.
 
-**Version** : 0.31.0 · **Licence** : [Apache-2.0](LICENSE)
+**Version** : 0.40.0 · **Licence** : [Apache-2.0](LICENSE)
 
 L’image embarque OpenBao 2.6.6 sur Linux amd64 et arm64. Pour tout nouveau
 montage d’authentification, les alias d’entités et de groupes sont sensibles à
@@ -32,6 +32,7 @@ Le WAF embarque Caddy 2.11.9, Coraza 3.8.1 et OWASP CRS 4.25.2 LTS. Pour mettre 
 - Authentification bearer obligatoire par défaut, politiques par outil, coffre et chemin.
 - Mode Mission JWT optionnel avec validation du jeton, binding local et refus *fail-close*.
 - Accès temporaires : wrapping à usage unique, certificats SSH et PKI interne.
+- Coffres personnels et [application de bureau](client/README.md) : chaque personne a son coffre, que le serveur ne peut pas lire (0.40.0, profil PostgreSQL).
 - Console web, CLI et journal d’audit JSONL.
 - WAF Caddy/Coraza fourni par Docker Compose.
 - Persistance locale avec synchronisation vers un stockage S3 compatible.
@@ -175,6 +176,13 @@ variable est vide). Les durées de la racine et de l'intermédiaire se règlent 
 setup et à la rotation (`root_ttl`, `int_ttl`) ; un certificat plus court que
 demandé est refusé au lieu d'être tronqué en silence.
 
+Une même autorité peut signer pour plusieurs domaines :
+`PKI_CSR_DOMAIN=lan.exemple.fr,prod.exemple.fr`. Une policy ne signe que pour le
+premier, sauf si ses `pki_rules` en nomment d'autres, usage par usage
+(`policy create … --pki-rules '[{"domain":"prod.exemple.fr","usages":["server"]}]'`).
+Règles complètes et domaines emboîtés : voir le
+[contrat PKI](DESIGN/mcp-vault/TECHNICAL.md#311b-vaultpki_capy--pki-certificate-authority-v051).
+
 La signature de CSR et l'administration de la PKI sont disponibles sur toutes
 les surfaces : outil MCP `pki_sign_csr`, CLI (`pki sign-csr FICHIER --cert-out
 … --chain-out …`, `pki status`), API admin (`POST /admin/api/pki/sign-csr`,
@@ -192,6 +200,14 @@ mêmes. Pour `client` et `peer`, la policy doit nommer en toutes lettres
 jeton existant ne gagne pas ce droit tout seul. La réponse indique l'usage
 appliqué ; un serveur antérieur l'ignore, et la CLI comme la console le
 détectent.
+
+### Coffres personnels (profil PostgreSQL, optionnel)
+
+Depuis 0.40.0, chaque personne peut avoir son coffre, ouvert par une application pour macOS, Windows et
+Linux. Le chiffrement se fait sur le poste ; l'organisation garde une clé de récupération partagée entre
+plusieurs porteurs. Désactivé par défaut. Mise en service, départs, récupération et restauration :
+[docs/coffres-personnels.md](docs/coffres-personnels.md). La cryptographie n'a pas encore été relue par un
+cryptologue et les paquets ne sont pas signés.
 
 ### Métadonnées PostgreSQL (profil opt-in)
 

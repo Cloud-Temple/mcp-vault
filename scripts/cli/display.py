@@ -443,6 +443,8 @@ def show_policy_result(result: dict):
             console.print(f"  Denied tools  : [red]{', '.join(dt)}[/red]")
         if pr:
             console.print(f"  Path rules    : {len(pr)} règle(s)")
+        if "pki_rules" in result:
+            console.print(f"  PKI rules     : {len(result['pki_rules'])} domaine(s)")
         return
 
     # --- DELETE ---
@@ -511,6 +513,14 @@ def show_policy_result(result: dict):
                     console.print(f"      allowed_paths: [dim](tous les chemins)[/dim]")
         else:
             console.print(f"\n  [dim]Path rules : (aucune restriction par chemin)[/dim]")
+
+        if "pki_rules" not in result:
+            console.print("\n  [dim]PKI rules : (premier domaine de l'instance)[/dim]")
+        else:
+            console.print(f"\n  🔏 PKI rules ({len(result['pki_rules'])}) :"
+                          + ("" if result["pki_rules"] else " aucun domaine"))
+            for rule in result["pki_rules"]:
+                console.print(f"    [cyan]{rule['domain']}[/cyan] → usages: [green]{', '.join(rule['usages'])}[/green]")
         return
 
     # --- UPDATE token with policy ---
@@ -730,7 +740,7 @@ def show_pki_result(result: dict):
         if result.get("acme_enabled"):
             table.add_row("Enrôlement ACME (EAB)", str(result.get("eab_policy", "?")))
         table.add_row("Signature de CSR",
-                      f"{result['csr_domain']} ({result.get('csr_ttl', '?')})"
+                      f"{', '.join(result.get('csr_domains') or [result['csr_domain']])} ({result.get('csr_ttl', '?')})"
                       if result.get("csr_domain") else "désactivée")
         table.add_row("CRL URL", str(result.get("crl_url", "?")))
         console.print(table)

@@ -60,7 +60,7 @@ class Reponse:
         return self.status == 403 and self.headers.get("x-mcp-vault-block") == "waf"
 
 
-def envoyer(methode, chemin, corps=None, entetes=None, chunked=False, base=WAF):
+def envoyer(methode, chemin, corps=None, entetes=None, chunked=False, base=WAF, reponse_anticipee=False):
     """Émet la cible TELLE QUELLE (aucune normalisation côté client)."""
     c = http.client.HTTPConnection(base.hostname, base.port, timeout=30)
     c.putrequest(methode, chemin, skip_host=False, skip_accept_encoding=True)
@@ -83,7 +83,14 @@ def envoyer(methode, chemin, corps=None, entetes=None, chunked=False, base=WAF):
         if data:
             c.send(data)
     r = c.getresponse()
-    corps_r = r.read() if methode != "HEAD" else b""
+    try:
+        corps_r = r.read() if methode != "HEAD" else b""
+    except http.client.IncompleteRead as coupe:
+        # Refus rendu avant la fin d'un envoi trop long : la connexion se ferme sur l'envoi, parfois avant
+        # le corps du refus. Le statut, lui, est complet ; partout ailleurs une réponse coupée est une panne.
+        if not reponse_anticipee:
+            raise
+        corps_r = coupe.partial
     if r.status >= 500:
         raise PanneInfrastructure(f"{methode} {chemin} -> {r.status} {corps_r[:120]!r}")
     return Reponse(r.status, {k.lower(): v for k, v in r.getheaders()}, corps_r)
@@ -201,6 +208,64 @@ def test_variante_non_canonique_passe_par_coraza(factice, chemin):
     r = envoyer("POST", chemin, CHARGES["sqli"])
     assert r.status in (400, 403), (chemin, r.status)
     assert factice() == [], f"{chemin} a atteint le backend sans inspection"
+
+
+# ── 3 bis. Coffres personnels : liste fermée d'adresses, corps chiffrés ─────
+
+FICHE = "/personal/api/v1/items/0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11"
+POSTE = "/personal/api/v1/devices/0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11"
+ADRESSES = [("PUT", FICHE), ("POST", "/personal/api/v1/enroll"), ("PUT", "/personal/api/v1/keys"),
+            ("POST", "/personal/api/v1/rekey"), ("POST", "/personal/api/v1/devices/invitation"),
+            ("DELETE", POSTE), ("GET", "/personal/api/v1/devices"),
+            ("GET", "/personal/api/v1/sync?since=12&epoch=0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11"),
+            ("GET", "/personal/api/v1/sync?since=200&epoch=0b7e9a52-6a0f-4f0e-9d1c-2f6f0a4c1b11&full=1")]
+
+
+@pytest.mark.parametrize("nom", TEMOINS)
+@pytest.mark.parametrize("methode,chemin", ADRESSES)
+def test_personnel_transmis_intact(factice, methode, chemin, nom):
+    corps = None if methode in ("GET", "DELETE") else CHARGES[nom]
+    r = envoyer(methode, chemin, corps)
+    assert r.status == 200, (methode, chemin, r.status, r.body[:200])
+    assert factice() == [complet(methode, chemin, len(corps.encode()) if corps else 0)]
+
+
+@pytest.mark.parametrize("chemin", [
+    "//personal/api/v1/enroll", "/Personal/api/v1/enroll", "/personal/api/v1/enroll/", "/personal/api/v1/enroll;x",
+    "/personal/api/v1/%65nroll", "/personal/api/v1/enroll?x=1", "/personal/api/v1/autre", "/personal/api/v1/items/x",
+    "/personal/api/v1/items/../../../../admin/api/tokens", FICHE + "/../../enroll", FICHE.upper(), FICHE + "%00",
+    "/personal/api/v1/../../../admin/api/tokens", "/personal", "/personal/", "http://localhost/personal/api/v1/enroll",
+])
+def test_personnel_autre_ecriture_inspectee(factice, chemin):
+    r = envoyer("POST", chemin, CHARGES["sqli"])
+    assert r.status in (400, 403), (chemin, r.status)
+    assert factice() == [], f"{chemin} a atteint le backend sans inspection"
+
+
+def test_personnel_parametre_forge_inspecte(factice):
+    r = envoyer("GET", "/personal/api/v1/sync?since=%3Cscript%3Ealert(1)%3C/script%3E")
+    assert r.bloque_waf, r.status
+    assert factice() == []
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("methode,chemin,borne", [("PUT", FICHE, 1 << 20), ("POST", "/personal/api/v1/rekey", 8 << 20)])
+def test_personnel_bornes(factice, methode, chemin, borne, chunked):
+    r = envoyer(methode, chemin, b"x" * borne, chunked=chunked)
+    assert r.status == 200
+    assert factice(vider=True) == [complet(methode, chemin, borne)]
+    try:
+        r = envoyer(methode, chemin, b"x" * (borne + 1), chunked=chunked)
+        assert r.status == 413
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # Refus avant la fin de l'envoi : le backend, lui, dit ce qu'il a reçu.
+    assert all(e["body_len"] <= borne and e["etat"] != "complet" for e in factice()), factice()
+
+
+@pytest.mark.parametrize("methode", ["PATCH", "OPTIONS", "HEAD"])
+def test_personnel_autres_methodes_405(factice, methode):
+    assert envoyer(methode, "/personal/api/v1/enroll").status == 405
+    assert factice() == []
 
 
 # ── 4. Borne de 65 536 octets, aux frontières exactes ───────────────────────
@@ -346,6 +411,24 @@ def test_exclusion_10005_pki_ne_fuit_pas_au_double_slash(factice):
     assert factice() == []
 
 
+def test_acme_accepte_sur_ses_trois_adresses(factice):
+    """OpenBao met dans son annuaire des adresses longues, avec ou sans rôle. Le corps d'un client ACME est une
+    enveloppe signée (JWS) en `application/jose+json` : aucune des trois ne doit être refusée."""
+    import base64
+    b64 = lambda v: base64.urlsafe_b64encode(json.dumps(v).encode()).decode().rstrip("=")
+    for debut in ("/acme", "/v1/_sys_pki_int/acme", "/v1/_sys_pki_int/roles/client-prod.exemple/acme"):
+        assert envoyer("GET", debut + "/directory").status == 200, debut
+        assert envoyer("HEAD", debut + "/new-nonce").status == 200, debut
+        for suite, contenu in (("/new-account", {"termsOfServiceAgreed": True, "contact": ["mailto:a@exemple.fr"]}),
+                               ("/new-order", {"identifiers": [{"type": "dns", "value": "a.prod.exemple"}]}),
+                               ("/order/0f-1/finalize", {"csr": "MIIC" + "A" * 1200}), ("/challenge/0f-1/http-01", {})):
+            corps = json.dumps({"protected": b64({"alg": "ES256", "nonce": "x", "url": "https://v.exemple" + debut + suite}),
+                                "payload": b64(contenu), "signature": "A" * 86})
+            r = envoyer("POST", debut + suite, corps, {"Content-Type": "application/jose+json"})
+            assert r.status == 200 and not r.bloque_waf, debut + suite
+    assert len(factice()) == 18
+
+
 # ── 8. Structure : rate limit avant tout aiguillage, Coraza hors branche MCP ─
 
 
@@ -367,10 +450,10 @@ def test_structure_de_la_configuration_chargee():
     premiers = [h["handler"] for h in routes[0]["handle"]]
     assert premiers[0] == "rate_limit", premiers
     branches_mcp = [r for r in routes if "orig_uri" in json.dumps(r.get("match", []))]
-    assert len(branches_mcp) == 1, "aiguillage /mcp introuvable ou dupliqué"
+    assert len(branches_mcp) == 2, "aiguillage /mcp ou /personal introuvable ou dupliqué"
     assert routes.index(branches_mcp[0]) > 0
-    assert "waf" not in {h["handler"] for h in _handlers(branches_mcp[0])}
-    autres = [r for r in routes if r is not branches_mcp[0]]
+    assert "waf" not in {h["handler"] for h in _handlers(branches_mcp)}
+    autres = [r for r in routes if r not in branches_mcp]
     assert "waf" in {h["handler"] for h in _handlers(autres)}, "Coraza absent ailleurs"
 
 
@@ -496,7 +579,7 @@ def test_application_reelle_flux_trop_long_jamais_traite():
 def test_application_reelle_flux_trop_long_sans_jeton():
     """Réponse anticipée : sans jeton, l'application refuse AVANT de lire le
     corps. Le client peut donc recevoir 401 au lieu de 413 ; jamais un 2xx."""
-    r = envoyer("POST", "/mcp", b"x" * (LIMITE * 3), chunked=True, base=APP)
+    r = envoyer("POST", "/mcp", b"x" * (LIMITE * 3), chunked=True, base=APP, reponse_anticipee=True)
     assert r.status in (401, 413), r.status
 
 

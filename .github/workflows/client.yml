@@ -1,0 +1,97 @@
+name: Client de bureau
+
+# Compile, essaie et empaquète l'application sur les trois systèmes. Les paquets
+# produits ne sont PAS signés : ils servent aux essais internes. Les essais contre
+# le vrai serveur sont dans ci.yml, qui garde aussi la publication.
+on:
+  pull_request:
+    branches: [main]
+    paths: ["client/**", ".github/workflows/client.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bureau:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, bundles: "app,dmg" }
+          - { os: windows-latest, bundles: "nsis" }
+          - { os: ubuntu-22.04, bundles: "deb,rpm,appimage" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: client
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Bibliothèques système (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf rpm xvfb dbus-x11 gnome-keyring
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+
+      - name: Analyse du code
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Essais sans serveur
+        run: cargo test --workspace --lib --bins --test crypto --test tool --locked
+
+      # Le trousseau et le presse-papiers réels : c'est ce qui diffère d'un système à l'autre.
+      - name: Trousseau et presse-papiers réels
+        if: runner.os != 'Linux'
+        run: cargo test -p mcp-vault-desk --test system --locked -- --ignored --test-threads=1
+
+      - name: Trousseau et presse-papiers réels (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test -p mcp-vault-desk --test system --locked --no-run
+          xvfb-run -a dbus-run-session -- bash -c '
+            echo -n essai | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test -p mcp-vault-desk --test system --locked -- --ignored --test-threads=1'
+
+      - name: Empaqueter
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          npm ci --ignore-scripts --prefix empaquetage
+          cd app
+          ../empaquetage/node_modules/.bin/tauri build --bundles ${{ matrix.bundles }}
+
+      # Les paquets ne sont pas signés : c'est la seule façon de vérifier ce qu'on installe.
+      - name: Empreintes
+        run: |
+          cd target/release/bundle
+          sum="$(command -v sha256sum || echo 'shasum -a 256')"
+          find . -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec $sum {} + | tee SHA256SUMS
+          test -s SHA256SUMS
+
+      - name: Paquets non signés
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-vault-${{ runner.os }}-non-signe
+          path: |
+            client/target/release/bundle/dmg/*.dmg
+            client/target/release/bundle/nsis/*.exe
+            client/target/release/bundle/deb/*.deb
+            client/target/release/bundle/rpm/*.rpm
+            client/target/release/bundle/appimage/*.AppImage
+            client/target/release/bundle/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

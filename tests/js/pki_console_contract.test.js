@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+process.exitCode = 1;  // Une attente jamais résolue arrête Node sans erreur : l'échec est la règle.
 /* Contrat de la page PKI de la console (#217), exécuté sous Node.
  *
  * Les VRAIS gestionnaires de static/js/pki.js tournent contre un DOM minimal et
@@ -244,6 +245,14 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     assert.ok(empeche, 'Échap ferme la fenêtre de résultat');
     assert.strictEqual(elements.get('pkiSignCsrUsage').value, 'server', 'usage serveur par défaut');
 
+    /* 7 ter. #211 : tous les domaines de l'instance sont annoncés, sur la page et avant de signer */
+    scenario();
+    server['/pki/status'].csr_domains = ['dbaas.example.test', 'prod.example.test'];
+    await pki.loadPki();
+    assert.ok(elements.get('page-pki').innerHTML.includes('dbaas.example.test, prod.example.test'), 'domaines affichés');
+    pki.openPkiSignCsr();
+    assert.strictEqual(elements.get('pkiSignCsrDomain').textContent, 'dbaas.example.test, prod.example.test');
+
     /* 7 bis. #229 : usage client/pair envoyé ; réponse d'un serveur ancien refusée */
     scenario();
     server['/pki/sign-csr'] = (endpoint, options) => {
@@ -295,5 +304,6 @@ const pki = require(path.join(__dirname, '..', '..', 'src', 'mcp_vault', 'static
     assert.strictEqual(sent(`/pki/certs/${encodeURIComponent('</code><img src=x onerror=alert(1)>')}/revoke`).length, 1);
     assert.deepStrictEqual(alerts, ['absente de la liste'], 'une révocation non publiée est annoncée');
 
+    process.exitCode = 0;
     console.log('pki_console_contract : OK');
 })().catch((e) => { console.error(e); process.exit(1); });

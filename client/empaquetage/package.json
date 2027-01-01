@@ -1,0 +1,6 @@
+{
+  "name": "empaquetage-mcp-vault",
+  "private": true,
+  "description": "Outil d'empaquetage, figé avec ses empreintes. Aucune dépendance de l'application.",
+  "dependencies": { "@tauri-apps/cli": "2.13.1" }
+}

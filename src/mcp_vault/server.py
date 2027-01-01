@@ -1225,7 +1225,7 @@ async def secret_generate_password(length: int = 24, uppercase: bool = True,
 @audited_call
 async def policy_create(policy_id: str, description: str = "",
                         allowed_tools: list = None, denied_tools: list = None,
-                        path_rules: list = None) -> dict:
+                        path_rules: list = None, pki_rules: list = None) -> dict:
     """
     Crée une nouvelle policy MCP (contrôle d'accès granulaire).
 
@@ -1243,6 +1243,9 @@ async def policy_create(policy_id: str, description: str = "",
         allowed_tools: Patterns d'outils autorisés (ex: ["system_*", "vault_list", "secret_read"])
         denied_tools: Patterns d'outils refusés (ex: ["vault_delete", "ssh_*"])
         path_rules: Règles par vault (ex: [{"vault_pattern": "prod-*", "permissions": ["read"]}])
+        pki_rules: Domaines et usages de `pki_sign_csr`, EN PLUS des droits d'outil
+            (ex: [{"domain": "prod.exemple.fr", "usages": ["server", "client"]}]).
+            Omis = domaine historique de l'instance seulement ; [] = aucun domaine.
     """
     from .auth.context import check_admin_permission, get_current_client_name
     from .auth.policies import get_policy_store
@@ -1264,6 +1267,7 @@ async def policy_create(policy_id: str, description: str = "",
         allowed_tools=[] if allowed_tools is None else allowed_tools,
         denied_tools=[] if denied_tools is None else denied_tools,
         path_rules=[] if path_rules is None else path_rules,
+        pki_rules=pki_rules,
         created_by=get_current_client_name(),
     )
     return _r("policy_create", result, detail=f"policy={policy_id}")
@@ -1303,7 +1307,8 @@ async def policy_get(policy_id: str) -> dict:
     """
     Détails complets d'une policy MCP.
 
-    Retourne toutes les règles (allowed_tools, denied_tools, path_rules).
+    Retourne toutes les règles (allowed_tools, denied_tools, path_rules, et
+    pki_rules si la policy en porte).
     Requiert la permission admin.
 
     Args:
@@ -1762,7 +1767,7 @@ async def pki_sign_csr(csr: str,
     d'un quorum TLS mutuel). La réponse indique l'usage appliqué : un serveur
     antérieur à 0.30.0 ignore ce paramètre et ne le renvoie pas.
 
-    Un seul SAN DNS, sous-domaine strict du domaine configuré sur l'instance
+    Un seul SAN DNS, sous-domaine strict d'un domaine configuré sur l'instance
     (PKI_CSR_DOMAIN ; vide = fonction désactivée), clé EC P-256 ou plus, ni
     joker, ni IP, ni usage CA. Durée fixe : PKI_CSR_TTL. Un certificat plus
     court que cette durée n'est jamais remis (refus explicite).
@@ -1770,6 +1775,8 @@ async def pki_sign_csr(csr: str,
     Autorisation : admin, ou permission `write` + policy nommant `pki_sign_csr`
     en toutes lettres dans `allowed_tools` ; pour `client` / `peer`, la policy
     doit AUSSI nommer `pki_sign_csr:client` / `pki_sign_csr:peer` (aucun joker).
+    Domaine : celui que `pki_rules` accorde pour cet usage ; sans `pki_rules`, le
+    premier domaine de l'instance seulement.
 
     Args:
         csr: Demande de signature PEM (« CERTIFICATE REQUEST »).
@@ -1779,12 +1786,17 @@ async def pki_sign_csr(csr: str,
         racine : le serveur présente feuille + chaîne, le client ne garde que la
         racine), dns_name, serial_number, not_after, root_fingerprint_sha256.
     """
-    from .auth.context import check_pki_sign_permission
-    from .vault.pki_ca import sign_csr
+    from .auth.context import check_pki_domain_permission, check_pki_sign_permission
+    from .vault.pki_ca import csr_parent_domain, sign_csr
 
     perm_err = check_pki_sign_permission(usage)
     if perm_err:
         return perm_err
+    domain = csr_parent_domain(csr)  # None : CSR non conforme, sign_csr la refuse
+    if domain is not None:
+        domain_err = check_pki_domain_permission(domain, usage)
+        if domain_err:
+            return domain_err
 
     result = await sign_csr(csr, usage)
     # Audit : ni le certificat ni la chaîne — seulement l'usage, le nom et le serial.
@@ -1931,7 +1943,7 @@ async def audit_log(limit: int = 50, client: str = "", vault_id: str = "",
     - client : nom du client (ex: "agent-sre")
     - vault_id : vault concerné (ex: "prod-servers")
     - tool : nom de l'outil (supporte préfixes, ex: "secret_*")
-    - category : system, vault, secret, ssh, policy, token
+    - category : system, vault, secret, ssh, pki, policy, token, audit, personal
     - status : ok, error, created, deleted, updated, denied
     - since : date ISO 8601 (ex: "2026-03-18T10:00:00")
 
@@ -2132,6 +2144,8 @@ def create_app():
     app = AuthMiddleware(app, mcp)
     app = HealthCheckMiddleware(app)
     app = AdminMiddleware(app, mcp)
+    from .personal.api import PersonalMiddleware
+    app = PersonalMiddleware(app)  # /personal/* : jetons d'appareil, étrangers à /mcp et /admin
     app = PkiMiddleware(app)  # couche la plus externe — /acme/* et /pki/ca/* sans auth
     app = RetentionOnlyMiddleware(app, settings)
 

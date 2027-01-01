@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+process.exitCode = 1;  // Une attente jamais résolue arrête Node sans erreur : l'échec est la règle.
 
 const path = require('path');
 
@@ -108,6 +109,7 @@ async function main() {
     await selectVault('agentic-platform');
     assert(elements.get('vaultDetail').innerHTML.includes('Vault test'),
         'la fiche Vault standard doit rester utilisable sans policy SSH JIT');
+    process.exitCode = 0;
     process.stdout.write('operator SSH JIT UI contract: OK\n');
 }
 

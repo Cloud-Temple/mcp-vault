@@ -5,6 +5,8 @@
 let _selectedPolicy = null;
 let _availableTools = [];
 let _pathRuleCount = 0;
+let _pkiRuleCount = 0;
+const PKI_RULE_USAGES = ['server', 'client', 'peer'];
 
 const TOOL_CATEGORIES = {
     system: 'Système', vault: 'Coffres', secret: 'Secrets', ssh: 'SSH', pki: 'PKI',
@@ -98,7 +100,16 @@ async function selectPolicy(policyId) {
             <dt>Créée le</dt><dd>${esc(fmtDate(data.created_at))}</dd>
             <dt>Créée par</dt><dd>${esc(data.created_by || '—')}</dd></dl>`,
             `<button type="button" class="danger" ${act('deletePolicy', policyId)}>Supprimer</button>`) +
-        panel('Outils', tools) + panel('Règles de chemin', rulesBody);
+        panel('Outils', tools) + panel('Règles de chemin', rulesBody) + panel('Domaines de signature PKI', policyPkiRules(data));
+}
+
+/* Champ absent : domaine historique ; liste vide : aucun domaine. */
+function policyPkiRules(policy) {
+    if (!policy.pki_rules) return emptyState('Aucune règle : si l’outil pki_sign_csr est autorisé, il ne signe que pour le premier domaine de l’instance.');
+    if (!policy.pki_rules.length) return emptyState('Liste vide : aucun domaine, aucune signature.');
+    return `<div class="tablewrap"><table><thead><tr><th scope="col">Domaine</th><th scope="col">Usages</th></tr></thead><tbody>${
+        policy.pki_rules.map(rule => `<tr><td><code>${esc(rule.domain)}</code></td>
+            <td>${rule.usages.map(u => badge(u, 'ok')).join(' ')}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
 /* ─── Création ─── */
@@ -114,6 +125,10 @@ async function openCreatePolicyModal() {
     _renderToolCheckboxes();
     document.getElementById('cpPathRulesContainer').replaceChildren();
     _pathRuleCount = 0;
+    document.getElementById('cpPkiRulesContainer').replaceChildren();
+    _pkiRuleCount = 0;
+    document.getElementById('cpPkiMode').value = 'historic';
+    _updatePkiRulesVisibility();
     document.getElementById('cpPolicyId').value = '';
     document.getElementById('cpDescription').value = '';
     document.getElementById('cpMode').value = 'allow';
@@ -184,6 +199,42 @@ function _collectPathRules() {
     return rules;
 }
 
+function _updatePkiRulesVisibility() {
+    document.getElementById('cpPkiRules').hidden = document.getElementById('cpPkiMode').value !== 'rules';
+}
+
+function addPkiRule() {
+    const n = _pkiRuleCount++;
+    document.getElementById('cpPkiRulesContainer').insertAdjacentHTML('beforeend', `<fieldset class="path-rule-form" id="pkiRule_${n}">
+        <legend>Domaine ${n + 1}</legend>
+        <div class="form-row">
+            <div class="form-group"><label for="pk_domain_${n}">Domaine</label>
+                <input type="text" id="pk_domain_${n}" placeholder="prod.exemple.fr"></div>
+            <div class="form-group"><span class="label">Usages</span><div class="checkbox-group">${PKI_RULE_USAGES.map(u =>
+        `<label class="check"><input type="checkbox" id="pk_usage_${u}_${n}"${u === 'server' ? ' checked' : ''}> ${u}</label>`).join('')}</div></div>
+        </div>
+        <button type="button" class="small" ${act('removePkiRule', n)}>Retirer ce domaine</button></fieldset>`);
+}
+
+function removePkiRule(n) {
+    const el = document.getElementById(`pkiRule_${n}`);
+    if (el) el.remove();
+}
+
+/* Domaines saisis, `undefined` pour ne pas envoyer le champ, ou null si inexploitables. */
+function _collectPkiRules() {
+    if (document.getElementById('cpPkiMode').value !== 'rules') return undefined;
+    const rules = [];
+    for (const form of document.querySelectorAll('#cpPkiRulesContainer .path-rule-form')) {
+        const n = form.id.replace('pkiRule_', '');
+        const domain = document.getElementById(`pk_domain_${n}`).value.trim();
+        const usages = PKI_RULE_USAGES.filter(u => document.getElementById(`pk_usage_${u}_${n}`).checked);
+        if (!domain || !usages.length) { alert('Chaque domaine de signature doit être nommé et porter au moins un usage.'); return null; }
+        rules.push({ domain, usages });
+    }
+    return rules;
+}
+
 async function doCreatePolicy() {
     const policyId = document.getElementById('cpPolicyId').value.trim();
     if (!policyId) { alert('L’identifiant de la policy est requis'); return; }
@@ -197,6 +248,8 @@ async function doCreatePolicy() {
     }
     const rules = _collectPathRules();
     if (rules === null) return;
+    const pkiRules = _collectPkiRules();
+    if (pkiRules === null) return;
     const here = viewMarker();
     const data = await api('/policies', { method: 'POST', body: JSON.stringify({
         policy_id: policyId,
@@ -204,6 +257,7 @@ async function doCreatePolicy() {
         allowed_tools: mode === 'allow' ? checked : [],
         denied_tools: mode === 'deny' ? checked : [],
         path_rules: rules,
+        pki_rules: pkiRules,
     }) });
     if (data.status !== 'created') { alert(`Création refusée : ${data.message || 'réponse inattendue'}`); return; }
     closeModal('modalCreatePolicy');

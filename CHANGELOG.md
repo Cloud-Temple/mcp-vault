@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-30
+
+### Coffres personnels et application de bureau
+
+- Chaque personne peut avoir son coffre, ouvert par une application pour macOS, Windows et Linux. Le chiffrement
+  se fait sur le poste : le serveur ne peut pas lire les fiches.
+- L’application fonctionne sans réseau, synchronise plusieurs postes et montre les conflits au lieu de les
+  trancher. Vingt types de fiche, du compte bancaire au certificat ; l’import depuis 1Password et Bitwarden
+  range chaque fiche dans le type correspondant quand il existe. Import CSV. Accès aux coffres de service selon les droits du jeton.
+- L’organisation garde une clé de récupération partagée entre plusieurs porteurs. Récupérer un coffre demande
+  trois administrateurs distincts, puis les porteurs. La personne est prévenue.
+- Suspendre une personne coupe tous ses postes immédiatement. Après une restauration ancienne de la base, les
+  accès retirés le restent : le service se ferme jusqu’à leur rejeu.
+- Nouvelle page « Personnes » dans la console et commandes `person`.
+- Désactivé par défaut (`PERSONAL_VAULTS_ENABLED`). Exige le profil PostgreSQL et un schéma à créer une fois
+  (`metadata personal-schema-init`).
+
+### PKI : plusieurs domaines (#211)
+
+- `PKI_CSR_DOMAIN` accepte plusieurs domaines, séparés par des virgules, sous la même autorité.
+- Un jeton existant ne signe que pour le premier. Les autres s’accordent par `pki_rules` dans la policy, domaine
+  et usage par usage. Voir `DESIGN/mcp-vault/TECHNICAL.md`.
+
+### Pare-feu
+
+- Les adresses exactes de l’API des postes ne passent pas par les règles OWASP : leurs corps sont chiffrés. Toute
+  autre écriture de ces adresses reste inspectée. **Reconstruire aussi l’image `waf`.**
+
+### Limites connues
+
+- La cryptographie n’a été relue par aucun cryptologue. Les paquets ne sont pas signés.
+- Les clés d’une personne ne sont jamais renouvelées : un coffre ouvert par un tiers doit être recréé.
+- Un coffre récupéré n’est pas une preuve : rien n’authentifie l’auteur des fiches.
+- Pas de SSO, de Touch ID, de Windows Hello, ni de remplissage dans le navigateur.
+- La sauvegarde de PostgreSQL est à prévoir : elle porte maintenant les coffres.
+  Voir `docs/coffres-personnels.md`.
+
 ## [0.31.0] — 2026-12-30
 
 ### Console d’administration

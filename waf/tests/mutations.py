@@ -50,6 +50,10 @@ MUTATIONS = {
     "m9_borne_sur_cible_brute": ("coraza.conf", lambda t: _remplacer(
         t, 'SecRule REQUEST_FILENAME "@rx ^/mcp(?:[/;]|$)" \\\n    "id:10008,phase:1,pass,nolog,\\\n     t:none,t:urlDecodeUni,t:normalizePath,t:lowercase,',
         'SecRule REQUEST_URI "@rx ^/mcp(?:[/?]|$)" \\\n    "id:10008,phase:1,pass,nolog,\\\n     t:none,')),
+    "m10_personnel_ouvert_a_tout": ("Caddyfile", lambda t: _remplacer(
+        t, "^/personal/api/v1/(?:enroll", "^/personal/api/v1/(?:.*|enroll")),
+    "m11_personnel_sans_borne": ("Caddyfile", lambda t: _remplacer(
+        t, "\t\t\t\tmax_size 1MiB\n", "\t\t\t\tmax_size 64MiB\n")),
     "m8_preflight_hors_coraza": ("Caddyfile", lambda t: _remplacer(
         _remplacer(t, PREFLIGHT_INTERNE, ""),
         "\t# ── Toutes les autres surfaces",
@@ -70,6 +74,8 @@ ATTENDU = {
     "m6_put_autorise": "test_mcp_autres_methodes_405_sans_backend",
     "m7_variantes_sans_borne": "test_variante_inspectee_garde_la_borne_de_64_kio",
     "m8_preflight_hors_coraza": "test_preflight_hors_mcp_reste_inspecte",
+    "m10_personnel_ouvert_a_tout": "test_personnel_autre_ecriture_inspectee",
+    "m11_personnel_sans_borne": "test_personnel_bornes",
     "m9_borne_sur_cible_brute": "test_variante_inspectee_garde_la_borne_de_64_kio",
 }
 

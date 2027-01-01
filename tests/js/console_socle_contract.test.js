@@ -46,7 +46,7 @@ function makeWorld() {
         return dialog;
     };
     const get = (id) => { if (!elements.has(id)) elements.set(id, make(id)); return elements.get(id); };
-    const pages = ['dashboard', 'vaults', 'pki', 'tokens', 'policies', 'activity'].map(p => get(`page-${p}`));
+    const pages = ['dashboard', 'vaults', 'pki', 'tokens', 'policies', 'people', 'activity'].map(p => get(`page-${p}`));
     const storage = { writes: [], setItem(...a) { this.writes.push(a); }, getItem: () => null, removeItem() {} };
     const world = {
         console, URLSearchParams, AbortController, DOMException, TextEncoder, setTimeout: () => 0, clearTimeout() {},
@@ -420,6 +420,77 @@ process.exitCode = 1;
         await w.answer('/pki/issue', { status: 'error' }, 401);
         await issuing;
         assert.strictEqual(button.disabled, false, 'bouton Générer bloqué après reconnexion');
+    }
+
+    /* 13. #211 : domaines de signature d'une policy. Champ absent, liste vide et règles
+       ont trois sens différents côté serveur : la console envoie celui qui est choisi. */
+    {
+        const w = start();
+        const creer = async (mode, saisies = []) => {
+            w.get('cpPolicyId').value = 'p'; w.get('cpMode').value = 'allow'; w.get('cpPkiMode').value = mode;
+            const forms = saisies.map(([domaine, usages], n) => {
+                w.get(`pk_domain_${n}`).value = domaine;
+                for (const u of ['server', 'client', 'peer']) w.get(`pk_usage_${u}_${n}`).checked = usages.includes(u);
+                return { id: `pkiRule_${n}` };
+            });
+            w.world.document.querySelectorAll = (sel) => sel.startsWith('#cpToolsList') ? [{ value: 'pki_sign_csr' }]
+                : sel.startsWith('#cpPkiRulesContainer') ? forms : [];
+            const avant = w.world.alerts.length;
+            w.world.doCreatePolicy();
+            await tick();
+            if (w.world.alerts.length > avant) return 'bloqué';
+            return JSON.parse((await w.answer('POST /admin/api/policies', { status: 'error' }, 400)).body);
+        };
+        assert.ok(!('pki_rules' in await creer('historic', [['oublie.test', ['server']]])), 'champ envoyé sans le demander');
+        assert.deepStrictEqual((await creer('rules')).pki_rules, []);
+        assert.deepStrictEqual((await creer('rules', [[' prod.test ', ['server', 'peer']], ['lan.test', ['client']]])).pki_rules,
+            [{ domain: 'prod.test', usages: ['server', 'peer'] }, { domain: 'lan.test', usages: ['client'] }]);
+        assert.strictEqual(await creer('rules', [['', ['server']]]), 'bloqué');
+        assert.strictEqual(await creer('rules', [['prod.test', []]]), 'bloqué');
+
+        let form = '';
+        w.get('cpPkiRulesContainer').insertAdjacentHTML = (_, text) => { form += text; };
+        w.world.addPkiRule();
+        const usages = fs.readFileSync(path.join(racine, 'src', 'mcp_vault', 'auth', 'context.py'), 'utf8')
+            .match(/PKI_SIGN_USAGES = \(([^)]*)\)/)[1].match(/[a-z]+/g);
+        assert.deepStrictEqual([...form.matchAll(/id="pk_usage_([a-z]+)_0"/g)].map(m => m[1]), usages);
+
+        const affiche = (policy) => w.world.policyPkiRules(policy);
+        assert.ok(affiche({}).includes('premier domaine') && affiche({ pki_rules: [] }).includes('aucune signature'));
+        const detail = affiche({ pki_rules: [{ domain: '<img src=x>', usages: ['peer'] }] });
+        assert.ok(detail.includes('&lt;img') && !detail.includes('<img') && detail.includes('peer'), detail);
+    }
+
+    /* 12. Coffres personnels : noms hostiles échappés, lien lisible par le client, cérémonie vérifiée. */
+    {
+        const w = start();
+        const ORG = '11111111-1111-4111-8111-111111111111';
+        w.world.navigate('people');
+        await w.answer('/personal/orgs', { status: 'ok', orgs: [{ org_id: ORG, name: '<img src=x>', people: 1, escrow_threshold: 3, escrow_shares: 5, escrow_fingerprint: 'XOJ7-6GNZ-TOE5-NLPE-K7CL' }] });
+        await w.answer('/personal/people', { status: 'ok', people: [{ org_id: ORG, principal_id: 'p1', display_name: '"><script>x</script>', email: '', status: 'active', enrolled: false, devices: 0 }] });
+        const shown = w.get('page-people').innerHTML;
+        assert.ok(shown.includes('XOJ7-6GNZ') && shown.includes('Coffre non créé'), shown);
+        assert.ok(!shown.includes('<img') && !shown.includes('<script'), shown);
+
+        // Une fiche demandée puis quittée ne repeuple pas la liste.
+        w.world.selectPerson('p1').catch(() => {});
+        w.world.navigate('policies');
+        await w.answer('/personal/people/p1', { status: 'ok', person: { display_name: 'TARDIVE', status: 'active' }, devices: [], recoveries: [], events: [] });
+        assert.ok(!w.get('page-people').innerHTML.includes('TARDIVE'));
+
+        const link = new URL(w.world.invitationLink('https://vault.exemple.test:8443', { code: 'ABCDE-F', escrow_fingerprint: 'XOJ7-6GNZ-TOE5-NLPE-K7CL' }));
+        assert.deepStrictEqual([link.protocol, link.host, ...['serveur', 'code', 'sequestre'].map(k => link.searchParams.get(k))],
+            ['mcpvault:', 'rejoindre', 'https://vault.exemple.test:8443', 'ABCDE-F', 'XOJ7-6GNZ-TOE5-NLPE-K7CL']);
+        for (const bad of ['', '{}', 'null', '[]', '1-ABCDEF', '{"escrow_public":"x","fingerprint":"y","threshold":"3","shares":5}']) {
+            assert.strictEqual(typeof w.world.readCeremony(bad), 'string', bad);
+        }
+        assert.strictEqual(w.world.readCeremony('{"escrow_public":"x","fingerprint":"y","threshold":3,"shares":5}').threshold, 3);
+
+        // Fonction désactivée : l'écran le dit, ce n'est pas une liste vide.
+        w.world.navigate('people');
+        await w.answer('/personal/orgs', { status: 'error', error_type: 'not_found' }, 404);
+        await w.answer('/personal/people', { status: 'error', error_type: 'not_found' }, 404);
+        assert.ok(w.get('page-people').innerHTML.includes('ne sont pas activés'));
     }
 
     process.exitCode = 0;
